@@ -137,9 +137,6 @@ fun generateReferenceListFromChunks(chunks: List<Map<String, Any?>>): Pair<List<
     return references to withReferences
 }
 
-// Simplified version of python's process_chunks_unified, focusing on truncation
-// This will just apply token limit, no reranking for now.
-
 /**
  * Processes a list of chunks to fit within a token limit.
  * @param query The query string.
@@ -154,7 +151,6 @@ fun generateReferenceListFromChunks(chunks: List<Map<String, Any?>>): Pair<List<
  */
 fun processChunksUnified(
     query: String,
-    // Not directly used in this simplified version for reranking, but kept for signature
     uniqueChunks: List<Map<String, Any?>>,
     queryParam: QueryParam,
     globalConfig: Map<String, Any?>,
@@ -168,10 +164,10 @@ fun processChunksUnified(
     var currentTokens = 0
     val tokenModel = (globalConfig["tiktoken_model"] as? String)?.ifBlank { DEFAULT_TIKTOKEN_MODEL } ?: DEFAULT_TIKTOKEN_MODEL
 
-    // Ensure chunks are unique by content, preserving order
-    val distinctChunks = uniqueChunks.distinctBy { it["content"] as? String }
+    // Keep distinct sources even when their text is identical.
+    val distinctChunks = uniqueChunks.distinctBy { it["chunk_id"] ?: it["id"] ?: it["content"] }
 
-    for (chunk in distinctChunks) {
+    for (chunk in rankChunks(query, distinctChunks, queryParam, globalConfig)) {
         val content = chunk["content"] as? String ?: ""
         val chunkTokens = countTokensWithJTokKit(content, tokenModel)
 

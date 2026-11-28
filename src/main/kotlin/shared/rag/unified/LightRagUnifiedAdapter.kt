@@ -141,12 +141,12 @@ class LightRagUnifiedAdapter(
         val data = asStringMap(raw["data"])
 
         val contextList = asStringList(data["context"])
-        if (contextList.isNotEmpty()) return textContextItems(contextList)
+        if (data["context"] is List<*>) return textContextItems(contextList)
 
         val contextText = (data["context"] as? String)?.trim().orEmpty()
         if (contextText.isNotBlank()) return textContextItems(listOf(contextText))
 
-        val records = asStringMap(data["context_records"])
+        val records = asStringMap(data["context_records"]).ifEmpty { data.filterKeys { it == "chunks" } }
         if (records.isNotEmpty()) {
             val rows = mutableListOf<ContextItem>()
             records.forEach { (group, value) ->

@@ -6,6 +6,8 @@ import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
 import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
+import dev.langchain4j.model.output.Response
+import dev.langchain4j.model.scoring.ScoringModel
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -61,6 +63,35 @@ class NaiveQueryTest {
             hashingKv = hashingKv,
             systemPrompt = null,
         )
+    }
+
+    @Test
+    fun `naive reranking preserves tied scores and drops low or invalid scores from references`() =
+        runBlocking {
+            val rows = listOf("outside", "boundary", "tied", "invalid").map { mapOf("content" to it, "file_path" to "$it.txt") }
+            val scorer = ScoringModel { _, _ -> Response.from(listOf(0.49, 0.5, 0.5, Double.NaN)) }
+            val params = defaultParams(chunks = rows, onlyNeedContext = true, globalConfig = mapOf("rerank_model_func" to scorer))
+            val result = assertNotNull(naiveQuery(params))
+            assertEquals(listOf("boundary.txt", "tied.txt"), result.referenceList.map { it["file_path"] })
+            val filtered = assertNotNull(naiveQuery(params.copy(globalConfig = params.globalConfig + ("min_rerank_score" to 0.6))))
+            assertTrue(filtered.referenceList.isEmpty())
+        }
+
+    @Test
+    fun `reranking falls back on provider failure or unaligned scores and propagates cancellation`() {
+        val rows = listOf(mapOf("content" to "A"), mapOf("content" to "B"))
+        val param = QueryParam(chunkTopK = 1)
+        for (model in listOf(
+            ScoringModel { _, _ -> error("provider unavailable") },
+            ScoringModel { _, _ -> Response.from(listOf(0.9)) },
+            ScoringModel { _, _ -> Response.from(listOf(Double.NaN, Double.NEGATIVE_INFINITY)) },
+        )) {
+            assertEquals(rows.take(1), rankChunks("query", rows, param, mapOf("rerank_model_func" to model)))
+        }
+        val cancelled = ScoringModel { _, _ -> throw kotlinx.coroutines.CancellationException("cancelled") }
+        kotlin.test.assertFailsWith<kotlinx.coroutines.CancellationException> {
+            rankChunks("query", rows, param, mapOf("rerank_model_func" to cancelled))
+        }
     }
 
     /** Ensures blank queries return the fail response prompt. */

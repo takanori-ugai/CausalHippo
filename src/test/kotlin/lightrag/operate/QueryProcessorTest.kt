@@ -3,6 +3,8 @@ package lightrag.operate
 import dev.langchain4j.data.message.ChatMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
+import dev.langchain4j.model.output.Response
+import dev.langchain4j.model.scoring.ScoringModel
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -26,6 +28,32 @@ class QueryProcessorTest {
     private val textChunks = mockk<BaseKVStorage>(relaxed = true)
     private val chat = mockk<ChatModel>(relaxed = true)
     private val processor = QueryProcessor(graph, entities, relations, textChunks, chat, null, emptyMap())
+
+    @Test
+    fun `mix reranks all combined sources before the final chunk limit and builds matching references`() =
+        runBlocking {
+            val vectors = mockk<BaseVectorStorage>()
+            coEvery { vectors.query("question", 1) } returns listOf(mapOf("id" to "vector", "content" to "vector hit"))
+            coEvery { entities.query("term", any()) } returns listOf(mapOf("entity_name" to "A"))
+            coEvery { graph.getNodesBatch(listOf("A")) } returns mapOf("A" to mapOf("source_id" to "linked"))
+            coEvery { textChunks.getById("linked") } returns mapOf("content" to "graph hit", "file_path" to "graph.txt")
+            val scorer =
+                ScoringModel { docs, query ->
+                    assertEquals("question", query)
+                    assertEquals(listOf("vector hit", "graph hit"), docs.map { it.text() })
+                    Response.from(listOf(0.1, 0.9))
+                }
+            val config = mapOf("rerank_model_func" to scorer, "kg_chunk_pick_method" to "WEIGHT")
+            val mixed = QueryProcessor(graph, entities, relations, textChunks, chat, null, config)
+            val param = QueryParam(mode = "mix", onlyNeedContext = true, llKeywords = listOf("term"), chunkTopK = 1)
+            val result = assertNotNull(mixed.kgQuery("question", param, chunksVdb = vectors))
+            val row = (result.rawData?.get("chunks") as List<*>).single() as Map<*, *>
+            assertEquals("linked", row["id"])
+            assertEquals(0.9, row["rerank_score"])
+            assertEquals("graph.txt", result.referenceList.single()["file_path"])
+            val disabled = assertNotNull(mixed.kgQuery("question", param.copy(enableRerank = false), chunksVdb = vectors))
+            assertTrue("vector hit" in disabled.content.orEmpty())
+        }
 
     @Test
     fun `related chunks use cosine order and graph support when vectors are incomplete`() =

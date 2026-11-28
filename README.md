@@ -98,6 +98,11 @@ The repository now includes a unified adapter layer in `src/main/kotlin/shared/r
 - One factory entrypoint: `UnifiedRagFactory.create(...)`
 - Supported backends: `GraphRAG`, `YOUTURAG` (`RagId.YOUTU_RAG`), `LightRAG`, `PathRAG`, `HippoRAG`, `CausalRAG`, `CausalHippoRAG`
 
+For LightRAG chunk reranking, pass a LangChain4j `ScoringModel` as the `rerank_model_func` entry in
+`UnifiedRagFactory.create(..., overrides = ...)` or in the native `AddonConfig.extras` map.
+The default minimum score is 0.5. Set `min_rerank_score` to adjust it, or set
+`UnifiedQuery.extras["enableRerank"]` to `false` for a query that should keep retrieval order.
+
 Run the sample:
 
 ```bash

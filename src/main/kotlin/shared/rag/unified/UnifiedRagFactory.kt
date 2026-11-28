@@ -510,6 +510,8 @@ object UnifiedRagFactory {
     private fun buildLightRagAddonExtras(overrides: Map<String, Any?>): Map<String, Any> {
         val config = overrides.anyMap("persistenceConfig")
         val extras = mutableMapOf<String, Any>()
+        overrides["rerank_model_func"]?.let { extras["rerank_model_func"] = it }
+        overrides["min_rerank_score"]?.let { extras["min_rerank_score"] = it }
         val mongoUri = overrides.string("mongoUri") ?: config.string("connectionString") ?: config.string("uri")
         val mongoDatabase = overrides.string("mongoDatabase") ?: config.string("database")
         if (!mongoUri.isNullOrBlank()) extras["mongo_uri"] = mongoUri

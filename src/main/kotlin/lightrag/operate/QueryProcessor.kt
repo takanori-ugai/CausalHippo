@@ -430,7 +430,7 @@ class QueryProcessor(
         fun render(
             entities: String = "",
             relations: String = "",
-            chunks: List<Map<String, Any>> = emptyList(),
+            chunks: List<Map<String, Any?>> = emptyList(),
         ): String =
             Prompts.KG_QUERY_CONTEXT
                 .replace("{entities_str}", entities)
@@ -466,7 +466,7 @@ class QueryProcessor(
                 .flatMap { index -> sources.mapNotNull { it.getOrNull(index) } }
                 .filter { !it["content"]?.toString().isNullOrBlank() }
                 .distinctBy { it["chunk_id"] ?: it["id"] ?: it["content"] }
-                .let { if (queryParam.chunkTopK > 0) it.take(queryParam.chunkTopK) else it }
+                .let { rankChunks(query, it, queryParam, globalConfig) }
         val allChunks =
             fittingPrefix(chunks) { rows ->
                 countTokensWithJTokKit(render(entitiesStr, relationsStr, rows), model) <= queryParam.maxTotalTokens
@@ -486,7 +486,7 @@ class QueryProcessor(
     private fun retainedData(
         entities: List<Map<String, Any>>,
         relations: List<Map<String, Any>>,
-        chunks: List<Map<String, Any>>,
+        chunks: List<Map<String, Any?>>,
     ): Map<String, Any> {
         val records = mapOf("entities" to entities, "relations" to relations, "chunks" to chunks)
         val references =
@@ -527,14 +527,14 @@ class QueryProcessor(
             }" }"""
         }
 
-    private fun buildTextChunksStr(allChunks: List<Map<String, Any>>): String =
+    private fun buildTextChunksStr(allChunks: List<Map<String, Any?>>): String =
         allChunks
             .mapIndexed { index, chunk ->
                 val content = chunk["content"]?.toString() ?: ""
                 """{ "reference_id": "${index + 1}", "content": "${JsonUtils.escape(content)}" }"""
             }.joinToString("\n")
 
-    private fun buildReferenceListStr(allChunks: List<Map<String, Any>>): String =
+    private fun buildReferenceListStr(allChunks: List<Map<String, Any?>>): String =
         allChunks
             .mapIndexed { index, chunk ->
                 val filePath = chunk["file_path"] ?: "unknown_source"

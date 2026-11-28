@@ -6,6 +6,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import lightrag.operate.rankChunks
 import lightrag.operate.relationKey
 import lightrag.services.IngestionService
 import lightrag.services.QueryService
@@ -233,7 +234,14 @@ class LightRAG(
                     return@withLock queryService.queryPublishedGraph(stores, query, param)
                 }
                 if (param.onlyNeedContext && (param.mode == "naive" || (graph.nodes.isEmpty() && graph.edges.isEmpty()))) {
-                    val contextItems = retrieveContextFromUnifiedSpi(query, param.chunkTopK.coerceAtLeast(1))
+                    val candidates = retrieveContextFromUnifiedSpi(query, maxOf(param.topK, param.chunkTopK, 1))
+                    val contextItems =
+                        rankChunks(
+                            query,
+                            candidates.distinct().map { mapOf("content" to it) },
+                            param.copy(chunkTopK = param.chunkTopK.coerceAtLeast(1)),
+                            storageManager.chunksVdb.globalConfig,
+                        ).map { it.getValue("content").toString() }
                     return@withLock QueryResult(
                         content = contextItems.joinToString(separator = "\n\n"),
                         rawData = mapOf("data" to mapOf("context" to contextItems)),
@@ -663,7 +671,7 @@ class LightRAG(
             return lexicalCandidates
                 .map { candidate -> candidate to lexicalMatchScore(query, candidate) }
                 .sortedByDescending { it.second }
-                .take(topK.coerceAtLeast(1))
+                .take(topK)
                 .map { it.first }
         }
 
