@@ -643,12 +643,12 @@ class IndexIntegrityTest {
             every { getLlm(any()) } returns llm
             val rag = HippoRag(config.copy(qaTopK = 2))
             val docs = listOf(" Two\nBody 2 ", "One\nBody 1", "Unused")
-            val question = "Which passage?"
+            val question = "Which passage mentions \${prompt_user}?"
             val ranked = listOf(hipporag.utils.QuerySolution(question, docs))
             rag.ragQaWithSolutions(ranked)
             rag.ragQaDprWithSolutions(ranked)
             val expected =
-                "<prompt_user>\nWikipedia Title:  Two\nBody 2 \n\nWikipedia Title: One\nBody 1\n\nQuestion: $question\nThought: \n</prompt_user>"
+                "Wikipedia Title:  Two\nBody 2 \n\nWikipedia Title: One\nBody 1\n\nQuestion: $question\nThought: "
             assertEquals(listOf(expected, expected), prompts)
         }
 
