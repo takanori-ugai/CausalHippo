@@ -162,6 +162,24 @@ class UnifiedModeMappingTest {
         }
 
     @Test
+    fun `causal references-only and metadata-only requests agree across entry points`() =
+        runBlocking {
+            val delegate = mockk<CausalRAG>()
+            val adapter = CausalRagUnifiedAdapter(delegate)
+            val question = "  なぜ？\nWhy café?  "
+            val request = UnifiedQuery(text = "legacy text", includeAnswer = false, includeContext = false, includeReferences = true)
+            val params = causalrag.QueryParam(onlyNeedContext = true)
+            coEvery { delegate.aquery(question, params) } returns CausalRagRunResult("", listOf("source"), emptyList())
+            val references = adapter.query(question, request)
+            assertEquals(references, adapter.aquery(question, request))
+            assertEquals(listOf("source"), references.references.map { it.snippet })
+            assertEquals(emptyList(), references.context)
+            val metadata = request.copy(includeReferences = false)
+            assertEquals(adapter.query(question, metadata), adapter.aquery(question, metadata))
+            coVerify(exactly = 2) { delegate.aquery(any(), any()) }
+        }
+
+    @Test
     fun `causal hippo adapter maps maxPaths extra`() =
         runBlocking {
             val delegate = mockk<CausalHippoRAG>()

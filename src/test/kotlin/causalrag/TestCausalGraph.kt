@@ -4,13 +4,19 @@ import causalrag.causalgraph.builder.CausalGraphBuilder
 import causalrag.causalgraph.builder.CausalTriple
 import causalrag.causalgraph.graph.DirectedGraph
 import causalrag.causalgraph.retriever.CausalPathRetriever
+import causalrag.utils.EmbeddingModel
+import io.mockk.every
+import io.mockk.mockk
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CancellationException
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 /**
@@ -45,6 +51,28 @@ class TestCausalGraph {
     @AfterTest
     fun tearDown() {
         Files.deleteIfExists(tempFile)
+    }
+
+    @Test
+    fun invalidSnapshotsLeaveThePreviouslyIndexedGraphQueryable() {
+        val previous = builder.getGraph().edges()
+        val paths = retriever.retrievePaths("climate change")
+        assertTrue(previous.isNotEmpty())
+        for (invalid in listOf(
+            """{}""",
+            """{"edges":[false]}""",
+            """{"edges":[{"from":"rain"}]}""",
+            """{"edges":[{"to":"flood"}]}""",
+            """{"edges":[["rain","flood",{"weight":"NaN"}]]}""",
+            """{"nodes":{"rain":"rain"},"embeddings":{"rain":["Infinity"]}}""",
+        )) {
+            Files.writeString(tempFile, invalid)
+            assertTrue(!builder.load(tempFile.toString()), invalid)
+            assertEquals(previous, builder.getGraph().edges())
+            assertEquals(paths, retriever.retrievePaths("climate change"))
+        }
+        assertTrue(!builder.load(tempFile.parent.toString()))
+        assertEquals(previous, builder.getGraph().edges())
     }
 
     /**
@@ -125,6 +153,10 @@ class TestCausalGraph {
         assertEquals(2, newBuilder.getGraph().numberOfNodes())
         assertEquals(1, newBuilder.getGraph().numberOfEdges())
         assertTrue(hasRelation("climate change", "sea level rise", newBuilder))
+        val restored = CausalPathRetriever(newBuilder)
+        val reranker = causalrag.reranker.CausalPathReranker(restored, pathMatchWeight = 0.0)
+        val ranked = reranker.rerank("climate change", listOf("entity-a", "climate change"))
+        assertEquals("climate change" to 1.0, ranked.first())
     }
 
     /**
@@ -139,6 +171,30 @@ class TestCausalGraph {
                 path.isNotEmpty() && path.first().lowercase().contains("climate change")
             }
         assertTrue(hasClimatePath, "Should find paths starting with climate change")
+    }
+
+    @Test
+    fun pythonSnapshotRestoresWeightedDirectedEdgesVariantsAndIsolatedNodes() {
+        Files.writeString(
+            tempFile,
+            """{"nodes":{"1":"rain","2":"flood","3":"heat"},"variants":{"1":["rainfall"]},"edges":[["1","2",{"weight":0.75}]]}""",
+        )
+        val graph = CausalGraphBuilder(extractorMethod = "rule", embeddingApiKey = "")
+        assertTrue(graph.load(tempFile.toString()))
+        assertEquals(setOf("1", "2", "3"), graph.getGraph().nodes())
+        assertEquals(
+            0.75,
+            graph
+                .getGraph()
+                .edges()
+                .single()
+                .weight,
+        )
+        assertEquals(setOf("2"), graph.getGraph().successors("1"))
+        assertEquals(listOf("rain", "rainfall"), graph.getNodeVariants("1"))
+        Files.writeString(tempFile, """{"nodes":{},"edges":[["broken"]]}""")
+        assertTrue(!graph.load(tempFile.toString()))
+        assertEquals(setOf("2"), graph.getGraph().successors("1"))
     }
 
     @Test
@@ -261,5 +317,18 @@ class TestCausalGraph {
             val toText = nodeText[edge.to] ?: edge.to
             fromText.equals(cause, ignoreCase = true) && toText.equals(effect, ignoreCase = true)
         }
+    }
+
+    @Test
+    fun cancelledQueryEmbeddingPropagatesToTheCaller() {
+        val encoder = mockk<EmbeddingModel>()
+        val cancelled = CancellationException("query cancelled")
+        every { encoder.encode("query") } throws cancelled
+        val graph = CausalGraphBuilder(embeddingModel = encoder)
+        val failure =
+            assertFailsWith<CancellationException> {
+                CausalPathRetriever(graph).retrieveNodes("query", 5, 0.5, mapOf("rain" to doubleArrayOf(1.0)))
+            }
+        assertSame(cancelled, failure)
     }
 }

@@ -3,6 +3,8 @@ package causalrag.utils
 import dev.langchain4j.model.openaiofficial.OpenAiOfficialEmbeddingModel
 import kotlin.math.sqrt
 
+internal val WORD_TOKENS = Regex("[\\p{L}\\p{N}_]+")
+
 /**
  * Minimal embedding model contract used across retrieval and graph components.
  */
@@ -45,21 +47,30 @@ class LangChain4jEmbeddingModel(
 class SimpleHashEmbedding(
     private val dimension: Int = 384,
 ) : EmbeddingModel {
-    override fun encode(text: String): DoubleArray {
+    override fun encode(text: String): DoubleArray = hashTokens(WORD_TOKENS.findAll(text.lowercase()))
+
+    internal fun upgradeLegacyVector(
+        text: String,
+        stored: DoubleArray,
+    ): DoubleArray {
+        if (stored.size != dimension || text.all { it.code < 128 }) return stored
+        val old = hashTokens(ASCII_TOKENS.findAll(text.lowercase()))
+        return if (old.contentEquals(stored)) encode(text) else stored
+    }
+
+    private fun hashTokens(matches: Sequence<MatchResult>): DoubleArray {
         val vector = DoubleArray(dimension)
-        val tokens = tokenize(text)
-        for (token in tokens) {
-            val idx = (token.hashCode() and Int.MAX_VALUE) % dimension
+        for (match in matches) {
+            val idx = (match.value.hashCode() and Int.MAX_VALUE) % dimension
             vector[idx] += 1.0
         }
         return l2Normalize(vector)
     }
 
-    private fun tokenize(text: String): List<String> =
-        Regex("[A-Za-z0-9_]+")
-            .findAll(text.lowercase())
-            .map { it.value }
-            .toList()
+    companion object {
+        internal const val PROVIDER = "hash-unicode"
+        private val ASCII_TOKENS = Regex("[A-Za-z0-9_]+")
+    }
 }
 
 /**

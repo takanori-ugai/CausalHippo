@@ -42,7 +42,7 @@ class CausalPathReranker(
         val pathNodes: List<String>
         val causalPaths: List<List<String>>
         try {
-            pathNodes = retriever.retrievePathNodes(query)
+            pathNodes = retriever.retrievePathNodeLabels(query)
             causalPaths = retriever.retrievePaths(query, maxPaths = 3)
             if (pathNodes.isEmpty()) {
                 logger.warn { "No causal nodes found for query: $query" }
@@ -57,7 +57,7 @@ class CausalPathReranker(
         for ((index, passage) in candidates.withIndex()) {
             val nodeScore = calculateNodeOverlap(passage, pathNodes)
             val pathScore = calculatePathStructure(passage, causalPaths)
-            val semanticScore = metadata?.getOrNull(index)?.get("score") as? Double ?: 0.0
+            val semanticScore = (metadata?.getOrNull(index)?.get("score") as? Number)?.toDouble()?.takeIf { it.isFinite() } ?: 0.0
             val finalScore =
                 nodeScore * nodeMatchWeight +
                     pathScore * pathMatchWeight +
@@ -79,16 +79,11 @@ class CausalPathReranker(
     ): Double {
         if (nodes.isEmpty()) return 0.0
         val passageLower = passage.lowercase()
-        val eligibleNodes = nodes.filter { it.length >= minNodeLength }
-        if (eligibleNodes.isEmpty()) return 0.0
-        var matchCount = 0
-        for (node in eligibleNodes) {
-            if (passageLower.contains(node.lowercase())) {
-                matchCount += 1
-            }
-        }
-        return matchCount.toDouble() / eligibleNodes.size.toDouble()
+        val matches = nodes.count { isMatchable(it) && passageLower.contains(it.lowercase()) }
+        return matches.toDouble() / nodes.size
     }
+
+    private fun isMatchable(node: String): Boolean = node.codePointCount(0, node.length) >= minNodeLength
 
     private fun calculatePathStructure(
         passage: String,
@@ -100,21 +95,18 @@ class CausalPathReranker(
         for (path in paths) {
             if (path.size < 2) continue
             var pairMatches = 0.0
-            var totalPairs = 0
+            val totalPairs = path.size - 1
             for (i in 0 until path.size - 1) {
                 val cause = path[i].lowercase()
                 val effect = path[i + 1].lowercase()
-                if (cause.length < minNodeLength || effect.length < minNodeLength) continue
-                totalPairs += 1
+                if (!isMatchable(cause) || !isMatchable(effect)) continue
                 if (passageLower.contains(cause) && passageLower.contains(effect)) {
                     val causePos = passageLower.indexOf(cause)
                     val effectPos = passageLower.indexOf(effect)
                     pairMatches += if (causePos < effectPos) 1.5 else 0.5
                 }
             }
-            if (totalPairs > 0) {
-                pathScores.add(pairMatches / totalPairs.toDouble())
-            }
+            pathScores.add(pairMatches / totalPairs)
         }
         return if (pathScores.isNotEmpty()) pathScores.average() else 0.0
     }
@@ -135,7 +127,7 @@ class CausalPathReranker(
         val (pathNodes, causalPaths) = getQueryContext(query)
         val nodeMatches =
             pathNodes.filter { node ->
-                node.length >= minNodeLength && candidate.lowercase().contains(node.lowercase())
+                isMatchable(node) && candidate.lowercase().contains(node.lowercase())
             }
         val pathMatches = mutableListOf<String>()
         for (path in causalPaths) {
@@ -144,8 +136,8 @@ class CausalPathReranker(
                 val cause = path[i].lowercase()
                 val effect = path[i + 1].lowercase()
                 if (
-                    cause.length >= minNodeLength &&
-                    effect.length >= minNodeLength &&
+                    isMatchable(cause) &&
+                    isMatchable(effect) &&
                     candidate.lowercase().contains(cause) &&
                     candidate.lowercase().contains(effect)
                 ) {
@@ -180,7 +172,7 @@ class CausalPathReranker(
 
     private fun getQueryContext(query: String): Pair<List<String>, List<List<String>>> =
         try {
-            val nodes = retriever.retrievePathNodes(query)
+            val nodes = retriever.retrievePathNodeLabels(query)
             val paths = retriever.retrievePaths(query, maxPaths = 3)
             nodes to paths
         } catch (ex: RuntimeException) {

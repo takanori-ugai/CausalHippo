@@ -40,7 +40,7 @@ class HybridIntegrityTest {
         val graph = mockk<CausalPathRetriever>()
         val semantic = mockk<SemanticRetriever>()
         every { semantic.searchWithScores(any(), any()) } returns listOf("rain causes flooding" to 0.8, "weather" to 0.6)
-        every { graph.retrievePathNodes(any(), any(), any(), any()) } returns listOf("rain", "flooding")
+        every { graph.retrievePathNodeLabels(any()) } returns listOf("rain", "flooding")
         every { graph.retrievePaths(any(), any(), any(), any()) } returns listOf(listOf("rain", "flooding"))
         every { graph.retrieveNodes(any(), any(), any()) } returns listOf("rain" to 1.0, "flooding" to 0.5)
         val retriever =

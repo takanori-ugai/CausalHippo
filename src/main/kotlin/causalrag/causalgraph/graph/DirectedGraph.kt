@@ -7,6 +7,11 @@ class DirectedGraph {
     private val outEdges: MutableMap<String, MutableMap<String, Double>> = mutableMapOf()
     private val inEdges: MutableMap<String, MutableSet<String>> = mutableMapOf()
 
+    internal fun addNode(node: String) {
+        outEdges.getOrPut(node) { mutableMapOf() }
+        inEdges.getOrPut(node) { mutableSetOf() }
+    }
+
     /**
      * Adds or updates a directed edge.
      *
@@ -267,7 +272,14 @@ class DirectedGraph {
         end: String,
         maxDepth: Int,
         limit: Int = Int.MAX_VALUE,
-        minDepth: Int = 0,
+    ): List<List<String>> = findPaths(start, end, maxDepth, limit, minDepth = 0)
+
+    private fun findPaths(
+        start: String,
+        end: String,
+        maxDepth: Int,
+        limit: Int,
+        minDepth: Int,
     ): List<List<String>> {
         val results = mutableListOf<List<String>>()
 

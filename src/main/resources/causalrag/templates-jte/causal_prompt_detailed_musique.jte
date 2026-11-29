@@ -11,7 +11,6 @@ You are a causal reasoning assistant. Answer the following question using:
 3. Your understanding of how causes lead to effects
 
 Ensure your answer reflects the causal mechanisms described in the context.
-Note: pathSummaries[0] is the overall summary; pathSummaries[1..] correspond to each causal path in order.
 
 @if(pathSummaries != null && !pathSummaries.isEmpty())
 Causal overview: ${pathSummaries.get(0)}

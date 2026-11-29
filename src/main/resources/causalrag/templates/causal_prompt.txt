@@ -5,6 +5,10 @@ You are a causal reasoning assistant. Answer the following question using:
 
 Ensure your answer reflects the causal mechanisms described in the context.
 
+{% if path_summaries and path_summaries|length > 0 %}
+Causal overview: {{ path_summaries[0] }}
+{% endif %}
+
 {% if causal_paths %}
 Relevant causal relationships:
 {% for path in causal_paths %}

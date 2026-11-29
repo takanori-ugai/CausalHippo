@@ -532,7 +532,7 @@ private fun createCausalHippoAblationRunner(config: CausalRunConfig): CausalCond
             val queryStart = System.nanoTime()
             val candidateDetails = pipeline.hybridRetriever.retrieveWithDetails(sample.question, topK = config.topK)
             val context = candidateDetails.map { it["passage"] as String }.take(config.topK)
-            val causalNodes = pipeline.graphRetriever.retrievePathNodes(sample.question)
+            val causalNodes = pipeline.graphRetriever.retrievePathNodeLabels(sample.question)
             val causalPaths = pipeline.graphRetriever.retrievePaths(sample.question, maxPaths = 3)
             val prompt =
                 buildPrompt(

@@ -1,6 +1,7 @@
 package causalrag.generator.promptbuilder
 
 import shared.chunking.countTokensWithJTokKit
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -37,8 +38,38 @@ class PromptBuilderTest {
         assertContains(prompt, "Relevant causal relationships:")
         assertContains(prompt, "Climate change → Rising sea levels → Coastal flooding")
         assertContains(prompt, "Question: What causes coastal flooding?")
-        assertContains(prompt, "Final answer requirements:")
-        assertContains(prompt, "Final answer:")
+        assertContains(prompt, "Answer (explain the causal relationships that lead to your conclusion):")
+        assertTrue("No explanation" !in prompt)
+    }
+
+    @Test
+    fun basicIncludesTheQuerySpecificOverview() {
+        val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+        io.mockk.every { llm.generate(any(), any(), any(), any(), any(), any()) } returns "Higher seas increase flood risk."
+        val prompt = buildPrompt(query, passages, causalPaths, templateStyle = "basic", llmInterface = llm)
+        assertContains(prompt, "Causal overview: Higher seas increase flood risk.")
+        assertContains(prompt, "Question: $query")
+    }
+
+    @Test
+    fun musiqueKeepsItsShortAnswerInstructionInBothRenderers() {
+        val directory =
+            java.nio.file.Files
+                .createTempDirectory("causal-fallback")
+        try {
+            for (dir in listOf(null, directory.toString())) {
+                val prompt = buildPrompt(query, passages, causalPaths, templateStyle = "detailed_musique", templatesDir = dir)
+                assertContains(prompt, "Return only the shortest possible answer span.")
+                assertTrue(prompt.trimEnd().endsWith("Final answer:"))
+            }
+            java.nio.file.Files
+                .writeString(directory.resolve("causal_prompt.jte"), "@param String query\nGeneric")
+            java.nio.file.Files
+                .writeString(directory.resolve("causal_prompt_custom.txt"), "Specific {{ query }}")
+            assertEquals("Specific $query", buildPrompt(query, passages, templateStyle = "custom", templatesDir = directory.toString()))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -71,6 +102,63 @@ class PromptBuilderTest {
         assertContains(prompt, "\"answer\":\"<short answer span>\"")
         assertContains(prompt, "\"explanation\":\"<causal explanation>\"")
         assertContains(prompt, "JSON response:")
+    }
+
+    @Test
+    fun conceptsAloneDoNotAssertOrSummarizeAnEdge() {
+        val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+        val prompt = buildPrompt(query, passages, causalNodes = listOf("rain", "heat"), llmInterface = llm)
+        assertContains(prompt, "Causal concepts: rain, heat")
+        assertTrue("rain → heat" !in prompt)
+        io.mockk.verify(exactly = 0) { llm.generate(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun overviewAndExplanationsCoverEverySelectedPath() {
+        val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+        val paths = (1..6).map { listOf("rain $it", "flood $it") }
+        io.mockk.every { llm.generate(any(), any(), any(), any(), any(), any()) } returns "Overview."
+        val result = PromptBuilder(llmInterface = llm).buildBudgetedPrompt(query, passages, paths, 2_000, summarize = true)
+        assertContains(result.text, "Rain 6 leads to flood 6.")
+        io.mockk.verify(exactly = 1) {
+            llm.generate(match { it.contains(query) && it.contains("rain 6 -> flood 6") }, 0.3, 150, false, false, false)
+        }
+    }
+
+    @Test
+    fun lowerRankedPassagesCannotCrowdOutTheFirstFittingCausalPath() {
+        val builder = PromptBuilder()
+        val budget = countTokensWithJTokKit(builder.buildPrompt(query, passages.take(1), causalPaths))
+        val first = passages.first()
+        val extras = (1..10).map { "evidence $it" }
+        val result = builder.buildBudgetedPrompt(query, listOf(first) + extras, causalPaths, budget, summarize = false)
+        assertEquals(listOf(first), result.passages)
+        assertEquals(causalPaths, result.paths)
+        assertEquals(budget, countTokensWithJTokKit(result.text))
+    }
+
+    @Test
+    fun textTemplatesPreservePassageTextPathsAndTheirCorrespondingSummaries() {
+        val directory =
+            java.nio.file.Files
+                .createTempDirectory("causal-text-templates")
+        try {
+            val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+            io.mockk.every { llm.generate(any(), any(), any(), any(), any(), any()) } returns "Overview."
+            val builder = PromptBuilder(llmInterface = llm, templatesDir = directory.toString())
+            val result =
+                builder.buildPrompt(
+                    query,
+                    listOf("literal {{ query }}", "source two"),
+                    listOf(listOf("rain", "flood"), listOf("heat", "drought")),
+                )
+            assertContains(result, "[1] literal {{ query }}")
+            assertContains(result, "[2] source two")
+            assertContains(result, "[2] heat → drought")
+            assertContains(result, "In other words: Heat leads to drought.")
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test
@@ -167,5 +255,21 @@ class PromptBuilderTest {
         assertEquals(listOf(short), result.passages)
         assertEquals(listOf(usablePath), result.paths)
         assertTrue(countTokensWithJTokKit(result.text) <= budget)
+    }
+
+    @Test
+    fun emptyPathLoopInCustomTemplateKeepsThePassagesAndQuestion() {
+        val directory = Files.createTempDirectory("causal-text-template")
+        try {
+            Files.writeString(
+                directory.resolve("causal_prompt_custom.txt"),
+                "{% for path in causal_paths %}PATH: {{ path }}{% endfor %}" +
+                    "{% for passage in passages %}{{ passage }} {% endfor %}{{ query }}",
+            )
+            val prompt = buildPrompt(query, passages, emptyList(), templateStyle = "custom", templatesDir = directory.toString())
+            assertEquals((passages + query).joinToString(" "), prompt)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 }
