@@ -235,10 +235,10 @@ class CausalHippoPipeline(
         maxPaths: Int,
         summarize: Boolean,
     ): PromptBuilder.BudgetedPrompt =
-        promptBuilder.buildBudgetedPrompt(
+        promptBuilder.buildBudgetedContext(
             query,
             current.hybrid.retrieve(query, topK = topK.coerceAtLeast(1)),
-            retrieveCausalPaths(query, maxPaths),
+            current.paths.retrieveContextPaths(query, maxPaths),
             effectivePromptContextTokenBudget,
             summarize,
         )

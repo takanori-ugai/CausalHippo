@@ -15,6 +15,12 @@ data class CausalDiscovery(
     val closestScores: List<Double>,
 )
 
+/** Public-facing node labels and the directed edge predicates available for generation. */
+internal data class CausalContextPath(
+    val nodes: List<String>,
+    val description: String? = null,
+)
+
 /**
  * Retrieves graph nodes and paths relevant to a natural-language query.
  *
@@ -149,11 +155,42 @@ class CausalPathRetriever(
         maxPaths: Int = 5,
         minPathLength: Int = 2,
         maxPathLength: Int = if (restrictToExpandedSubgraph) discoveryHops else 4,
+    ): List<List<String>> = retrievePathIds(query, maxPaths, minPathLength, maxPathLength).map(::pathLabels)
+
+    internal fun retrieveContextPaths(
+        query: String,
+        maxPaths: Int,
+    ): List<CausalContextPath> =
+        retrievePathIds(query, maxPaths, 2, discoveryHops).map { ids ->
+            val nodes = pathLabels(ids)
+            val relations = ids.zipWithNext(builder::edgeRelations)
+            val description =
+                if (relations.any { it.isNotEmpty() }) {
+                    buildString {
+                        append(nodes.first())
+                        relations.forEachIndexed { index, predicates ->
+                            if (predicates.isEmpty()) append(" → ") else append(predicates.sorted().joinToString(" / ", " —[", "]→ "))
+                            append(nodes[index + 1])
+                        }
+                    }
+                } else {
+                    null
+                }
+            CausalContextPath(nodes, description)
+        }
+
+    private fun retrievePathIds(
+        query: String,
+        maxPaths: Int,
+        minPathLength: Int,
+        maxPathLength: Int,
     ): List<List<String>> {
         if (maxPaths <= 0) return emptyList()
         val region = neighborhood(query, topK = 5, maxHops = if (restrictToExpandedSubgraph) discoveryHops else 1, includeSimilar = true)
         return pathsIn(region, maxPaths, minPathLength, maxPathLength)
     }
+
+    private fun pathLabels(ids: List<String>): List<String> = ids.map { nodeText[it] ?: it }
 
     internal fun discoverForWeighting(
         query: String,
@@ -165,7 +202,7 @@ class CausalPathRetriever(
         val region = neighborhood(graph, seeds, discoveryHops, embeddings)
         return CausalDiscovery(
             region.nodes.map { nodeText[it] ?: it },
-            pathsIn(region, maxPaths, 2, discoveryHops),
+            pathsIn(region, maxPaths, 2, discoveryHops).map(::pathLabels),
             ranked.take(2).map { it.second },
         )
     }
@@ -179,7 +216,6 @@ class CausalPathRetriever(
         val pathLimit = if (restrictToExpandedSubgraph) minOf(discoveryHops, maxPathLength) else maxPathLength
         return region.graph
             .shortestRelevantPaths(region.nodes, maxPaths, minPathLength, pathLimit, region.seeds.takeIf { restrictToExpandedSubgraph })
-            .map { path -> path.map { nodeText[it] ?: it } }
     }
 
     /**

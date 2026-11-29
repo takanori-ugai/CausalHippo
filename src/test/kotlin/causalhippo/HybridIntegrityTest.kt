@@ -2,6 +2,7 @@ package causalhippo
 
 import causalrag.causalgraph.builder.CausalGraphBuilder
 import causalrag.causalgraph.graph.DirectedGraph
+import causalrag.causalgraph.retriever.CausalContextPath
 import causalrag.causalgraph.retriever.CausalDiscovery
 import causalrag.causalgraph.retriever.CausalPathRetriever
 import causalrag.generator.llm.LLMInterface
@@ -593,6 +594,29 @@ class HybridIntegrityTest {
         }
 
     @Test
+    fun contextPreservesPreventiveRelationsInBothSummaryAndAnswerInputs() =
+        fixture { config, hippo, _ ->
+            val prompts = mutableListOf<String>()
+            every { anyConstructed<LLMInterface>().generate(any(), any(), any(), any(), any(), any()) } answers {
+                val prompt = firstArg<String>()
+                prompts.add(prompt)
+                if ("TEXT:\n" in prompt) """[{"cause":"drainage","relation":"prevents","effect":"flooding"}]""" else "Evidence."
+            }
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            pipeline.index(listOf("Drainage prevents flooding."))
+            val raw = pipeline.preparePrompt("drainage", 5, 1, summarize = false)
+            assertEquals(listOf(listOf("drainage", "flooding")), raw.paths)
+            val edge = "drainage —[prevents]→ flooding"
+            assertTrue(edge in raw.text)
+            prompts.clear()
+            val answer = pipeline.runWithContext("drainage", 5, 1)
+            assertEquals(raw.paths, answer.causalPaths)
+            assertEquals(raw.passages, answer.context)
+            assertTrue(prompts.size >= 2 && prompts.all { edge in it })
+            assertFalse(prompts.last().contains("Drainage leads to flooding", ignoreCase = true))
+        }
+
+    @Test
     fun generationReceivesOnlyTheReportedPaths() =
         fixture { config, hippo, _ ->
             val prompts = mutableListOf<String>()
@@ -613,7 +637,7 @@ class HybridIntegrityTest {
             assertEquals(1, result.causalPaths.size)
             assertEquals(result.causalPaths, evidence.causalPaths)
             assertEquals(result.context, evidence.context)
-            assertTrue(result.causalPaths.single().joinToString(" → ") in prompts.last())
+            assertTrue(result.causalPaths.single().joinToString(" —[causes]→ ") in prompts.last())
         }
 
     @Test
@@ -624,6 +648,22 @@ class HybridIntegrityTest {
         assertFalse(supportsDirectedRelation("It is false that rainfall causes flooding.", "rainfall", "flooding"))
         assertFalse(supportsDirectedRelation("Rainfall and flooding were reported.", "rainfall", "flooding"))
         assertFalse(supportsDirectedRelation("Flooding causes rainfall.", "rainfall", "flooding"))
+    }
+
+    @Test
+    fun contextBudgetCountsPredicateTextBeforeReportingPaths() {
+        val builder = PromptBuilder()
+        val passages = listOf(first, second)
+        val query = "What affects flooding?"
+        val nodes = listOf("rain", "flooding")
+        val budget = countTokensWithJTokKit(builder.buildPrompt(query, passages, listOf(nodes)))
+        val longEdge = CausalContextPath(nodes, "rain —[" + "qualifier ".repeat(budget) + "]→ flooding")
+        val legacy = CausalContextPath(nodes)
+        val context = builder.buildBudgetedContext(query, passages, listOf(longEdge, legacy), budget, summarize = false)
+        assertEquals(passages, context.passages)
+        assertEquals(listOf(nodes), context.paths)
+        assertTrue("qualifier" !in context.text)
+        assertEquals(budget, countTokensWithJTokKit(context.text))
     }
 
     @Test

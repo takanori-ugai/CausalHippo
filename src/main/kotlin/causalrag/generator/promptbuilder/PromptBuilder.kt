@@ -1,5 +1,6 @@
 package causalrag.generator.promptbuilder
 
+import causalrag.causalgraph.retriever.CausalContextPath
 import causalrag.generator.llm.LLMInterface
 import io.github.oshai.kotlinlogging.KotlinLogging
 import shared.chunking.countTokensWithJTokKit
@@ -39,7 +40,7 @@ class PromptBuilder(
     ): String {
         val pathSummaries =
             if (!causalPaths.isNullOrEmpty() && llmInterface != null) {
-                generateCausalSummaries(causalPaths, query)
+                generateCausalSummaries(causalPaths.map(::CausalContextPath), query)
             } else {
                 null
             }
@@ -59,15 +60,23 @@ class PromptBuilder(
         paths: List<List<String>>,
         budget: Int,
         summarize: Boolean,
+    ): BudgetedPrompt = buildBudgetedContext(query, passages, paths.map(::CausalContextPath), budget, summarize)
+
+    internal fun buildBudgetedContext(
+        query: String,
+        passages: List<String>,
+        paths: List<CausalContextPath>,
+        budget: Int,
+        summarize: Boolean,
     ): BudgetedPrompt {
         fun render(
             selectedPassages: List<String>,
-            selectedPaths: List<List<String>>,
+            selectedPaths: List<CausalContextPath>,
             summaries: List<String>? = null,
-        ): String = renderPrompt(query, selectedPassages, selectedPaths, null, summaries)
+        ): String = renderPrompt(query, selectedPassages, selectedPaths.map { it.description?.let(::listOf) ?: it.nodes }, null, summaries)
 
         val selectedPassages = mutableListOf<String>()
-        val selectedPaths = mutableListOf<List<String>>()
+        val selectedPaths = mutableListOf<CausalContextPath>()
         var prompt = render(selectedPassages, selectedPaths)
         require(countTokensWithJTokKit(prompt) <= budget) { "Question and prompt template exceed the CausalRAG prompt token budget" }
 
@@ -98,7 +107,7 @@ class PromptBuilder(
             val candidate = render(selectedPassages, selectedPaths, summaries)
             if (countTokensWithJTokKit(candidate) <= budget) prompt = candidate
         }
-        return BudgetedPrompt(prompt, selectedPassages, selectedPaths)
+        return BudgetedPrompt(prompt, selectedPassages, selectedPaths.map { it.nodes })
     }
 
     private fun renderPrompt(
@@ -145,13 +154,13 @@ class PromptBuilder(
     }
 
     private fun generateCausalSummaries(
-        causalPaths: List<List<String>>,
+        causalPaths: List<CausalContextPath>,
         query: String,
         budget: Int = Int.MAX_VALUE,
     ): List<String> {
         if (llmInterface == null) return emptyList()
         return try {
-            val allPathsText = causalPaths.joinToString("\n") { it.joinToString(" -> ") }
+            val allPathsText = causalPaths.joinToString("\n") { it.description ?: it.nodes.joinToString(" -> ") }
             val overviewPrompt = """Summarize the following causal relationships as they relate to: "$query"
 
 Causal paths:
@@ -160,11 +169,12 @@ $allPathsText
 Provide a concise summary (1-2 sentences) that captures the key causal mechanisms:"""
             if (countTokensWithJTokKit(overviewPrompt) > budget) return emptyList()
             val overview = llmInterface.generate(overviewPrompt, temperature = 0.3, maxTokens = 150)
+            if (causalPaths.any { it.description != null }) return listOf(overview.trim())
             val summaries = mutableListOf<String>()
             summaries.add(overview.trim())
             for (path in causalPaths) {
-                val pathText = path.joinToString(" -> ")
-                if (path.size <= 3) {
+                val pathText = path.nodes.joinToString(" -> ")
+                if (path.nodes.size <= 3) {
                     summaries.add(rewriteAsNaturalLanguage(pathText))
                 } else {
                     val summaryPrompt = """Convert this causal relationship path into a natural language explanation:
