@@ -103,6 +103,12 @@ For LightRAG chunk reranking, pass a LangChain4j `ScoringModel` as the `rerank_m
 The default minimum score is 0.5. Set `min_rerank_score` to adjust it, or set
 `UnifiedQuery.extras["enableRerank"]` to `false` for a query that should keep retrieval order.
 
+LightRAG's native `saveGraph` writes a JSON checkpoint containing the graph, source documents, processing
+status, chunks, and stored embeddings. `loadGraph` also accepts older node/edge snapshots. Those snapshots
+can recover graph structure only. With SPI retrieval enabled, the checkpoint is a directory. Copy the entire
+directory to move it. Saving again publishes a new manifest and reuses identical payloads. Older payloads
+remain available to concurrent readers. To compact a checkpoint, save the current index to a fresh directory.
+
 Run the sample:
 
 ```bash

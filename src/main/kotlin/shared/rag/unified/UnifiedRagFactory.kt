@@ -8,6 +8,7 @@ import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import hipporag.HippoRAG
 import hipporag.config.BaseConfig
+import kotlinx.coroutines.runBlocking
 import lightrag.core.LightRAG
 import lightrag.core.Neo4jConfig
 import lightrag.di.createLightRagRuntime
@@ -239,6 +240,7 @@ object UnifiedRagFactory {
                     appConfigTransform = appTransform,
                 )
             }
+        runBlocking { runtime.storageManager.initialize() }
         val rag =
             LightRAG(
                 ingestionService = runtime.ingestionService,

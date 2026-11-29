@@ -93,17 +93,24 @@ class JsonDocStatusStorage(
     override suspend fun getById(id: String): Map<String, Any>? =
         mutex.withLock {
             docs[id]?.let {
-                mapOf(
-                    "status" to it.status.value,
-                    "content_summary" to it.contentSummary,
-                    "content_length" to it.contentLength,
-                    "created_at" to it.createdAt,
-                    "updated_at" to it.updatedAt,
-                    "file_path" to it.filePath,
-                    "track_id" to (it.trackId ?: ""),
-                    "chunks_count" to (it.chunksCount ?: 0),
-                    "error_msg" to (it.errorMsg ?: ""),
-                )
+                buildMap<String, Any> {
+                    putAll(
+                        mapOf(
+                            "status" to it.status.value,
+                            "content_summary" to it.contentSummary,
+                            "content_length" to it.contentLength,
+                            "created_at" to it.createdAt,
+                            "updated_at" to it.updatedAt,
+                            "file_path" to it.filePath,
+                        ),
+                    )
+                    it.trackId?.let { value -> put("track_id", value) }
+                    it.chunksCount?.let { value -> put("chunks_count", value) }
+                    it.chunksList?.let { value -> put("chunks_list", value) }
+                    it.errorMsg?.let { value -> put("error_msg", value) }
+                    put("metadata", it.metadata)
+                    it.multimodalProcessed?.let { value -> put("multimodal_processed", value) }
+                }
             }
         }
 
@@ -112,6 +119,8 @@ class JsonDocStatusStorage(
      * @param ids The IDs of the documents to get.
      * @return A list of maps representing the documents.
      */
+    override suspend fun keys(): Set<String> = mutex.withLock { docs.keys.toSet() }
+
     override suspend fun getByIds(ids: List<String>): List<Map<String, Any>> = ids.mapNotNull { getById(it) }
 
     /**
@@ -146,6 +155,12 @@ class JsonDocStatusStorage(
                         updatedAt = map["updated_at"] as? String ?: existing?.updatedAt ?: "",
                         filePath = map["file_path"] as? String ?: existing?.filePath ?: "",
                         trackId = map["track_id"] as? String ?: existing?.trackId,
+                        chunksCount = map["chunks_count"]?.toString()?.toIntOrNull() ?: existing?.chunksCount,
+                        chunksList = (map["chunks_list"] as? List<*>)?.map { it.toString() } ?: existing?.chunksList,
+                        metadata =
+                            (map["metadata"] as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value.toString() }
+                                ?: existing?.metadata.orEmpty(),
+                        multimodalProcessed = map["multimodal_processed"] as? Boolean ?: existing?.multimodalProcessed,
                         errorMsg = map["error_msg"] as? String ?: existing?.errorMsg,
                     )
                 docs[id] = newDoc
