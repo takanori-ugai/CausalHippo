@@ -20,6 +20,8 @@ import dev.langchain4j.model.openai.OpenAiStreamingChatModel
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import shared.rag.CommonRag
 import shared.rag.CommonVectorStorage
 import java.nio.file.Files
@@ -29,6 +31,14 @@ import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Comparator
+
+private const val SNAPSHOT_INPUT = ".graphrag-input"
+private const val QUERY_ONLY_MARKER = ".graphrag-query-only"
+internal const val LEGACY_EMBEDDING_MODEL = "text-embedding-3-small"
+internal const val EMBEDDING_MODEL_FILE = ".graphrag-embedding-model"
+
+private fun queryApiKey(): String =
+    System.getenv("OPENAI_API_KEY") ?: error("OPENAI_API_KEY environment variable is required for GraphRAG queries and vector operations.")
 
 private fun defaultGraphRagWorkingDir(): Path =
     Path.of(
@@ -52,20 +62,51 @@ data class QueryParam(
     val maxIterations: Int = 3,
     val chatModelName: String? = null,
     val embeddingModelName: String? = null,
+    val includeAnswer: Boolean = true,
 )
 
-class GraphRAG(
-    private val rootDir: Path = defaultGraphRagWorkingDir(),
-    private val inputDir: Path = rootDir.resolve("input"),
-    private val outputDir: Path = rootDir.resolve("output"),
-    private val updateOutputDir: Path = rootDir.resolve("update_output"),
-    private val defaultChatModelName: String = "gpt-4o-mini",
-    private val defaultEmbeddingModelName: String = "text-embedding-3-small",
+class GraphRAG internal constructor(
+    private val rootDir: Path,
+    private val inputDir: Path,
+    private val outputDir: Path,
+    private val updateOutputDir: Path,
+    private val defaultChatModelName: String,
+    private val defaultEmbeddingModelName: String,
+    private val queryEmbeddingModelFactory: (String) -> EmbeddingModel,
+    private val streamingModelFactory: (String) -> OpenAiStreamingChatModel,
 ) : CommonRag<QueryParam, QueryResult>,
     CommonVectorStorage<Any?>,
     AutoCloseable {
+    constructor(
+        rootDir: Path = defaultGraphRagWorkingDir(),
+        inputDir: Path = rootDir.resolve("input"),
+        outputDir: Path = rootDir.resolve("output"),
+        updateOutputDir: Path = rootDir.resolve("update_output"),
+        defaultChatModelName: String = "gpt-4o-mini",
+        defaultEmbeddingModelName: String = LEGACY_EMBEDDING_MODEL,
+    ) : this(
+        rootDir,
+        inputDir,
+        outputDir,
+        updateOutputDir,
+        defaultChatModelName,
+        defaultEmbeddingModelName,
+        queryEmbeddingModelFactory = { modelName -> defaultEmbeddingModel(queryApiKey(), modelName) },
+        streamingModelFactory = { modelName ->
+            OpenAiStreamingChatModel
+                .builder()
+                .apiKey(queryApiKey())
+                .apply { openAiBaseUrl()?.let { baseUrl(it) } }
+                .modelName(modelName)
+                .build()
+        },
+    )
+
+    constructor() : this(rootDir = defaultGraphRagWorkingDir())
+
     private val logger = KotlinLogging.logger("GraphRAG")
     private val callbacks = NoopWorkflowCallbacks()
+    private val indexMutex = Mutex()
     private val indexDataLock = Any()
 
     @Volatile
@@ -75,8 +116,6 @@ class GraphRAG(
     init {
         ensureDirectories()
     }
-
-    private fun config(): GraphRagConfig = GraphRagConfig(rootDir, inputDir, outputDir, updateOutputDir)
 
     override fun upsert(data: String) = runBlocking { aupsert(data) }
 
@@ -95,40 +134,50 @@ class GraphRAG(
             return
         }
 
-        invalidateLoadedState()
-        ensureDirectories()
-        persistInputDocuments(documents)
-
-        val pipeline = defaultPipeline()
-        val errors = mutableListOf<String>()
-        runPipeline(
-            pipeline = pipeline,
-            config = config(),
-            callbacks = callbacks,
-        ).collect { result ->
-            val stepErrors = result.errors.orEmpty()
-            if (stepErrors.isNotEmpty()) {
-                errors.addAll(stepErrors)
+        indexMutex.withLock {
+            check(!Files.exists(outputDir.resolve(QUERY_ONLY_MARKER))) {
+                "This GraphRAG snapshot has no source documents. Restore a full checkpoint before upserting."
             }
-        }
-        if (errors.isNotEmpty()) {
-            throw IllegalStateException("GraphRAG indexing failed: ${errors.joinToString("; ")}")
+            withStagedDirectories(listOf(inputDir, outputDir)) { (input, output) ->
+                copyDirectory(inputDir, input.content)
+                persistInputDocuments(documents, input.content)
+
+                val errors = mutableListOf<String>()
+                val config =
+                    GraphRagConfig(
+                        rootDir,
+                        input.content,
+                        output.content,
+                        updateOutputDir,
+                        embeddingModelName = defaultEmbeddingModelName,
+                        sourceInputDir = inputDir,
+                    )
+                runPipeline(defaultPipeline(), config, callbacks).collect { errors.addAll(it.errors.orEmpty()) }
+                check(errors.isEmpty()) { "GraphRAG indexing failed: ${errors.joinToString("; ")}" }
+                validateIndex(output.content)
+                Files.writeString(output.content.resolve(EMBEDDING_MODEL_FILE), config.embeddingModelName)
+                publishDirectories(listOf(input, output))
+                invalidateLoadedState()
+            }
         }
     }
 
     override fun drop() = runBlocking { adrop() }
 
-    override suspend fun adrop() {
-        deleteDirectory(inputDir)
-        deleteDirectory(outputDir)
-        deleteDirectory(updateOutputDir)
-        invalidateLoadedState()
-        ensureDirectories()
-    }
+    override suspend fun adrop() =
+        indexMutex.withLock {
+            deleteDirectory(inputDir)
+            deleteDirectory(outputDir)
+            deleteDirectory(updateOutputDir)
+            invalidateLoadedState()
+            ensureDirectories()
+        }
 
     override fun inspectGraph(): Map<String, Any?> = runBlocking { ainspectGraph() }
 
-    override suspend fun ainspectGraph(): Map<String, Any?> {
+    override suspend fun ainspectGraph(): Map<String, Any?> = indexMutex.withLock { inspectIndex() }
+
+    private fun inspectIndex(): Map<String, Any?> {
         val indexData =
             runCatching { loadIndexDataOrThrow("Failed to load GraphRAG index from '$outputDir'.") }.getOrElse { ex ->
                 logger.warn(ex) { "GraphRAG inspection skipped: failed to load index from '$outputDir'." }
@@ -181,29 +230,152 @@ class GraphRAG(
 
     override fun saveGraph(path: String) = runBlocking { asaveGraph(path) }
 
-    override suspend fun asaveGraph(path: String) {
-        val source = outputDir.toAbsolutePath().normalize()
-        require(Files.exists(source) && Files.isDirectory(source)) {
-            "GraphRAG output directory does not exist: $source"
+    override suspend fun asaveGraph(path: String) =
+        indexMutex.withLock {
+            require(path.isNotBlank()) { "Snapshot path must not be blank" }
+            val target =
+                Path
+                    .of(path)
+                    .toFile()
+                    .canonicalFile
+                    .toPath()
+            checkSnapshotPath(target)
+            withStagedDirectories(listOf(target)) { (snapshot) ->
+                copyDirectory(outputDir, snapshot.content)
+                validateIndex(snapshot.content)
+                if (!Files.exists(outputDir.resolve(QUERY_ONLY_MARKER)) && hasSourceDocuments(inputDir)) {
+                    copyDirectory(inputDir, snapshot.content.resolve(SNAPSHOT_INPUT))
+                }
+                publishDirectories(listOf(snapshot))
+            }
         }
-
-        val target = Path.of(path).toAbsolutePath().normalize()
-        deleteDirectory(target)
-        copyDirectory(source, target)
-        logger.info { "Saved GraphRAG graph artifacts from '$source' to '$target'." }
-    }
 
     override fun loadGraph(path: String) = runBlocking { aloadGraph(path) }
 
-    override suspend fun aloadGraph(path: String) {
-        val source = Path.of(path).toAbsolutePath().normalize()
-        require(Files.exists(source) && Files.isDirectory(source)) {
-            "Graph snapshot directory not found: $source"
+    override suspend fun aloadGraph(path: String) =
+        indexMutex.withLock {
+            require(path.isNotBlank()) { "Snapshot path must not be blank" }
+            val source =
+                Path
+                    .of(path)
+                    .toFile()
+                    .canonicalFile
+                    .toPath()
+            require(Files.isDirectory(source)) { "Graph snapshot directory not found: $source" }
+            checkSnapshotPath(source)
+            withStagedDirectories(listOf(inputDir, outputDir)) { (input, output) ->
+                copyDirectory(source, output.content)
+                val snapshotInput = output.content.resolve(SNAPSHOT_INPUT)
+                if (hasSourceDocuments(snapshotInput)) {
+                    copyDirectory(snapshotInput, input.content)
+                    Files.deleteIfExists(output.content.resolve(QUERY_ONLY_MARKER))
+                } else {
+                    Files.writeString(output.content.resolve(QUERY_ONLY_MARKER), "Source documents are absent.")
+                }
+                deleteDirectory(snapshotInput)
+                validateIndex(output.content)
+                QueryIndexLoader(output.content).embeddingModelIdentity()
+                publishDirectories(listOf(input, output))
+                invalidateLoadedState()
+            }
         }
-        invalidateLoadedState()
-        deleteDirectory(outputDir)
-        copyDirectory(source, outputDir)
-        logger.info { "Loaded GraphRAG graph artifacts from '$source' into '$outputDir'." }
+
+    private fun hasSourceDocuments(directory: Path): Boolean =
+        Files.isDirectory(directory) &&
+            Files.walk(directory).use { paths ->
+                paths.anyMatch { Files.isRegularFile(it) && Files.readString(it).isNotBlank() }
+            }
+
+    private fun checkSnapshotPath(path: Path) {
+        for (live in listOf(inputDir, outputDir, updateOutputDir)) {
+            val canonical = live.toFile().canonicalFile.toPath()
+            require(!path.startsWith(canonical) && !canonical.startsWith(path)) {
+                "GraphRAG snapshot overlaps an active index directory: $path"
+            }
+        }
+    }
+
+    private fun validateIndex(directory: Path) {
+        val index = QueryIndexLoader(directory).load()
+        val chunkIds = index.textUnits.map { it.chunkId }.toSet()
+        val payload = index.vectorStore.load()
+        val vectors = payload?.textEmbeddings ?: index.textEmbeddings
+        require(chunkIds.isNotEmpty() && vectors.map { it.chunkId }.toSet().containsAll(chunkIds)) {
+            "GraphRAG index is missing text units or aligned embeddings: $directory"
+        }
+        val dimension = vectors.first().vector.size
+        require(dimension > 0 && vectors.all { it.vector.size == dimension && it.vector.all(Double::isFinite) }) {
+            "GraphRAG index contains invalid text embeddings: $directory"
+        }
+        val entities = payload?.entityEmbeddings ?: index.entityEmbeddings
+        require(entities.all { it.vector.size == dimension && it.vector.all(Double::isFinite) }) {
+            "GraphRAG index contains invalid entity embeddings: $directory"
+        }
+    }
+
+    private data class StagedDirectory(
+        val target: Path,
+        val staging: Path,
+    ) {
+        val content: Path = staging.resolve("content")
+        val backup: Path = staging.resolve("previous")
+    }
+
+    private suspend fun withStagedDirectories(
+        targets: List<Path>,
+        action: suspend (List<StagedDirectory>) -> Unit,
+    ) {
+        val canonicalTargets = targets.map { it.toFile().canonicalFile.toPath() }
+        require(
+            canonicalTargets.indices.all { i ->
+                canonicalTargets.indices.none { j -> i != j && canonicalTargets[i].startsWith(canonicalTargets[j]) }
+            },
+        ) { "GraphRAG index directories must be disjoint" }
+
+        val staged = mutableListOf<StagedDirectory>()
+        try {
+            for (target in targets) {
+                val absolute = target.toAbsolutePath().normalize()
+                Files.createDirectories(absolute.parent)
+                val slot = StagedDirectory(absolute, Files.createTempDirectory(absolute.parent, ".graphrag-"))
+                staged.add(slot)
+                Files.createDirectory(slot.content)
+            }
+            action(staged)
+        } finally {
+            for (slot in staged) {
+                if (!Files.exists(slot.backup)) {
+                    runCatching { deleteDirectory(slot.staging) }
+                        .onFailure { logger.warn(it) { "Could not clean up GraphRAG staging directory ${slot.staging}" } }
+                }
+            }
+        }
+    }
+
+    private fun publishDirectories(staged: List<StagedDirectory>) {
+        val published = mutableListOf<StagedDirectory>()
+        try {
+            for (slot in staged) {
+                if (Files.exists(slot.target)) Files.move(slot.target, slot.backup)
+                Files.move(slot.content, slot.target)
+                published.add(slot)
+            }
+        } catch (failure: Exception) {
+            for (slot in staged.asReversed()) {
+                try {
+                    if (slot in published) deleteDirectory(slot.target)
+                    if (Files.exists(slot.backup)) Files.move(slot.backup, slot.target)
+                } catch (rollback: Exception) {
+                    failure.addSuppressed(rollback)
+                    logger.error(rollback) { "GraphRAG backup retained at ${slot.backup}" }
+                }
+            }
+            throw failure
+        }
+        staged.forEach { slot ->
+            runCatching { deleteDirectory(slot.backup) }
+                .onFailure { logger.warn(it) { "Could not remove GraphRAG backup ${slot.backup}" } }
+        }
     }
 
     override fun query(
@@ -217,9 +389,11 @@ class GraphRAG(
         param: QueryParam,
     ): QueryResult {
         val mode = param.mode.lowercase()
-        val indexData = loadIndexDataOrThrow("Failed to load GraphRAG index from '$outputDir'. Run upsert() first.")
-
-        val apiKey = System.getenv("OPENAI_API_KEY") ?: error("OPENAI_API_KEY environment variable is required for GraphRAG query.")
+        val (indexData, indexedEmbeddingModel) =
+            indexMutex.withLock {
+                loadIndexDataOrThrow("Failed to load GraphRAG index from '$outputDir'. Run upsert() first.") to
+                    resolveEmbeddingModel(param.embeddingModelName)
+            }
         val callbackCollector = CollectingQueryCallbacks()
         val callbackList: List<QueryCallbacks> = listOf(callbackCollector)
         val filteredReports =
@@ -229,22 +403,10 @@ class GraphRAG(
                 level = param.communityLevel,
             )
 
-        fun buildStreamingModel(modelName: String?): OpenAiStreamingChatModel {
-            val builder =
-                OpenAiStreamingChatModel
-                    .builder()
-                    .apiKey(apiKey)
-                    .modelName(modelName ?: defaultChatModelName)
-            openAiBaseUrl()?.let { builder.baseUrl(it) }
-            return builder.build()
-        }
+        fun buildStreamingModel(modelName: String?): OpenAiStreamingChatModel = streamingModelFactory(modelName ?: defaultChatModelName)
 
-        fun buildEmbeddingModel(modelName: String?): EmbeddingModel = defaultEmbeddingModel(apiKey, modelName ?: defaultEmbeddingModelName)
-
-        val queryEmbeddingModel = buildEmbeddingModel(param.embeddingModelName)
-        val backend = createVectorStorageBackend(indexData, queryEmbeddingModel)
-        vectorStorageBackend = backend
-        val localVectorStore = backend.asLocalVectorStore()
+        val queryEmbeddingModel = queryEmbeddingModelFactory(indexedEmbeddingModel)
+        val localVectorStore = indexData.vectorStore
 
         fun createLocalEngine(callbacks: List<QueryCallbacks>): LocalQueryEngine =
             LocalQueryEngine(
@@ -291,7 +453,7 @@ class GraphRAG(
                         maxContextTokens = param.maxContextTokens,
                         callbacks = callbackList,
                     )
-                if (param.streaming) {
+                if (param.streaming && param.includeAnswer) {
                     val streamed = StringBuilder()
                     engine.streamAnswer(query, param.responseType).collect { partial -> streamed.append(partial) }
                     QueryResult(
@@ -300,13 +462,13 @@ class GraphRAG(
                         contextRecords = callbackCollector.contextRecords,
                     )
                 } else {
-                    engine.answer(query, param.responseType)
+                    engine.answer(query, param.responseType, includeAnswer = param.includeAnswer)
                 }
             }
 
             "local" -> {
                 val engine = createLocalEngine(callbackList)
-                if (param.streaming) {
+                if (param.streaming && param.includeAnswer) {
                     val streamed = StringBuilder()
                     engine
                         .streamAnswer(
@@ -327,12 +489,14 @@ class GraphRAG(
                         responseType = param.responseType,
                         conversationHistory = param.conversationHistory,
                         driftQuery = param.driftQuery,
+                        includeAnswer = param.includeAnswer,
                     )
                 }
             }
 
             "global" -> {
                 val engine = createGlobalEngine(callbackList)
+                if (!param.includeAnswer) return engine.retrieveContext(query, param.conversationHistory)
                 if (param.streaming) {
                     val streamed = StringBuilder()
                     engine
@@ -357,6 +521,7 @@ class GraphRAG(
                         context = emptyList(),
                         contextRecords = result.contextRecords,
                         contextText = result.reduceContextText,
+                        followUpQueries = result.followUpQueries,
                         llmCalls = result.llmCalls,
                         promptTokens = result.promptTokens,
                         outputTokens = result.outputTokens,
@@ -368,6 +533,22 @@ class GraphRAG(
             }
 
             "drift" -> {
+                if (!param.includeAnswer) {
+                    val reports = createGlobalEngine(emptyList()).retrieveContext(query, param.conversationHistory)
+                    val local =
+                        createLocalEngine(emptyList()).answer(
+                            query,
+                            param.responseType,
+                            param.conversationHistory,
+                            includeAnswer = false,
+                        )
+                    val groups = reports.contextRecords.keys + local.contextRecords.keys
+                    return local.copy(
+                        context = emptyList(),
+                        contextText = listOf(reports.contextText, local.contextText).filter { it.isNotBlank() }.joinToString("\n\n"),
+                        contextRecords = groups.associateWith { reports.contextRecords[it].orEmpty() + local.contextRecords[it].orEmpty() },
+                    )
+                }
                 val driftCollector = CollectingQueryCallbacks()
                 val driftCallbacks: List<QueryCallbacks> = listOf(driftCollector)
                 val localEngine = createLocalEngine(driftCallbacks)
@@ -429,22 +610,25 @@ class GraphRAG(
     override suspend fun query(
         query: String,
         topK: Int,
-    ): List<Map<String, Any?>> = ensureVectorStorageBackend().query(query, topK)
+    ): List<Map<String, Any?>> = indexMutex.withLock { ensureVectorStorageBackend().query(query, topK) }
 
-    override suspend fun upsert(data: Map<String, Map<String, Any?>>) {
-        ensureVectorStorageBackend().upsert(data)
-        invalidateLoadedState()
-    }
+    override suspend fun upsert(data: Map<String, Map<String, Any?>>) =
+        indexMutex.withLock {
+            ensureVectorStorageBackend().upsert(data)
+            invalidateLoadedState()
+        }
 
-    override suspend fun deleteEntity(entityName: String) {
-        ensureVectorStorageBackend().deleteEntity(entityName)
-        invalidateLoadedState()
-    }
+    override suspend fun deleteEntity(entityName: String) =
+        indexMutex.withLock {
+            ensureVectorStorageBackend().deleteEntity(entityName)
+            invalidateLoadedState()
+        }
 
-    override suspend fun deleteEntityRelation(entityName: String) {
-        ensureVectorStorageBackend().deleteEntityRelation(entityName)
-        invalidateLoadedState()
-    }
+    override suspend fun deleteEntityRelation(entityName: String) =
+        indexMutex.withLock {
+            ensureVectorStorageBackend().deleteEntityRelation(entityName)
+            invalidateLoadedState()
+        }
 
     private fun ensureDirectories() {
         Files.createDirectories(rootDir)
@@ -466,10 +650,16 @@ class GraphRAG(
     private suspend fun ensureVectorStorageBackend(): GraphRAGVectorStorage {
         vectorStorageBackend?.let { return it }
         val indexData = loadIndexDataOrThrow("Failed to load GraphRAG vector index from '$outputDir'. Run upsert() first.")
-        val apiKey =
-            System.getenv("OPENAI_API_KEY") ?: error("OPENAI_API_KEY environment variable is required for GraphRAG vector operations.")
-        val embeddingModel = defaultEmbeddingModel(apiKey, defaultEmbeddingModelName)
+        val embeddingModel = queryEmbeddingModelFactory(resolveEmbeddingModel(null))
         return createVectorStorageBackend(indexData, embeddingModel).also { vectorStorageBackend = it }
+    }
+
+    private fun resolveEmbeddingModel(requested: String?): String {
+        val indexed = QueryIndexLoader(outputDir).embeddingModelIdentity() ?: LEGACY_EMBEDDING_MODEL
+        require(requested == null || requested == indexed) {
+            "GraphRAG index uses '$indexed'; cannot query it with '$requested'. Rebuild with the requested model."
+        }
+        return indexed
     }
 
     private fun loadIndexDataOrThrow(errorMessage: String): QueryIndexData {
@@ -492,12 +682,15 @@ class GraphRAG(
         }
     }
 
-    private fun persistInputDocuments(documents: List<String>) {
+    private fun persistInputDocuments(
+        documents: List<String>,
+        directory: Path,
+    ) {
         documents.forEach { content ->
             val contentBytes = content.toByteArray(Charsets.UTF_8)
             val contentSize = contentBytes.size.toLong()
             val digest = md5(contentBytes)
-            var target = inputDir.resolve("doc-$digest.txt")
+            var target = directory.resolve("doc-$digest.txt")
             var suffix = 1
             while (Files.exists(target)) {
                 val sameSize = runCatching { Files.size(target) == contentSize }.getOrDefault(false)
@@ -507,7 +700,7 @@ class GraphRAG(
                         break
                     }
                 }
-                target = inputDir.resolve("doc-$digest-$suffix.txt")
+                target = directory.resolve("doc-$digest-$suffix.txt")
                 suffix += 1
             }
             if (!Files.exists(target)) {

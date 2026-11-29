@@ -20,7 +20,7 @@ data class TreeCommConfig(
     val maxTotalCommunities: Int = 100,
     val enableSummary: Boolean = false,
     val mergeThreshold: Double = 0.5,
-    val maxIterations: Int = 4,
+    val maxIterations: Int = 1,
     val summaryMaxWords: Int = 32,
 )
 
@@ -59,6 +59,7 @@ data class RetrievalStrategyConfig(
     val enabled: List<String> =
         listOf(
             "lexical_triple",
+            "semantic_entity",
             "semantic_triple",
             "path_expand",
             "community_triple",
@@ -69,6 +70,7 @@ data class RetrievalStrategyConfig(
     val weights: Map<String, Double> =
         mapOf(
             "lexical_triple" to 1.0,
+            "semantic_entity" to 1.2,
             "semantic_triple" to 1.2,
             "path_expand" to 0.8,
             "community_triple" to 0.6,
@@ -81,6 +83,7 @@ data class RetrievalStrategyConfig(
 )
 
 data class RetrievalConfig(
+    val maxPromptTokens: Int = 8192,
     val topK: Int = 5,
     val recallPaths: Int = 2,
     val topKFilter: Int = 20,

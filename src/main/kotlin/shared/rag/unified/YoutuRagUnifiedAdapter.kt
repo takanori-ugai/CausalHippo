@@ -4,6 +4,8 @@ import com.youtu.graphrag.server.api.GraphConstructionService
 import com.youtu.graphrag.server.api.QuestionAnsweringService
 import com.youtu.graphrag.server.api.contracts.QuestionResponse
 import com.youtu.graphrag.shared.config.ConfigManager
+import com.youtu.graphrag.shared.graph.DatasetArtifacts
+import com.youtu.graphrag.shared.graph.GraphRelationship
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
@@ -16,11 +18,11 @@ import shared.rag.spi.persistence.GraphNodeRecord
 import shared.rag.spi.persistence.GraphSnapshot
 import shared.rag.spi.persistence.KvSnapshot
 import shared.rag.spi.persistence.PersistenceSession
+import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.createDirectories
@@ -40,6 +42,10 @@ class YoutuRagUnifiedAdapter(
     private val useUnifiedSpiForRetrievalAndIndex: Boolean = false,
     private val persistenceNamespacePrefix: String = "youturag",
 ) : UnifiedRag {
+    init {
+        require(datasetName.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid dataset name" }
+    }
+
     val capabilities: RagCapabilities = CAPABILITIES
     private val mapper = jacksonObjectMapper()
     private val graphService = GraphConstructionService(config = config, rootDir = rootDir)
@@ -58,8 +64,6 @@ class YoutuRagUnifiedAdapter(
         val selectedDataset = datasetName
         val documents = data.mapIndexedNotNull { index, text -> text.takeIf { it.isNotBlank() }?.let { index to it } }
         if (documents.isEmpty()) return
-        val corpusFile = corpusPath(selectedDataset)
-        corpusFile.parent?.createDirectories()
 
         val payload =
             documents.map { (index, text) ->
@@ -68,8 +72,7 @@ class YoutuRagUnifiedAdapter(
                     "text" to text,
                 )
             }
-        mapper.writerWithDefaultPrettyPrinter().writeValue(corpusFile.toFile(), payload)
-        graphService.constructGraph(selectedDataset)
+        graphService.constructGraph(selectedDataset, mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(payload))
         if (unifiedSpiEnabled) syncUnifiedSpiFromLocal(selectedDataset)
     }
 
@@ -90,16 +93,12 @@ class YoutuRagUnifiedAdapter(
         val target = Path.of(path)
         val selectedDataset = datasetName
         ensureLocalStateHydratedFromSpi(selectedDataset)
-        val graph = graphPath(selectedDataset)
-        val chunks = chunksPath(selectedDataset)
-        val corpus = corpusPath(selectedDataset)
-
         if (!target.exists()) target.createDirectories()
         require(target.isDirectory()) { "saveGraph path must be a directory: $target" }
-
-        copyIfExists(graph, target.resolve(graph.fileName))
-        copyIfExists(chunks, target.resolve(chunks.fileName))
-        copyIfExists(corpus, target.resolve(corpus.fileName))
+        val files = localFiles(selectedDataset)
+        val snapshot = readFiles(files)
+        validateSnapshot(snapshot)
+        publishSnapshot(archiveFiles(target, selectedDataset), snapshot + ("snapshot_version" to "1"))
         if (unifiedSpiEnabled) {
             syncUnifiedSpiFromLocal(selectedDataset)
             runBlocking {
@@ -117,18 +116,24 @@ class YoutuRagUnifiedAdapter(
         require(source.exists() && source.isDirectory()) { "loadGraph path must be an existing directory: $source" }
 
         val selectedDataset = datasetName
-        copyIfExists(source.resolve("${selectedDataset}_new.json"), graphPath(selectedDataset))
-        copyIfExists(source.resolve("$selectedDataset.txt"), chunksPath(selectedDataset))
-        copyIfExists(source.resolve("corpus.json"), corpusPath(selectedDataset))
-        if (unifiedSpiEnabled) {
-            runBlocking {
-                val checkpointPath = "$path.unified_spi"
-                if (Files.exists(Path.of(checkpointPath).resolve("manifest.json"))) {
-                    persistenceSession?.restore(checkpointPath)
-                }
+        val archive = readFiles(archiveFiles(source, selectedDataset))
+        archive["snapshot_version"]?.let { require(it == "1") { "Unsupported YoutuRAG snapshot version: $it" } }
+        val snapshot = archive - "snapshot_version"
+        if ("graph_json" !in snapshot && "snapshot_version" !in archive) {
+            Files.newDirectoryStream(source, "*_new.json").use { others ->
+                require(!others.iterator().hasNext()) { "No graph for dataset $selectedDataset in $source" }
             }
-            syncUnifiedSpiFromLocal(selectedDataset)
+        }
+        val checkpointPath = "$path.unified_spi"
+        val hasCheckpoint = unifiedSpiEnabled && Files.isRegularFile(Path.of(checkpointPath).resolve("manifest.json"))
+        val restoreFromCheckpoint = hasCheckpoint && "graph_json" !in snapshot
+        if (!restoreFromCheckpoint && snapshot.isNotEmpty()) validateSnapshot(snapshot)
+        if (hasCheckpoint) runBlocking { persistenceSession?.restore(checkpointPath) }
+        if (restoreFromCheckpoint) {
             ensureLocalStateHydratedFromSpi(selectedDataset, force = true)
+        } else if (archive.isNotEmpty()) {
+            publishSnapshot(localFiles(selectedDataset, forWriting = true), snapshot, preserveMissingSchema = true)
+            if (unifiedSpiEnabled) syncUnifiedSpiFromLocal(selectedDataset)
         }
     }
 
@@ -165,27 +170,20 @@ class YoutuRagUnifiedAdapter(
             )
         }
 
+        require(query.isNotBlank()) { "Question must not be blank" }
         val effectiveMode = modeFor(param.mode)
         val selectedDataset = effectiveDatasetName(param)
         ensureLocalStateHydratedFromSpi(selectedDataset)
-        applyQueryOverrides(effectiveMode, param.coercedTopK())
-
-        val result = qaService.answerQuestion(datasetName = selectedDataset, question = query)
+        val requestConfig =
+            config.withOverrides(
+                mapOf(
+                    "triggers" to mapOf("mode" to effectiveMode),
+                    "retrieval" to mapOf("topK" to param.coercedTopK(), "topKFilter" to param.coercedTopK()),
+                ),
+            )
+        val result = qaService.withConfig(requestConfig).answerQuestion(datasetName = selectedDataset, question = query)
         if (unifiedSpiEnabled) syncUnifiedSpiFromLocal(selectedDataset)
         return result.toUnifiedResponse(param, effectiveMode, collectUnsupported(param, capabilities), selectedDataset)
-    }
-
-    private fun applyQueryOverrides(
-        mode: String,
-        topK: Int,
-    ) {
-        config.overrideConfig(
-            mapOf(
-                "triggers" to mapOf("mode" to mode),
-                "construction" to mapOf("mode" to mode),
-                "retrieval" to mapOf("topK" to topK, "topKFilter" to topK),
-            ),
-        )
     }
 
     private fun effectiveDatasetName(query: UnifiedQuery): String =
@@ -221,6 +219,7 @@ class YoutuRagUnifiedAdapter(
                     extra =
                         mapOf(
                             "datasetName" to selectedDataset,
+                            "answerStatus" to answerStatus,
                             "subQuestionCount" to subQuestions.size,
                             "retrievedTriplesCount" to retrievedTriples.size,
                             "retrievedChunksCount" to retrievedChunks.size,
@@ -242,13 +241,66 @@ class YoutuRagUnifiedAdapter(
         return if (candidate.isAbsolute) candidate else rootDir.resolve(candidate)
     }
 
-    private fun copyIfExists(
-        source: Path,
-        target: Path,
+    private fun localFiles(
+        dataset: String,
+        forWriting: Boolean = false,
+    ): Map<String, Path> {
+        val localSchema = rootDir.resolve("schemas/$dataset.json")
+        val schema =
+            if (forWriting || localSchema.exists()) {
+                localSchema
+            } else {
+                config.configuredSchema(dataset, rootDir) ?: rootDir.resolve("schemas/demo.json")
+            }
+        return mapOf(
+            "graph_json" to graphPath(dataset),
+            "chunks_text" to chunksPath(dataset),
+            "corpus_json" to corpusPath(dataset),
+            "schema_json" to schema,
+        )
+    }
+
+    private fun archiveFiles(
+        directory: Path,
+        dataset: String,
+    ): Map<String, Path> =
+        mapOf(
+            "graph_json" to directory.resolve("${dataset}_new.json"),
+            "chunks_text" to directory.resolve("$dataset.txt"),
+            "corpus_json" to directory.resolve("corpus.json"),
+            "schema_json" to directory.resolve("schemas/$dataset.json"),
+            "snapshot_version" to directory.resolve("$dataset.snapshot-version"),
+        )
+
+    private fun readFiles(paths: Map<String, Path>): Map<String, String> =
+        DatasetArtifacts.read(paths.getValue("graph_json")) {
+            paths.filterValues(Files::exists).mapValues { (_, path) -> Files.readString(path) }
+        }
+
+    private fun validateSnapshot(snapshot: Map<String, String>) {
+        snapshot["graph_json"]?.let {
+            requireNotNull(mapper.readValue(it, object : TypeReference<List<GraphRelationship>?>() {})) { "Invalid YoutuRAG graph" }
+        }
+        snapshot["schema_json"]?.let { require(mapper.readTree(it).isObject) { "Invalid YoutuRAG schema" } }
+        snapshot["corpus_json"]?.let {
+            val corpus = mapper.readTree(it)
+            require(corpus.isArray || corpus.isObject || corpus.isString) { "Invalid YoutuRAG corpus" }
+        }
+        require("chunks_text" !in snapshot || "graph_json" in snapshot) { "Snapshot has chunks without a graph" }
+    }
+
+    private fun publishSnapshot(
+        paths: Map<String, Path>,
+        snapshot: Map<String, String>,
+        preserveMissingSchema: Boolean = false,
     ) {
-        if (!source.exists()) return
-        target.parent?.createDirectories()
-        Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
+        val data = linkedMapOf<Path, ByteArray?>()
+        for ((key, path) in paths) {
+            if (preserveMissingSchema && key == "schema_json" && key !in snapshot) continue
+            val content = if (key == "chunks_text" && "graph_json" in snapshot) snapshot[key].orEmpty() else snapshot[key]
+            data[path] = content?.encodeToByteArray()
+        }
+        DatasetArtifacts.publishFiles(paths.getValue("graph_json"), data)
     }
 
     private fun ensureLocalStateHydratedFromSpi(
@@ -259,20 +311,30 @@ class YoutuRagUnifiedAdapter(
         if (!force && selectedDataset in hydratedDatasets) return
         val session = persistenceSession ?: return
         val files = session.kv(filesNamespace(selectedDataset)).snapshot().entries
-        if (files.isEmpty()) return
-
-        val graphPayload = files["graph_json"] as? String
-        val chunksPayload = files["chunks_text"] as? String
-        val corpusPayload = files["corpus_json"] as? String
-
-        if (force || !graphPath(selectedDataset).exists()) {
-            graphPayload?.let { writeText(graphPath(selectedDataset), it) }
+        if (files.isEmpty() && !force) return
+        val paths = localFiles(selectedDataset, forWriting = true)
+        val snapshot = files.mapNotNull { (key, value) -> (value as? String)?.let { key to it } }.toMap()
+        val graph = paths.getValue("graph_json")
+        if (force) {
+            validateSnapshot(snapshot)
+            publishSnapshot(paths, snapshot, preserveMissingSchema = true)
+            hydratedDatasets += selectedDataset
+            return
         }
-        if (force || !chunksPath(selectedDataset).exists()) {
-            chunksPayload?.let { writeText(chunksPath(selectedDataset), it) }
-        }
-        if (force || !corpusPath(selectedDataset).exists()) {
-            corpusPayload?.let { writeText(corpusPath(selectedDataset), it) }
+        DatasetArtifacts.read(graph) {
+            val incomplete = !graph.exists() || !paths.getValue("chunks_text").exists()
+            if (incomplete && "graph_json" in snapshot) {
+                validateSnapshot(snapshot)
+                publishSnapshot(paths, snapshot, preserveMissingSchema = true)
+            } else {
+                val missing =
+                    paths
+                        .filter { (key, path) ->
+                            key in setOf("corpus_json", "schema_json") && !path.exists() && key in snapshot
+                        }.map { (key, path) -> path to snapshot.getValue(key).encodeToByteArray() }
+                        .toMap()
+                if (missing.isNotEmpty()) DatasetArtifacts.publishFiles(graph, missing)
+            }
         }
         hydratedDatasets += selectedDataset
     }
@@ -281,28 +343,21 @@ class YoutuRagUnifiedAdapter(
         val session = persistenceSession ?: return
 
         val graphFile = graphPath(selectedDataset)
-        val chunksFile = chunksPath(selectedDataset)
-        val corpusFile = corpusPath(selectedDataset)
-
-        val fileEntries = mutableMapOf<String, Any?>()
-        if (graphFile.exists()) fileEntries["graph_json"] = Files.readString(graphFile)
-        if (chunksFile.exists()) fileEntries["chunks_text"] = Files.readString(chunksFile)
-        if (corpusFile.exists()) fileEntries["corpus_json"] = Files.readString(corpusFile)
-        if (fileEntries.isNotEmpty()) {
-            session.kv(filesNamespace(selectedDataset)).putAll(fileEntries)
+        DatasetArtifacts.read(graphFile) {
+            val fileEntries = readFiles(localFiles(selectedDataset))
+            session.kv(filesNamespace(selectedDataset)).restore(KvSnapshot(entries = fileEntries))
+            val snapshot = toGraphSnapshot(normalizeInspectionFromVisualization(selectedDataset))
+            session.graph(graphNamespace(selectedDataset)).restore(snapshot)
+            session.kv(metadataNamespace(selectedDataset)).putAll(
+                mapOf(
+                    "datasetName" to selectedDataset,
+                    "updatedAt" to Instant.now().toString(),
+                    "persistenceBackend" to session.backendId,
+                    "nodeCount" to snapshot.metadata.getValue("nodeCount"),
+                    "edgeCount" to snapshot.metadata.getValue("edgeCount"),
+                ),
+            )
         }
-
-        val normalized = normalizeInspectionFromVisualization(selectedDataset)
-        session.graph(graphNamespace(selectedDataset)).restore(toGraphSnapshot(normalized))
-        session.kv(metadataNamespace(selectedDataset)).putAll(
-            mapOf(
-                "datasetName" to selectedDataset,
-                "updatedAt" to Instant.now().toString(),
-                "persistenceBackend" to session.backendId,
-                "nodeCount" to ((normalized["metadata"] as? Map<*, *>)?.get("nodeCount") ?: 0),
-                "edgeCount" to ((normalized["metadata"] as? Map<*, *>)?.get("edgeCount") ?: 0),
-            ),
-        )
         hydratedDatasets += selectedDataset
     }
 
@@ -346,14 +401,6 @@ class YoutuRagUnifiedAdapter(
                 "metadata" to metadata,
             ),
         )
-    }
-
-    private fun writeText(
-        path: Path,
-        content: String,
-    ) {
-        path.parent?.createDirectories()
-        Files.writeString(path, content)
     }
 
     private fun graphNamespace(selectedDataset: String): String = "${namespaceBase(selectedDataset)}_graph"
@@ -438,7 +485,7 @@ class YoutuRagUnifiedAdapter(
     companion object {
         val CAPABILITIES =
             RagCapabilities(
-                supportedModes = UnifiedMode.entries.toSet(),
+                supportedModes = UnifiedMode.entries.toSet() - UnifiedMode.MIX,
                 supportsStreaming = false,
                 supportsGraphPaths = false,
                 supportsFollowUpQueries = true,

@@ -9,6 +9,10 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 
 interface LlmClient {
     fun complete(prompt: String): String
+
+    fun completeStrict(prompt: String): String = complete(prompt)
+
+    fun completeForExtraction(prompt: String): String = completeStrict(prompt)
 }
 
 class NoopLlmClient : LlmClient {
@@ -25,19 +29,20 @@ class ChatModelLlmClient(
             return ""
         }
 
-        return runCatching {
-            val rawText =
-                chatModel
-                    .chat(UserMessage.from(prompt))
-                    .aiMessage()
-                    .text()
-                    .orEmpty()
-            LlmOutputParser.cleanLlmContent(rawText)
-        }.getOrElse { error ->
+        return runCatching { completeStrict(prompt) }.getOrElse { error ->
             logger.warn(error) { "ChatModel completion failed" }
             ""
         }
     }
+
+    override fun completeStrict(prompt: String): String =
+        LlmOutputParser.cleanLlmContent(
+            chatModel
+                .chat(UserMessage.from(prompt))
+                .aiMessage()
+                .text()
+                .orEmpty(),
+        )
 }
 
 object LlmClientFactory {

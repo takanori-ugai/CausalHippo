@@ -1,6 +1,7 @@
 package hipporag.graph
 
 import hipporag.utils.jsonWithDefaults
+import hipporag.utils.replaceIndexText
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
@@ -28,6 +29,16 @@ class SimpleGraph(
 
     /** Returns the list of vertex names (if present). */
     fun vertexNames(): List<String> = vertices.mapNotNull { it["name"]?.toString() }
+
+    internal fun validateEmbeddingIds(
+        chunks: Collection<String>,
+        entities: Collection<String>,
+        hasFacts: Boolean,
+    ) {
+        require(nameToIndex.keys == chunks.toHashSet().apply { addAll(entities) } && entities.isNotEmpty() == hasFacts) {
+            "HippoRAG graph and embedding stores are inconsistent"
+        }
+    }
 
     /**
      * Adds vertices using columnar [attributes], where each list element is a vertex attribute value.
@@ -130,6 +141,7 @@ class SimpleGraph(
     fun personalizedPageRank(
         reset: DoubleArray,
         damping: Double,
+        followDirection: Boolean = directed,
     ): DoubleArray {
         val n = vertices.size
         if (n == 0) return DoubleArray(0)
@@ -141,7 +153,7 @@ class SimpleGraph(
         val adjacency = Array(n) { mutableListOf<Pair<Int, Double>>() }
         for (edge in edges) {
             adjacency[edge.source].add(edge.target to edge.weight)
-            if (!directed) {
+            if (!followDirection || !directed) {
                 adjacency[edge.target].add(edge.source to edge.weight)
             }
         }
@@ -151,9 +163,9 @@ class SimpleGraph(
             outWeight[i] = adjacency[i].sumOf { it.second }
         }
 
-        var scores = DoubleArray(n) { 1.0 / n }
-        val maxIter = 100
-        val tol = 1e-6
+        var scores = resetProb.copyOf()
+        val maxIter = 10000
+        val tol = 1e-10 * (1.0 - damping).coerceAtLeast(1e-6)
 
         repeat(maxIter) {
             var danglingMass = 0.0
@@ -173,7 +185,12 @@ class SimpleGraph(
                 }
             }
 
-            val delta = next.zip(scores).sumOf { (a, b) -> kotlin.math.abs(a - b) }
+            var delta = 0.0
+            for (i in next.indices) {
+                // Averaging successive iterates damps oscillations on bipartite graphs without changing the fixed point.
+                if (damping > 0.9) next[i] = (next[i] + scores[i]) * 0.5
+                delta += kotlin.math.abs(next[i] - scores[i])
+            }
             scores = next
             if (delta < tol) return scores
         }
@@ -192,16 +209,44 @@ class SimpleGraph(
                 edges = edges.map { EdgeData(it.source, it.target, it.weight) },
             )
         val json = jsonWithDefaults { prettyPrint = false }
-        file.writeText(json.encodeToString(GraphData.serializer(), data))
+        file.replaceIndexText(json.encodeToString(GraphData.serializer(), data))
     }
+
+    internal fun edgeKeys(): Set<Pair<String, String>> =
+        edges
+            .mapNotNull { edge ->
+                val source = vertices[edge.source]["name"]?.toString()
+                val target = vertices[edge.target]["name"]?.toString()
+                if (source != null && target != null) source to target else null
+            }.toSet()
+
+    internal fun copy(): SimpleGraph =
+        SimpleGraph(directed).also { copy ->
+            copy.vertices.addAll(vertices.map { it.toMutableMap() })
+            copy.edges.addAll(edges)
+            copy.nameToIndex.putAll(nameToIndex)
+        }
 
     companion object {
         /**
          * Loads a [SimpleGraph] from [file].
          */
-        fun load(file: File): SimpleGraph {
+        fun load(
+            file: File,
+            strict: Boolean = false,
+        ): SimpleGraph {
             val json = jsonWithDefaults { ignoreUnknownKeys = true }
             val data = json.decodeFromString(GraphData.serializer(), file.readText())
+            if (strict) {
+                require(data.vertices.all { it["name"] is String && it["name"].toString().isNotBlank() }) {
+                    "Graph snapshot contains unnamed vertices: $file"
+                }
+                require(
+                    data.edges.all { it.source in data.vertices.indices && it.target in data.vertices.indices && it.weight.isFinite() },
+                ) {
+                    "Graph snapshot contains invalid edges: $file"
+                }
+            }
             val graph = SimpleGraph(data.directed)
             val attributes = mutableMapOf<String, MutableList<Any>>()
             if (data.vertices.isNotEmpty()) {

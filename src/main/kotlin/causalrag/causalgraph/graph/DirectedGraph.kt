@@ -7,6 +7,11 @@ class DirectedGraph {
     private val outEdges: MutableMap<String, MutableMap<String, Double>> = mutableMapOf()
     private val inEdges: MutableMap<String, MutableSet<String>> = mutableMapOf()
 
+    internal fun addNode(node: String) {
+        outEdges.getOrPut(node) { mutableMapOf() }
+        inEdges.getOrPut(node) { mutableSetOf() }
+    }
+
     /**
      * Adds or updates a directed edge.
      *
@@ -102,14 +107,11 @@ class DirectedGraph {
      */
     fun subgraph(nodeSet: Set<String>): DirectedGraph {
         val sub = DirectedGraph()
-        val retained = nodeSet.intersect(nodes())
-        for (node in retained) {
-            sub.outEdges.getOrPut(node) { mutableMapOf() }
-            sub.inEdges.getOrPut(node) { mutableSetOf() }
-        }
-        for (edge in edges()) {
-            if (edge.from in retained && edge.to in retained) {
-                sub.addEdge(edge.from, edge.to, edge.weight)
+        for (from in nodeSet) {
+            val neighbors = outEdges[from] ?: continue
+            sub.addNode(from)
+            for ((to, weight) in neighbors) {
+                if (to in nodeSet) sub.addEdge(from, to, weight)
             }
         }
         return sub
@@ -224,6 +226,35 @@ class DirectedGraph {
         return components
     }
 
+    /** Retrieves simple paths between distinct relevant endpoints in increasing hop count. */
+    internal fun shortestRelevantPaths(
+        endpoints: List<String>,
+        maxPaths: Int,
+        minNodes: Int = 2,
+        maxHops: Int = 4,
+        requiredEndpoints: Set<String>? = null,
+    ): List<List<String>> {
+        if (maxPaths <= 0 || endpoints.size < 2) return emptyList()
+        val result = mutableListOf<List<String>>()
+        val nodes = endpoints.distinct()
+        for (hops in (minNodes.coerceAtLeast(2) - 1)..minOf(maxHops, numberOfNodes() - 1)) {
+            for (i in nodes.indices) {
+                for (j in i + 1 until nodes.size) {
+                    if (requiredEndpoints != null && nodes[i] !in requiredEndpoints && nodes[j] !in requiredEndpoints) continue
+                    for ((start, end) in listOf(nodes[i] to nodes[j], nodes[j] to nodes[i])) {
+                        if (hops == 1) {
+                            if (end in successors(start)) result.add(listOf(start, end))
+                        } else {
+                            result.addAll(findPaths(start, end, hops, maxPaths - result.size, minDepth = hops))
+                        }
+                        if (result.size == maxPaths) return result
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     /**
      * Finds simple directed paths between two nodes.
      *
@@ -238,6 +269,14 @@ class DirectedGraph {
         end: String,
         maxDepth: Int,
         limit: Int = Int.MAX_VALUE,
+    ): List<List<String>> = findPaths(start, end, maxDepth, limit, minDepth = 0)
+
+    private fun findPaths(
+        start: String,
+        end: String,
+        maxDepth: Int,
+        limit: Int,
+        minDepth: Int,
     ): List<List<String>> {
         val results = mutableListOf<List<String>>()
 
@@ -249,7 +288,7 @@ class DirectedGraph {
             visited: MutableSet<String>,
         ) {
             if (current == target) {
-                results.add(path.toList())
+                if (depth >= minDepth && results.size < limit) results.add(path.toList())
                 return
             }
             if (depth >= maxDepth || results.size >= limit) return

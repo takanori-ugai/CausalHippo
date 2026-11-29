@@ -2,6 +2,8 @@
 
 This document provides instructions for reproducing the experiment results presented in the paper. It covers dataset preparation, running multi-condition RAG experiments, and analyzing the results.
 
+For the SWO69 experiment matrix, model settings, and offline analysis commands, see the [SWO69 reproduction guide](SWO69/RESTART.md).
+
 ## Prerequisites
 
 ### 1. System Requirements

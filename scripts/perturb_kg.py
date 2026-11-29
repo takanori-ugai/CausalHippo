@@ -190,6 +190,12 @@ def read_kg(system: str, snapshot_path: Path) -> KG:
 
 def write_kg(kg: KG, snapshot_path: Path) -> None:
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    if kg.system == "lightrag" and kg.perturbation == "p0":
+        # Full version-2 checkpoints include chunks and vectors. Restore the
+        # control exactly as indexed, including records with no graph edges.
+        if json.loads(kg.input_path.read_text(encoding="utf-8")).get("formatVersion") == 2:
+            shutil.copyfile(kg.input_path, snapshot_path)
+            return
     if kg.system == "graphrag":
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -269,7 +275,7 @@ def write_kg(kg: KG, snapshot_path: Path) -> None:
             "nodes": nodes_out,
             "edges": [
                 (
-                    {"source": e["source"], "target": e["target"], "description": e["description"]}
+                    {**e["raw"], "source": e["source"], "target": e["target"], "description": e["description"]}
                     if kg.system == "lightrag"
                     else {**e["raw"], "source": e["source"], "target": e["target"]}
                 )
@@ -284,8 +290,11 @@ def write_kg(kg: KG, snapshot_path: Path) -> None:
             # workdir's KV file (kv_store_text_chunks.json: {id:{value:{data:{...}}}})
             # into a flat chunks.json next to the output graph.
             kv_in = Path(kg.input_path).parent.parent / "kv_store_text_chunks.json"
-            if kv_in.is_file():
+            source = json.loads(kg.input_path.read_text(encoding="utf-8"))
+            raw = source.get("chunks")
+            if raw is None and kv_in.is_file():
                 raw = json.loads(kv_in.read_text(encoding="utf-8"))
+            if raw is not None:
                 chunks = []
                 for cid, entry in (raw or {}).items():
                     data = ((entry or {}).get("value") or {}).get("data")

@@ -12,7 +12,7 @@ plugins {
     id("org.jlleitschuh.gradle.ktlint") version "14.2.0"
     jacoco
     id("com.vanniktech.maven.publish") version "0.37.0"
-    id("com.diffplug.spotless") version "8.9.0"
+    id("com.diffplug.spotless") version "8.12.0"
 }
 
 group = "io.github.ugaikit"
@@ -23,15 +23,15 @@ repositories {
 }
 
 dependencies {
-    implementation("ai.djl:api:0.36.0")
-    implementation("ai.djl.pytorch:pytorch-engine:0.36.0")
+    implementation("ai.djl:api:0.40.0")
+    implementation("ai.djl.pytorch:pytorch-engine:0.40.0")
     // Select a CUDA build that matches your installed driver/toolkit.
 //    implementation("ai.djl.pytorch:pytorch-native-cu124:2.7.1")
-    implementation("ai.djl.pytorch:pytorch-jni:2.7.1-0.36.0")
+    implementation("ai.djl.pytorch:pytorch-jni:2.7.1-0.40.0")
     implementation("ai.djl.pytorch:pytorch-native-cpu:2.7.1")
-    implementation("ai.djl.huggingface:tokenizers:0.36.0")
-    implementation("org.slf4j:slf4j-simple:2.0.18")
-    implementation("io.github.oshai:kotlin-logging-jvm:8.0.4")
+    implementation("ai.djl.huggingface:tokenizers:0.40.0")
+    implementation("org.slf4j:slf4j-simple:2.0.20")
+    implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
     testImplementation(kotlin("test"))
 }
 

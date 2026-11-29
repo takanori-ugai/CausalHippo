@@ -95,7 +95,10 @@ data class BaseConfig(
     var preprocessChunkOverlapTokenSize: Int = 128,
     var preprocessChunkMaxTokenSize: Int? = 1200,
     var preprocessChunkFunc: String = "by_token",
+    var embeddingApiKey: String? = null,
 ) {
+    internal fun forEmbedding(): BaseConfig = embeddingApiKey?.let { copy(openAiApiKey = it) } ?: this
+
     /**
      * Returns a map representation of the configuration, masking API keys.
      */

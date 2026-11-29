@@ -25,6 +25,16 @@ import pathrag.base.QueryParam as PathQueryParam
 
 class UnifiedModeMappingTest {
     @Test
+    fun `light adapter exposes native mix retrieval`() =
+        runBlocking {
+            val delegate = mockk<LightRAG>()
+            coEvery { delegate.aquery(any(), any()) } returns LightQueryResult(content = "ok")
+            val result = LightRagUnifiedAdapter(delegate).aquery("q", UnifiedQuery(mode = UnifiedMode.MIX))
+            assertEquals("mix", result.metadata["modeUsed"])
+            coVerify { delegate.aquery("q", match { it.mode == "mix" }) }
+        }
+
+    @Test
     fun `graph adapter maps LOCAL to local`() =
         runBlocking {
             val delegate = mockk<GraphRAG>()
@@ -73,6 +83,7 @@ class UnifiedModeMappingTest {
                 "q",
                 UnifiedQuery(
                     mode = UnifiedMode.GLOBAL,
+                    maxContextTokens = 80,
                     includeAnswer = false,
                     includeContext = true,
                 ),
@@ -83,19 +94,36 @@ class UnifiedModeMappingTest {
                     "q",
                     withArg<PathQueryParam> { param ->
                         assertEquals("global", param.mode)
+                        assertEquals(80, param.maxContextTokens)
                     },
                 )
             }
         }
 
     @Test
+    fun `path adapter generates from the context it returns`() =
+        runBlocking {
+            val delegate = mockk<PathRAG>()
+            coEvery { delegate.aquery("q", any()) } returns "retrieved evidence"
+            coEvery { delegate.answerFromContext("q", any(), "retrieved evidence") } returns "answer"
+            val result = PathRagUnifiedAdapter(delegate).aquery("q", UnifiedQuery(includeAnswer = true, includeContext = true))
+            assertEquals("answer", result.answer)
+            assertEquals("retrieved evidence", result.context.single().text)
+            coVerify(exactly = 1) { delegate.aquery("q", any()) }
+        }
+
+    @Test
     fun `hippo adapter maps DPR to dpr`() =
         runBlocking {
             val delegate = mockk<HippoRAG>()
-            coEvery { delegate.aquery(any(), any()) } returns QuerySolution(question = "q", docs = emptyList(), answer = "ok")
+            val passage = "  Title\nBody\n"
+            coEvery { delegate.aquery(any(), any()) } returns
+                QuerySolution("q", listOf(passage, "unused"), doubleArrayOf(0.8, 0.3), answer = "ok", answerContext = listOf(passage))
 
             val adapter = HippoRagUnifiedAdapter(delegate)
-            adapter.aquery("q", UnifiedQuery(mode = UnifiedMode.DPR))
+            val response = adapter.aquery("q", UnifiedQuery(mode = UnifiedMode.DPR))
+            assertEquals(listOf(ContextItem(id = "0", text = passage, score = 0.8)), response.context)
+            assertEquals(listOf(ReferenceItem(id = "0", snippet = passage)), response.references)
 
             coVerify(exactly = 1) {
                 delegate.aquery(
@@ -131,6 +159,47 @@ class UnifiedModeMappingTest {
                     },
                 )
             }
+        }
+
+    @Test
+    fun `causal references-only and metadata-only requests agree across entry points`() =
+        runBlocking {
+            val delegate = mockk<CausalRAG>()
+            val adapter = CausalRagUnifiedAdapter(delegate)
+            val question = "  なぜ？\nWhy café?  "
+            val request = UnifiedQuery(text = "legacy text", includeAnswer = false, includeContext = false, includeReferences = true)
+            val params = causalrag.QueryParam(onlyNeedContext = true)
+            coEvery { delegate.aquery(question, params) } returns CausalRagRunResult("", listOf("source"), emptyList())
+            val references = adapter.query(question, request)
+            assertEquals(references, adapter.aquery(question, request))
+            assertEquals(listOf("source"), references.references.map { it.snippet })
+            assertEquals(emptyList(), references.context)
+            val metadata = request.copy(includeReferences = false)
+            assertEquals(adapter.query(question, metadata), adapter.aquery(question, metadata))
+            coVerify(exactly = 2) { delegate.aquery(any(), any()) }
+        }
+
+    @Test
+    fun `causal hippo routes references paths and metadata consistently for the original question`() =
+        runBlocking {
+            val delegate = mockk<CausalHippoRAG>()
+            val adapter = CausalHippoRagUnifiedAdapter(delegate)
+            val question = "  なぜ洪水？\nWhy café?  "
+            val request = UnifiedQuery(text = "legacy text", includeAnswer = false, includeContext = false, includeReferences = true)
+            val paths = listOf(listOf("rain", "flood"))
+            for (includePaths in listOf(false, true)) {
+                val params = CausalHippoQueryParam(onlyNeedContext = true, onlyNeedCausalPaths = includePaths)
+                coEvery { delegate.aquery(question, params) } returns CausalRagRunResult("", listOf("source"), paths)
+                val options = request.copy(includeGraphPaths = includePaths)
+                val result = adapter.aquery(question, options)
+                assertEquals(listOf("source"), result.references.map { it.snippet })
+                assertEquals(emptyList(), result.context)
+                assertEquals(if (includePaths) paths else emptyList(), result.graphPaths)
+                assertEquals(result, adapter.query(question, options))
+            }
+            val metadataOnly = request.copy(includeReferences = false)
+            assertEquals(adapter.aquery(question, metadataOnly), adapter.query(question, metadataOnly))
+            coVerify(exactly = 4) { delegate.aquery(any(), any()) }
         }
 
     @Test

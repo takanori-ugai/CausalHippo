@@ -1,5 +1,7 @@
 package com.microsoft.graphrag.query
 
+import com.microsoft.graphrag.EMBEDDING_MODEL_FILE
+import com.microsoft.graphrag.LEGACY_EMBEDDING_MODEL
 import com.microsoft.graphrag.index.Claim
 import com.microsoft.graphrag.index.CommunityAssignment
 import com.microsoft.graphrag.index.CommunityReport
@@ -126,6 +128,18 @@ class QueryIndexLoader(
 
         val partials = resolvedOutputs.map { loadOutput(it) }
         return mergeOutputs(resolvedOutputs, partials)
+    }
+
+    internal fun embeddingModelIdentity(): String? {
+        val identities =
+            resolveOutputs(outputDirs)
+                .map { output ->
+                    val marker = output.path.resolve(EMBEDDING_MODEL_FILE)
+                    val recorded = if (Files.isRegularFile(marker)) Files.readString(marker).trim() else ""
+                    recorded.ifEmpty { LEGACY_EMBEDDING_MODEL }
+                }.distinct()
+        require(identities.size <= 1) { "GraphRAG index directories use different embedding models: ${identities.joinToString()}" }
+        return identities.singleOrNull()
     }
 
     /**
@@ -310,14 +324,9 @@ class QueryIndexLoader(
         val covariates = mergeCovariates(updatedPartials)
         val stats = updatedPartials.mapNotNull { it.stats }
 
-        val textEmbeddings =
-            mergeUnique(updatedPartials.map { it.textEmbeddings }) { it.chunkId }.ifEmpty {
-                updatedPartials.mapNotNull { it.vectorPayload?.textEmbeddings }.flatten()
-            }
+        val textEmbeddings = mergeUnique(updatedPartials.map { it.vectorPayload?.textEmbeddings ?: it.textEmbeddings }) { it.chunkId }
         val entityEmbeddings =
-            mergeUnique(updatedPartials.map { it.entityEmbeddings }) { it.entityId }.ifEmpty {
-                updatedPartials.mapNotNull { it.vectorPayload?.entityEmbeddings }.flatten()
-            }
+            mergeUnique(updatedPartials.map { it.vectorPayload?.entityEmbeddings ?: it.entityEmbeddings }) { it.entityId }
 
         val mergedPayload =
             Payload(

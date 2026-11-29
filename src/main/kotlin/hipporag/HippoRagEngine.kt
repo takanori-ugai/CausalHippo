@@ -31,14 +31,20 @@ import hipporag.utils.extractEntityNodes
 import hipporag.utils.flattenFacts
 import hipporag.utils.jsonWithDefaults
 import hipporag.utils.minMaxNormalize
+import hipporag.utils.normalizeVector
 import hipporag.utils.parseTripleString
 import hipporag.utils.reformatOpenieResults
+import hipporag.utils.replaceIndexText
 import hipporag.utils.retrieveKnn
 import hipporag.utils.textProcessing
 import io.github.oshai.kotlinlogging.KotlinLogging
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
 import shared.chunking.chunkByTokenSizeWithOverlap
+import shared.rag.IndexingFailure
+import shared.rag.IndexingReport
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.Locale
 import kotlin.math.min
 
@@ -56,7 +62,7 @@ import kotlin.math.min
  * @param embeddingModelName optional override for [BaseConfig.embeddingModelName].
  * @param embeddingBaseUrl optional override for [BaseConfig.embeddingBaseUrl].
  */
-class HippoRag(
+class HippoRagEngine(
     initialConfig: BaseConfig? = null,
     saveDir: String? = null,
     llmModelName: String? = null,
@@ -86,7 +92,7 @@ class HippoRag(
 
     private val llmModel: BaseLLM
     private val openie: OpenIEBase
-    private val graph: SimpleGraph
+    private var graph: SimpleGraph
 
     private val embeddingModel: BaseEmbeddingModel?
     private val chunkEmbeddingStore: EmbeddingStore
@@ -96,6 +102,22 @@ class HippoRag(
     private val promptTemplateManager: PromptTemplateManager
 
     private val openieResultsPath: String
+    private var unsavedOpenie: List<OpenieDoc>? = null
+
+    internal fun writeCheckpointGraph(file: File) = graph.save(file)
+
+    internal fun copyUnsavedOpenieFrom(source: HippoRagEngine) {
+        unsavedOpenie = source.unsavedOpenie
+    }
+
+    internal fun checkpointOpenie(): String? =
+        unsavedOpenie?.let { docs ->
+            jsonWithDefaults {}.encodeToString(OpenieResults.serializer(), OpenieResults(docs, 0.0, 0.0))
+        }
+
+    internal fun checkpointEmbeddingDimension(): Int? =
+        embeddingModel?.batchEncode(listOf("HippoRAG checkpoint dimension check"), norm = true)?.single()?.size
+
     private val rerankFilter: DSPyFilter
 
     private var readyToRetrieve: Boolean = false
@@ -119,11 +141,8 @@ class HippoRag(
     private var entityNodeIdxs: IntArray = intArrayOf()
     private var passageNodeIdxs: IntArray = intArrayOf()
 
-    private var entityEmbeddings: Array<DoubleArray> = emptyArray()
     private var passageEmbeddings: Array<DoubleArray> = emptyArray()
     private var factEmbeddings: Array<DoubleArray> = emptyArray()
-
-    private var procTriplesToDocs: MutableMap<String, MutableSet<String>> = mutableMapOf()
 
     init {
         val configDump = globalConfig.toMap().entries.joinToString(",\n  ") { (k, v) -> "$k = $v" }
@@ -168,7 +187,7 @@ class HippoRag(
             if (openieMode == "offline") {
                 null
             } else {
-                getEmbeddingModel().create(globalConfig, globalConfig.embeddingModelName)
+                getEmbeddingModel().create(globalConfig.forEmbedding(), globalConfig.embeddingModelName)
             }
 
         chunkEmbeddingStore =
@@ -190,6 +209,14 @@ class HippoRag(
                 "fact",
             )
 
+        if (!globalConfig.forceIndexFromScratch) {
+            graph.validateEmbeddingIds(
+                chunkEmbeddingStore.getAllIds(),
+                entityEmbeddingStore.getAllIds(),
+                factEmbeddingStore.getAllIds().isNotEmpty(),
+            )
+        }
+
         promptTemplateManager =
             PromptTemplateManager(
                 roleMapping = mapOf("system" to "system", "user" to "user", "assistant" to "assistant"),
@@ -207,7 +234,7 @@ class HippoRag(
     private fun initializeGraph(): SimpleGraph {
         val graphFile = File(workingDir, "graph.json")
         return if (!globalConfig.forceIndexFromScratch && graphFile.exists()) {
-            SimpleGraph.load(graphFile)
+            SimpleGraph.load(graphFile, strict = true)
         } else {
             SimpleGraph(directed = globalConfig.isDirectedGraph)
         }
@@ -216,6 +243,7 @@ class HippoRag(
     /**
      * Runs offline OpenIE extraction over [docs] and persists results for later indexing.
      */
+    @Synchronized
     fun preOpenie(docs: List<String>) {
         logger.info { "Indexing Documents" }
         logger.info { "Performing OpenIE Offline" }
@@ -231,7 +259,7 @@ class HippoRag(
 
         val ingestChunks = chunkDocsForIngest(cleanedDocs)
         val chunks = chunkEmbeddingStore.getMissingStringHashIds(ingestChunks)
-        val (allOpenieInfo, chunkKeysToProcess) = loadExistingOpenie(chunks.keys.toList())
+        val (allOpenieInfo, chunkKeysToProcess) = loadExistingOpenie(chunks.keys.toList(), retainOtherPassages = true)
         val newOpenieRows = chunks.filterKeys { it in chunkKeysToProcess }
 
         if (chunkKeysToProcess.isNotEmpty()) {
@@ -241,14 +269,20 @@ class HippoRag(
 
         if (globalConfig.saveOpenie) {
             saveOpenieResults(allOpenieInfo)
+        } else {
+            unsavedOpenie = allOpenieInfo.toList()
         }
 
         logger.info { "Offline OpenIE complete. Run online indexing for future retrieval." }
     }
 
+    var lastIndexingReport: IndexingReport = IndexingReport()
+        private set
+
     /**
      * Indexes documents into the graph and embedding stores.
      */
+    @Synchronized
     fun index(docs: List<String>) {
         logger.info { "Indexing Documents" }
         logger.info { "Performing OpenIE" }
@@ -267,7 +301,23 @@ class HippoRag(
             return
         }
 
-        val ingestChunks = chunkDocsForIngest(cleanedDocs)
+        indexPreparedChunks(chunkDocsForIngest(cleanedDocs))
+    }
+
+    internal fun indexedPassages(): List<String> = chunkEmbeddingStore.getAllIdToRows().values.map { it.content }
+
+    @Synchronized
+    internal fun indexPreparedChunks(chunks: List<String>) {
+        check(!globalConfig.openieMode.equals("offline", ignoreCase = true)) { "Prepared chunks require online indexing" }
+        if (chunks.isEmpty()) {
+            lastIndexingReport = IndexingReport()
+            return
+        }
+        updateIndex { indexChunks(chunks) }
+    }
+
+    private fun indexChunks(ingestChunks: List<String>) {
+        lastIndexingReport = IndexingReport()
         chunkEmbeddingStore.insertStrings(ingestChunks)
         val chunkToRows = chunkEmbeddingStore.getAllIdToRows()
 
@@ -279,10 +329,12 @@ class HippoRag(
             mergeOpenieResults(allOpenieInfo, newOpenieRows, newNerResults, newTripleResults)
         }
 
-        if (globalConfig.saveOpenie) {
-            saveOpenieResults(allOpenieInfo)
-        }
-
+        lastIndexingReport =
+            IndexingReport(
+                allOpenieInfo.flatMap { doc ->
+                    doc.extractionErrors.map { reason -> IndexingFailure("openie", doc.idx, reason) }
+                },
+            )
         val (nerResults, tripleResults) = reformatOpenieResults(allOpenieInfo)
 
         check(chunkToRows.size == nerResults.size && chunkToRows.size == tripleResults.size) {
@@ -292,38 +344,65 @@ class HippoRag(
         val chunkIds = chunkToRows.keys.toList()
         val chunkTriples =
             chunkIds.map { chunkId ->
-                tripleResults.getValue(chunkId).triples.map { t -> textProcessing(t) }
+                normalizedTriples(tripleResults.getValue(chunkId).triples)
             }
 
         val (entityNodes, chunkTripleEntities) = extractEntityNodes(chunkTriples)
-        val facts = flattenFacts(chunkTriples)
+        val facts = factTexts(chunkTriples)
 
         logger.info { "Encoding Entities" }
         entityEmbeddingStore.insertStrings(entityNodes)
 
         logger.info { "Encoding Facts" }
-        factEmbeddingStore.insertStrings(facts.map { it.toString() })
+        factEmbeddingStore.insertStrings(facts)
 
         logger.info { "Constructing Graph" }
 
-        nodeToNodeStats = mutableMapOf()
-        entNodeToChunkIds = mutableMapOf()
-
-        addFactEdges(chunkIds, chunkTriples)
-        val numNewChunks = addPassageEdges(chunkIds, chunkTripleEntities)
-
-        if (numNewChunks > 0) {
-            logger.info { "Found $numNewChunks new chunks to save into graph." }
-            addSynonymyEdges()
-            augmentGraph()
-            saveIgraph()
+        // Existing passage nodes may now have different evidence after a retry.
+        val existingPassages = graph.vertexNames().toSet()
+        val existingEdges = graph.edgeKeys()
+        val missingPassageEdges =
+            chunkIds.zip(chunkTripleEntities).any { (chunk, entities) ->
+                chunk in existingPassages &&
+                    entities.any { entity ->
+                        (chunk to computeMdHashId(entity, prefix = "entity-")) !in existingEdges
+                    }
+            }
+        val refreshing = missingPassageEdges || chunkKeysToProcess.any { it in existingPassages }
+        val staleEntities = removeSupersededEmbeddings(entityEmbeddingStore, entityNodes.toSet())
+        val staleFacts = removeSupersededEmbeddings(factEmbeddingStore, facts.toSet())
+        if (refreshing || staleEntities || staleFacts || chunkIds.any { it !in existingPassages }) {
+            rebuildGraph(chunkIds, chunkTriples, chunkTripleEntities)
         }
+        if (globalConfig.saveOpenie) {
+            saveOpenieResults(allOpenieInfo)
+        } else {
+            unsavedOpenie = allOpenieInfo.toList()
+        }
+    }
+
+    private fun rebuildGraph(
+        chunkIds: List<String>,
+        chunkTriples: List<List<List<String>>>,
+        chunkEntities: List<List<String>>,
+    ) {
+        graph = SimpleGraph(directed = globalConfig.isDirectedGraph)
+        nodeToNodeStats = mutableMapOf()
+        addFactEdges(chunkIds, chunkTriples)
+        addPassageEdges(chunkIds, chunkEntities)
+        addSynonymyEdges()
+        augmentGraph()
+        saveIgraph()
+        readyToRetrieve = false
     }
 
     /**
      * Deletes documents and related graph nodes from the index.
      */
-    fun delete(docsToDelete: List<String>) {
+    @Synchronized
+    fun delete(docsToDelete: List<String>) = updateIndex { deleteDocuments(docsToDelete) }
+
+    private fun deleteDocuments(docsToDelete: List<String>) {
         if (!readyToRetrieve) {
             prepareRetrievalObjects()
         }
@@ -334,64 +413,35 @@ class HippoRag(
 
         val chunkIdsToDelete = actualDocsToDelete.mapNotNull { chunkEmbeddingStore.textToHashId[it] }.toSet()
 
-        val (allOpenieInfo, _) = loadExistingOpenie(emptyList())
-        val triplesToDelete = mutableListOf<List<List<String>>>()
-        val allOpenieInfoWithDeletes = mutableListOf<OpenieDoc>()
+        if (chunkIdsToDelete.isEmpty()) return
 
-        for (openieDoc in allOpenieInfo) {
-            if (openieDoc.idx in chunkIdsToDelete) {
-                triplesToDelete.add(openieDoc.extractedTriples)
+        val (allOpenieInfo, _) = loadExistingOpenie(chunkEmbeddingStore.getAllIds(), useProvenance = true)
+        check(allOpenieInfo.map { it.idx }.toSet().containsAll(chunkEmbeddingStore.getAllIds())) {
+            "Cannot delete documents without OpenIE provenance for the active index"
+        }
+        val remainingDocs = allOpenieInfo.filterNot { it.idx in chunkIdsToDelete }
+        val (_, tripleResults) = reformatOpenieResults(remainingDocs)
+        val remainingIds = remainingDocs.map { it.idx }
+        val remainingTriples = remainingIds.map { id -> normalizedTriples(tripleResults.getValue(id).triples) }
+        val (entities, chunkEntities) = extractEntityNodes(remainingTriples)
+
+        if (globalConfig.saveOpenie) {
+            if (remainingDocs.isEmpty()) {
+                Files.deleteIfExists(File(openieResultsPath).toPath())
             } else {
-                allOpenieInfoWithDeletes.add(openieDoc)
+                saveOpenieResults(remainingDocs)
             }
+        } else {
+            unsavedOpenie = remainingDocs
         }
 
-        val flattenedTriplesToDelete = flattenFacts(triplesToDelete)
-
-        val trueTriplesToDelete = mutableListOf<List<String>>()
-        for (triple in flattenedTriplesToDelete) {
-            val procTriple = textProcessing(triple)
-            val docIds = procTriplesToDocs[procTriple.toString()] ?: emptySet()
-            val nonDeletedDocs = docIds.subtract(chunkIdsToDelete)
-            if (nonDeletedDocs.isEmpty()) {
-                trueTriplesToDelete.add(triple)
-            }
-        }
-
-        val processedTrueTriplesToDelete = trueTriplesToDelete.map { textProcessing(it) }
-        val (entitiesToDelete, _) = extractEntityNodes(listOf(processedTrueTriplesToDelete))
-        val processedTrueTriplesFlat = flattenFacts(listOf(processedTrueTriplesToDelete))
-
-        val tripleIdsToDelete =
-            processedTrueTriplesFlat
-                .mapNotNull { factEmbeddingStore.textToHashId[it.toString()] }
-                .toSet()
-
-        val entIdsToDelete = entitiesToDelete.mapNotNull { entityEmbeddingStore.textToHashId[it] }
-        val filteredEntIdsToDelete = mutableListOf<String>()
-
-        for (entNode in entIdsToDelete) {
-            val docIds = entNodeToChunkIds?.get(entNode) ?: emptySet()
-            val nonDeletedDocs = docIds.subtract(chunkIdsToDelete)
-            if (nonDeletedDocs.isEmpty()) {
-                filteredEntIdsToDelete.add(entNode)
-            }
-        }
-
-        logger.info { "Deleting ${chunkIdsToDelete.size} Chunks" }
-        logger.info { "Deleting ${tripleIdsToDelete.size} Triples" }
-        logger.info { "Deleting ${filteredEntIdsToDelete.size} Entities" }
-
-        saveOpenieResults(allOpenieInfoWithDeletes)
-
-        entityEmbeddingStore.delete(filteredEntIdsToDelete)
-        factEmbeddingStore.delete(tripleIdsToDelete)
+        removeSupersededEmbeddings(entityEmbeddingStore, entities.toSet())
+        val retainedTriples = flattenFacts(remainingTriples).toSet()
+        // Deletion also works on legacy list-formatted facts without re-encoding surviving rows.
+        val obsoleteFacts = factEmbeddingStore.getAllIdToRows().filterValues { parseTripleString(it.content) !in retainedTriples }.keys
+        if (obsoleteFacts.isNotEmpty()) factEmbeddingStore.delete(obsoleteFacts)
         chunkEmbeddingStore.delete(chunkIdsToDelete)
-
-        graph.deleteVertices((filteredEntIdsToDelete + chunkIdsToDelete).toList())
-        saveIgraph()
-
-        readyToRetrieve = false
+        rebuildGraph(remainingIds, remainingTriples, chunkEntities)
     }
 
     /**
@@ -408,6 +458,7 @@ class HippoRag(
             queries = queries,
             numToRetrieve = numToRetrieve,
             goldDocs = goldDocs,
+            useFactRetrieval = true,
             perQueryRetrieval = { query ->
                 val rerankStart = nowSeconds()
                 val queryFactScores = getFactScores(query)
@@ -549,6 +600,7 @@ class HippoRag(
             queries = queries,
             numToRetrieve = numToRetrieve,
             goldDocs = goldDocs,
+            useFactRetrieval = false,
             perQueryRetrieval = { query ->
                 logger.info { "Performing DPR retrieval for query." }
                 densePassageRetrieval(query)
@@ -602,9 +654,8 @@ class HippoRag(
     fun qa(queries: List<QuerySolution>): Triple<List<QuerySolution>, List<String>, List<Map<String, Any?>>> {
         val allQaMessages = mutableListOf<List<Message>>()
 
-        for (querySolution in queries) {
-            val retrievedPassages = querySolution.docs.take(globalConfig.qaTopK)
-
+        val answerContexts = queries.map { it.docs.take(globalConfig.qaTopK) }
+        for ((querySolution, retrievedPassages) in queries.zip(answerContexts)) {
             val promptUser =
                 buildString {
                     for (passage in retrievedPassages) {
@@ -647,63 +698,110 @@ class HippoRag(
             queries.mapIndexed { idx, querySolution ->
                 val responseContent = allResponseMessage[idx]
                 val predAns = responseContent.substringAfter("Answer:", responseContent).trim()
-                querySolution.copy(answer = predAns)
+                querySolution.copy(answer = predAns, answerContext = answerContexts[idx])
             }
 
         return Triple(querySolutions, allResponseMessage, allMetadata)
     }
+
+    private fun normalizedTriples(raw: List<List<String>>): List<List<String>> =
+        raw.map(::textProcessing).filter { it.size == 3 && it.all(String::isNotBlank) }
+
+    // Fields have already been normalized to ASCII letters, digits and spaces.
+    private fun factTexts(chunkTriples: List<List<List<String>>>): List<String> =
+        flattenFacts(chunkTriples).map { triple -> triple.joinToString(prefix = "(", postfix = ")") { "'$it'" } }
 
     private fun addFactEdges(
         chunkIds: List<String>,
         chunkTriples: List<List<List<String>>>,
     ) {
         val currentGraphNodes = graph.vertexNames().toSet()
+        val chunksByEntity = mutableMapOf<String, MutableSet<String>>()
+        entNodeToChunkIds = chunksByEntity
         logger.info { "Adding OpenIE triples to graph." }
 
         chunkIds.zip(chunkTriples).forEach { (chunkKey, triples) ->
-            val entitiesInChunk = mutableSetOf<String>()
-            if (chunkKey !in currentGraphNodes) {
-                for (triple in triples) {
-                    if (triple.size < 3) continue
-                    val nodeKey = computeMdHashId(triple[0], prefix = "entity-")
-                    val node2Key = computeMdHashId(triple[2], prefix = "entity-")
+            for (triple in triples) {
+                if (triple.size < 3) continue
+                val source = computeMdHashId(triple[0], prefix = "entity-")
+                val target = computeMdHashId(triple[2], prefix = "entity-")
 
-                    nodeToNodeStats[nodeKey to node2Key] = (nodeToNodeStats[nodeKey to node2Key] ?: 0.0) + 1.0
-                    nodeToNodeStats[node2Key to nodeKey] = (nodeToNodeStats[node2Key to nodeKey] ?: 0.0) + 1.0
-
-                    entitiesInChunk.add(nodeKey)
-                    entitiesInChunk.add(node2Key)
-                }
-
-                for (node in entitiesInChunk) {
-                    val existing = entNodeToChunkIds?.get(node) ?: mutableSetOf()
-                    existing.add(chunkKey)
-                    entNodeToChunkIds?.set(node, existing)
+                chunksByEntity.getOrPut(source) { mutableSetOf() }.add(chunkKey)
+                chunksByEntity.getOrPut(target) { mutableSetOf() }.add(chunkKey)
+                if (chunkKey !in currentGraphNodes) {
+                    nodeToNodeStats[source to target] = (nodeToNodeStats[source to target] ?: 0.0) + 1.0
+                    nodeToNodeStats[target to source] = (nodeToNodeStats[target to source] ?: 0.0) + 1.0
                 }
             }
         }
     }
 
+    private fun updateIndex(update: () -> Unit) {
+        val stores = listOf(chunkEmbeddingStore, entityEmbeddingStore, factEmbeddingStore)
+        val restoreStores = stores.map { it.backup() }
+        val savedGraph = graph.copy()
+        val savedReport = lastIndexingReport
+        val savedOpenie = unsavedOpenie
+        var rollbackFailed = false
+        val files = stores.map { it.storageFile } + File(workingDir, "graph.json") + File(openieResultsPath)
+        val backupDir = Files.createTempDirectory(File(workingDir).absoluteFile.parentFile.toPath(), ".index-backup-")
+        try {
+            val backups =
+                files.mapIndexed { index, file ->
+                    val backup = backupDir.resolve(index.toString())
+                    if (file.exists()) Files.copy(file.toPath(), backup) else null
+                }
+            try {
+                update()
+            } catch (failure: Exception) {
+                restoreStores.forEach { it() }
+                graph = savedGraph
+                lastIndexingReport = savedReport
+                unsavedOpenie = savedOpenie
+                entNodeToChunkIds = null
+                readyToRetrieve = false
+                files.zip(backups).forEach { (file, backup) ->
+                    try {
+                        if (backup == null) {
+                            Files.deleteIfExists(file.toPath())
+                        } else {
+                            Files.move(backup, file.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                        }
+                    } catch (rollbackFailure: Exception) {
+                        rollbackFailed = true
+                        failure.addSuppressed(rollbackFailure)
+                    }
+                }
+                throw failure
+            }
+        } finally {
+            if (rollbackFailed) {
+                logger.error { "HippoRAG rollback incomplete; backups retained at $backupDir" }
+            } else if (!backupDir.toFile().deleteRecursively()) {
+                logger.warn { "Could not clean up $backupDir" }
+            }
+        }
+    }
+
+    private fun removeSupersededEmbeddings(
+        store: EmbeddingStore,
+        retained: Set<String>,
+    ): Boolean {
+        val obsolete = store.getAllIdToRows().filterValues { it.content !in retained }.keys
+        if (obsolete.isNotEmpty()) store.delete(obsolete)
+        return obsolete.isNotEmpty()
+    }
+
     private fun addPassageEdges(
         chunkIds: List<String>,
         chunkTripleEntities: List<List<String>>,
-    ): Int {
-        val currentGraphNodes = graph.vertexNames().toSet()
-        var numNewChunks = 0
-
-        logger.info { "Connecting passage nodes to phrase nodes." }
-
+    ) {
         chunkIds.forEachIndexed { idx, chunkKey ->
-            if (chunkKey !in currentGraphNodes) {
-                for (chunkEnt in chunkTripleEntities[idx]) {
-                    val nodeKey = computeMdHashId(chunkEnt, prefix = "entity-")
-                    nodeToNodeStats[chunkKey to nodeKey] = 1.0
-                }
-                numNewChunks += 1
+            for (entity in chunkTripleEntities[idx]) {
+                val nodeKey = computeMdHashId(entity, prefix = "entity-")
+                nodeToNodeStats[chunkKey to nodeKey] = 1.0
             }
         }
-
-        return numNewChunks
     }
 
     private fun addSynonymyEdges() {
@@ -725,11 +823,7 @@ class HippoRag(
                 k = globalConfig.synonymyEdgeTopK,
             )
 
-        var numSynonymTriple = 0
-        val synonymCandidates = mutableListOf<Pair<String, List<Pair<String, Double>>>>()
-
         for (nodeKey in queryNodeKey2KnnNodeKeys.keys) {
-            val synonyms = mutableListOf<Pair<String, Double>>()
             val entity = entityIdToRow.getValue(nodeKey).content
 
             if (entity.replace(Regex("[^A-Za-z0-9]"), "").length > 2) {
@@ -742,28 +836,35 @@ class HippoRag(
 
                     if (nn != nodeKey && nnPhrase.isNotEmpty()) {
                         val simEdge = nodeKey to nn
-                        synonyms.add(nn to score)
-                        numSynonymTriple += 1
                         nodeToNodeStats[simEdge] = score
                         numNns += 1
                     }
                 }
             }
-
-            synonymCandidates.add(nodeKey to synonyms)
         }
     }
 
-    private fun loadExistingOpenie(chunkKeys: List<String>): Pair<MutableList<OpenieDoc>, Set<String>> {
+    private fun loadExistingOpenie(
+        chunkKeys: List<String>,
+        useProvenance: Boolean = false,
+        retainOtherPassages: Boolean = false,
+    ): Pair<MutableList<OpenieDoc>, Set<String>> {
         val chunkKeysToSave = mutableSetOf<String>()
 
         val openieFile = File(openieResultsPath)
+        val savedOpenie =
+            if (useProvenance || !globalConfig.forceOpenieFromScratch) {
+                unsavedOpenie ?: openieFile.takeIf(File::exists)?.let {
+                    val json = jsonWithDefaults { ignoreUnknownKeys = true }
+                    json.decodeFromString(OpenieResults.serializer(), it.readText()).docs
+                }
+            } else {
+                null
+            }
         val allOpenieInfo =
-            if (!globalConfig.forceOpenieFromScratch && openieFile.exists()) {
-                val json = jsonWithDefaults { ignoreUnknownKeys = true }
-                val openieResults = json.decodeFromString(OpenieResults.serializer(), openieFile.readText())
+            if (savedOpenie != null) {
                 val renamed =
-                    openieResults.docs.map { doc ->
+                    savedOpenie.map { doc ->
                         doc.copy(idx = computeMdHashId(doc.passage, prefix = "chunk-"))
                     }
 
@@ -775,7 +876,7 @@ class HippoRag(
                 }
 
                 val scopedExisting =
-                    if (chunkKeys.isEmpty()) {
+                    if (retainOtherPassages || chunkKeys.isEmpty()) {
                         dedupedByChunkId.values.toList()
                     } else {
                         dedupedByChunkId.values.filter { it.idx in chunkKeys }
@@ -790,7 +891,7 @@ class HippoRag(
                     }
                 }
 
-                val existingKeys = scopedExisting.map { it.idx }.toSet()
+                val existingKeys = scopedExisting.filter { it.extractionErrors.isEmpty() }.map { it.idx }.toSet()
 
                 for (chunkKey in chunkKeys) {
                     if (chunkKey !in existingKeys) {
@@ -813,6 +914,7 @@ class HippoRag(
         nerResultsDict: Map<String, NerRawOutput>,
         tripleResultsDict: Map<String, TripleRawOutput>,
     ) {
+        allOpenieInfo.removeAll { it.idx in chunksToSave }
         for ((chunkKey, row) in chunksToSave) {
             val passage = row.content
             val nerOutput = nerResultsDict[chunkKey]
@@ -826,15 +928,32 @@ class HippoRag(
                     passage = passage,
                     extractedEntities = nerOutput?.uniqueEntities ?: emptyList(),
                     extractedTriples = tripleOutput?.triples ?: emptyList(),
+                    extractionErrors =
+                        listOfNotNull(
+                            openieError("NER", nerOutput?.metadata),
+                            openieError("Triple extraction", tripleOutput?.metadata),
+                        ),
                 )
             allOpenieInfo.add(chunkOpenieInfo)
         }
     }
 
+    private fun openieError(
+        operation: String,
+        metadata: Map<String, Any?>?,
+    ): String? =
+        if (metadata == null) {
+            "$operation result is missing"
+        } else {
+            metadata["error"]?.let { "$operation failed: $it" }
+        }
+
+    @Synchronized
     private fun retrieveInternal(
         queries: List<String>,
         numToRetrieve: Int?,
         goldDocs: List<List<String>>?,
+        useFactRetrieval: Boolean,
         perQueryRetrieval: (String) -> Pair<List<Int>, DoubleArray>,
         logTimings: () -> Unit,
     ): Pair<List<QuerySolution>, Map<String, Double>?> {
@@ -850,18 +969,33 @@ class HippoRag(
         }
 
         val k = numToRetrieve ?: globalConfig.retrievalTopK
+        require(k >= 0) { "numToRetrieve must be nonnegative" }
         val retrievalRecallEvaluator = if (goldDocs != null) RetrievalRecall() else null
 
         if (!readyToRetrieve) {
             prepareRetrievalObjects()
         }
 
-        getQueryEmbeddings(queries)
+        if (passageNodeKeys.isNotEmpty() && k > 0) {
+            if (useFactRetrieval &&
+                factNodeKeys.isNotEmpty()
+            ) {
+                cacheQueryEmbeddings(queries, "triple", "query_to_fact", factEmbeddings.first().size)
+            }
+            cacheQueryEmbeddings(queries, "passage", "query_to_passage", passageEmbeddings.first().size)
+        }
 
         val retrievalResults = mutableListOf<QuerySolution>()
 
         for (query in queries) {
-            val (sortedDocIds, sortedDocScores) = perQueryRetrieval(query)
+            val (sortedDocIds, sortedDocScores) =
+                if (passageNodeKeys.isEmpty() ||
+                    k == 0
+                ) {
+                    emptyList<Int>() to DoubleArray(0)
+                } else {
+                    perQueryRetrieval(query)
+                }
             val docPairs = sortedDocIds.zip(sortedDocScores.toList())
             val validPairs = docPairs.filter { (idx, _) -> idx in passageNodeKeys.indices }
             if (validPairs.size < docPairs.size) {
@@ -923,7 +1057,7 @@ class HippoRag(
                 )
 
             val json = jsonWithDefaults { prettyPrint = false }
-            File(openieResultsPath).writeText(json.encodeToString(OpenieResults.serializer(), openieDict))
+            File(openieResultsPath).replaceIndexText(json.encodeToString(OpenieResults.serializer(), openieDict))
             logger.info { "OpenIE results saved to $openieResultsPath" }
         }
     }
@@ -1086,25 +1220,10 @@ class HippoRag(
                 }.toIntArray()
 
         logger.info { "Loading embeddings." }
-        entityEmbeddings = entityEmbeddingStore.getEmbeddings(entityNodeKeys)
-        passageEmbeddings = chunkEmbeddingStore.getEmbeddings(passageNodeKeys)
-        factEmbeddings = factEmbeddingStore.getEmbeddings(factNodeKeys)
+        passageEmbeddings = retrievalVectors(chunkEmbeddingStore, passageNodeKeys)
+        factEmbeddings = retrievalVectors(factEmbeddingStore, factNodeKeys)
 
-        val (allOpenieInfo, _) = loadExistingOpenie(emptyList())
-
-        procTriplesToDocs = mutableMapOf()
-        for (doc in allOpenieInfo) {
-            val triples = flattenFacts(listOf(doc.extractedTriples))
-            for (triple in triples) {
-                if (triple.size == 3) {
-                    val procTriple = textProcessing(triple)
-                    val key = procTriple.toString()
-                    val existing = procTriplesToDocs[key] ?: mutableSetOf()
-                    existing.add(doc.idx)
-                    procTriplesToDocs[key] = existing
-                }
-            }
-        }
+        val (allOpenieInfo, _) = loadExistingOpenie(passageNodeKeys, useProvenance = true)
 
         if (entNodeToChunkIds == null) {
             val (nerResults, tripleResults) = reformatOpenieResults(allOpenieInfo)
@@ -1139,63 +1258,46 @@ class HippoRag(
 
             val chunkTriples =
                 passageNodeKeys.map { chunkId ->
-                    tripleResults.getValue(chunkId).triples.map { textProcessing(it) }
+                    normalizedTriples(tripleResults.getValue(chunkId).triples)
                 }
 
             nodeToNodeStats = mutableMapOf()
-            entNodeToChunkIds = mutableMapOf()
             addFactEdges(passageNodeKeys, chunkTriples)
         }
 
         readyToRetrieve = true
     }
 
-    @JvmName("getQueryEmbeddingsFromStrings")
-    private fun getQueryEmbeddings(queries: List<String>) {
-        val allQueryStrings =
-            queries.filter {
-                !queryToEmbedding.getValue("triple").containsKey(it) ||
-                    !queryToEmbedding.getValue("passage").containsKey(it)
-            }
-
-        if (allQueryStrings.isNotEmpty()) {
-            logger.info { "Encoding ${allQueryStrings.size} queries for query_to_fact." }
-            val queryEmbeddingsForTriple =
-                embeddingModel?.batchEncode(
-                    allQueryStrings,
-                    instruction = getQueryInstruction("query_to_fact"),
-                    norm = true,
-                ) ?: run {
-                    logger.warn { "Embedding model is null; cannot encode queries. Retrieval will fail." }
-                    emptyArray()
-                }
-
-            for ((query, embedding) in allQueryStrings.zip(queryEmbeddingsForTriple)) {
-                queryToEmbedding.getValue("triple")[query] = embedding
-            }
-
-            logger.info { "Encoding ${allQueryStrings.size} queries for query_to_passage." }
-            val queryEmbeddingsForPassage =
-                embeddingModel?.batchEncode(
-                    allQueryStrings,
-                    instruction = getQueryInstruction("query_to_passage"),
-                    norm = true,
-                ) ?: run {
-                    logger.warn { "Embedding model is null; cannot encode queries. Retrieval will fail." }
-                    emptyArray()
-                }
-
-            for ((query, embedding) in allQueryStrings.zip(queryEmbeddingsForPassage)) {
-                queryToEmbedding.getValue("passage")[query] = embedding
-            }
+    private fun retrievalVectors(
+        store: EmbeddingStore,
+        ids: List<String>,
+    ): Array<DoubleArray> {
+        val vectors = store.getEmbeddings(ids)
+        if (globalConfig.embeddingReturnAsNormalized) {
+            for (index in vectors.indices) vectors[index] = normalizeVector(vectors[index])
         }
+        return vectors
     }
 
-    private fun getQueryEmbeddings(queries: List<QuerySolution>) {
-        getQueryEmbeddings(queries.map { it.question })
+    private fun cacheQueryEmbeddings(
+        queries: List<String>,
+        route: String,
+        instruction: String,
+        dimension: Int,
+    ) {
+        val cache = queryToEmbedding.getValue(route)
+        val missing = queries.distinct().filterNot(cache::containsKey)
+        if (missing.isEmpty()) return
+        val vectors = checkNotNull(embeddingModel).batchEncode(missing, instruction = getQueryInstruction(instruction), norm = true)
+        check(vectors.size == missing.size) { "Expected ${missing.size} query embeddings for $route, received ${vectors.size}" }
+        check(vectors.all { it.size == dimension && it.all(Double::isFinite) }) {
+            "Expected finite $dimension-dimensional query embeddings for $route"
+        }
+        missing.forEachIndexed { index, query -> cache[query] = vectors[index] }
     }
 
     private fun getFactScores(query: String): DoubleArray {
+        if (factEmbeddings.isEmpty()) return DoubleArray(0)
         val queryEmbedding =
             queryToEmbedding.getValue("triple")[query]
                 ?: embeddingModel
@@ -1206,11 +1308,6 @@ class HippoRag(
                     )?.firstOrNull()
 
         if (queryEmbedding == null) {
-            return DoubleArray(0)
-        }
-
-        if (factEmbeddings.isEmpty()) {
-            logger.warn { "No facts available for scoring. Returning empty array." }
             return DoubleArray(0)
         }
 
@@ -1245,36 +1342,6 @@ class HippoRag(
         return sortedDocIds to sortedScores
     }
 
-    private fun getTopKWeights(
-        linkTopK: Int,
-        allPhraseWeights: DoubleArray,
-        linkingScoreMap: MutableMap<String, Double>,
-    ): Pair<DoubleArray, MutableMap<String, Double>> {
-        val sortedMap = linkingScoreMap.entries.sortedByDescending { it.value }.take(linkTopK)
-        val filteredMap = sortedMap.associate { it.key to it.value }.toMutableMap()
-
-        val topKPhrases = filteredMap.keys.toSet()
-        val topKPhrasesKeys = topKPhrases.map { computeMdHashId(it, prefix = "entity-") }.toSet()
-
-        nodeNameToVertexIdx.keys.forEach { phraseKey ->
-            if (phraseKey !in topKPhrasesKeys) {
-                val phraseId = nodeNameToVertexIdx[phraseKey]
-                if (phraseId != null) {
-                    allPhraseWeights[phraseId] = 0.0
-                }
-            }
-        }
-
-        val nonZeroCount = allPhraseWeights.count { it != 0.0 }
-        if (nonZeroCount != filteredMap.size) {
-            logger.warn {
-                "Phrase weight count ($nonZeroCount) does not match filtered map size " +
-                    "(${filteredMap.size}). This may be due to zero-weight phrases."
-            }
-        }
-        return allPhraseWeights to filteredMap
-    }
-
     private fun graphSearchWithFactEntities(
         query: String,
         linkTopK: Int,
@@ -1283,92 +1350,28 @@ class HippoRag(
         topKFactIndices: List<Int>,
         passageNodeWeight: Double = 0.05,
     ): Pair<List<Int>, DoubleArray> {
-        val linkingScoreMap = mutableMapOf<String, Double>()
-        val phraseScores = mutableMapOf<String, MutableList<Double>>()
-
-        val phraseWeights = DoubleArray(graph.vcount())
-        val passageWeights = DoubleArray(graph.vcount())
-        val numberOfOccurs = DoubleArray(graph.vcount())
-
-        val phrasesAndIds = mutableSetOf<Pair<String, Int?>>()
-
+        val nodeWeights = DoubleArray(graph.vcount())
+        val occurrences = linkedMapOf<Int, Int>()
         for ((rank, fact) in topKFacts.withIndex()) {
-            if (fact.size < 3) continue
-            val subjectPhrase = fact[0].lowercase()
-            val objectPhrase = fact[2].lowercase()
-            val factScore = if (queryFactScores.isNotEmpty()) queryFactScores[topKFactIndices[rank]] else 0.0
-
-            for (phrase in listOf(subjectPhrase, objectPhrase)) {
-                val phraseKey = computeMdHashId(phrase, prefix = "entity-")
-                val phraseId = nodeNameToVertexIdx[phraseKey]
-
-                if (phraseId != null) {
-                    var weightedFactScore = factScore
-                    val docCount = entNodeToChunkIds?.get(phraseKey)?.size ?: 0
-                    if (docCount > 0) {
-                        weightedFactScore /= docCount.toDouble()
-                    }
-
-                    phraseWeights[phraseId] += weightedFactScore
-                    numberOfOccurs[phraseId] += 1.0
-                }
-
-                phrasesAndIds.add(phrase to phraseId)
+            val factScore = queryFactScores[topKFactIndices[rank]]
+            for (phrase in listOf(fact.first(), fact.last())) {
+                val key = computeMdHashId(phrase.lowercase(), prefix = "entity-")
+                val vertex = nodeNameToVertexIdx[key] ?: continue
+                val passageCount = entNodeToChunkIds?.get(key)?.size ?: 0
+                nodeWeights[vertex] += factScore / passageCount.coerceAtLeast(1)
+                occurrences[vertex] = occurrences.getOrDefault(vertex, 0) + 1
             }
         }
-
-        for (i in phraseWeights.indices) {
-            if (numberOfOccurs[i] != 0.0) {
-                phraseWeights[i] /= numberOfOccurs[i]
-            }
-        }
-
-        for ((phrase, phraseId) in phrasesAndIds) {
-            if (!phraseScores.containsKey(phrase)) {
-                phraseScores[phrase] = mutableListOf()
-            }
-            if (phraseId != null) {
-                phraseScores.getValue(phrase).add(phraseWeights[phraseId])
-            }
-        }
-
-        for ((phrase, scores) in phraseScores) {
-            linkingScoreMap[phrase] = scores.average()
-        }
-
-        var finalPhraseWeights = phraseWeights
-        var finalLinkingScoreMap = linkingScoreMap
-
-        if (linkTopK > 0) {
-            val (newWeights, newMap) = getTopKWeights(linkTopK, finalPhraseWeights, finalLinkingScoreMap)
-            finalPhraseWeights = newWeights
-            finalLinkingScoreMap = newMap
-        }
-
         val (dprSortedDocIds, dprSortedDocScores) = densePassageRetrieval(query)
-        val normalizedDprSortedScores = minMaxNormalize(dprSortedDocScores)
-
-        for ((i, dprSortedDocId) in dprSortedDocIds.withIndex()) {
-            val passageNodeKey = passageNodeKeys[dprSortedDocId]
-            val passageDprScore = normalizedDprSortedScores[i]
-            val passageNodeId = nodeNameToVertexIdx.getValue(passageNodeKey)
-            passageWeights[passageNodeId] = passageDprScore * passageNodeWeight
-            val passageNodeText = chunkEmbeddingStore.getRow(passageNodeKey).content
-            finalLinkingScoreMap[passageNodeText] = passageDprScore * passageNodeWeight
+        if (occurrences.isEmpty()) return dprSortedDocIds to dprSortedDocScores
+        for ((vertex, count) in occurrences) nodeWeights[vertex] /= count.toDouble()
+        if (linkTopK > 0 && occurrences.size > linkTopK) {
+            val excluded = occurrences.keys.sortedByDescending { nodeWeights[it] }.drop(linkTopK)
+            for (vertex in excluded) nodeWeights[vertex] = 0.0
         }
-
-        val nodeWeights =
-            DoubleArray(finalPhraseWeights.size) { idx ->
-                finalPhraseWeights[idx] + passageWeights[idx]
-            }
-
-        if (finalLinkingScoreMap.size > 30) {
-            finalLinkingScoreMap =
-                finalLinkingScoreMap.entries
-                    .sortedByDescending { it.value }
-                    .take(30)
-                    .associate { it.key to it.value }
-                    .toMutableMap()
+        // DPR already returned min-max normalized scores in passage-rank order.
+        for ((rank, passage) in dprSortedDocIds.withIndex()) {
+            nodeWeights[passageNodeIdxs[passage]] = dprSortedDocScores[rank] * passageNodeWeight
         }
 
         if (nodeWeights.sum() <= 0.0) {
@@ -1460,7 +1463,7 @@ class HippoRag(
         damping: Double = 0.5,
     ): Pair<List<Int>, DoubleArray> {
         val cleanedReset = resetProb.map { if (it.isNaN() || it < 0.0) 0.0 else it }.toDoubleArray()
-        val pagerankScores = graph.personalizedPageRank(cleanedReset, damping)
+        val pagerankScores = graph.personalizedPageRank(cleanedReset, damping, followDirection = false)
 
         val docScores = passageNodeIdxs.map { pagerankScores[it] }.toDoubleArray()
         val sortedDocIds = argsortDesc(docScores)
@@ -1514,5 +1517,5 @@ class HippoRag(
         return result
     }
 
-    private fun argsortDesc(x: DoubleArray): List<Int> = x.indices.sortedByDescending { x[it] }
+    private fun argsortDesc(x: DoubleArray): List<Int> = x.indices.sortedWith(compareByDescending<Int> { x[it] }.thenByDescending { it })
 }

@@ -561,7 +561,7 @@ private fun createUnifiedConditionRunner(
 
                             else -> sampleWorkdir.resolve("kg_snapshot/knowledge-graph.json").toString()
                         }
-                    runCatching { rag.saveGraph(snapshotTarget) }
+                    rag.saveGraph(snapshotTarget)
                 }
                 val indexMs = elapsedMs(indexStart)
 
@@ -829,7 +829,8 @@ private fun createLightRagRunner(
                 runBlocking { rag.storageManager.initialize() }
                 rag.loadGraph(kgJson.toString())
                 val chunksFile = e2SnapRoot.resolve("chunks.json")
-                if (chunksFile.toFile().isFile) {
+                val hasIndexedChunks = runBlocking { !rag.storageManager.textChunks.keys().isNullOrEmpty() }
+                if (!hasIndexedChunks && chunksFile.toFile().isFile) {
                     val rows =
                         json
                             .decodeFromString<List<E2ChunkRow>>(chunksFile.toFile().readText())
@@ -855,7 +856,7 @@ private fun createLightRagRunner(
                 // Keep the perturbed graph, but restore the original documents
                 // as chunk records so hybrid queries can return contexts for
                 // RH@K/CiC evaluation.
-                if (!chunksFile.toFile().isFile) {
+                if (!hasIndexedChunks && !chunksFile.toFile().isFile) {
                     val fallbackRows =
                         docs
                             .flatMapIndexed { docIndex, content ->
@@ -889,9 +890,7 @@ private fun createLightRagRunner(
                     rag.rebuildDerivedStorageIfEmpty()
                 }
                 // SWO69 T1: persist the per-sample KG (LightRAG storage is in-memory by default).
-                runCatching {
-                    rag.saveGraph(sampleWorkdir.resolve("kg_snapshot/knowledge-graph.json").toString())
-                }
+                rag.saveGraph(sampleWorkdir.resolve("kg_snapshot/knowledge-graph.json").toString())
             }
             val indexMs = elapsedMs(indexStart)
 
@@ -1032,9 +1031,7 @@ private fun createPathRagRunner(
                     rag.clear()
                     rag.insert(docs.filter { it.isNotBlank() })
                     // SWO69 T1: persist the per-sample KG (PathRAG storage is in-memory by default).
-                    runCatching {
-                        rag.saveGraph(sampleWorkdir.resolve("kg_snapshot/knowledge-graph.json").toString())
-                    }
+                    rag.saveGraph(sampleWorkdir.resolve("kg_snapshot/knowledge-graph.json").toString())
                 }
                 val indexMs = elapsedMs(indexStart)
 
@@ -1110,7 +1107,7 @@ private fun createGraphRagRunner(
             runBlocking {
                 runPipeline(
                     pipeline = pipeline,
-                    config = GraphRagConfig(sampleRoot, inputDir, outputDir, updateDir),
+                    config = GraphRagConfig(sampleRoot, inputDir, outputDir, updateDir, embeddingModelName = config.embeddingModel),
                     callbacks = NoopWorkflowCallbacks(),
                 ).collect { result ->
                     if (!result.errors.isNullOrEmpty()) {
@@ -1126,14 +1123,9 @@ private fun createGraphRagRunner(
             // live in output/) so scripts/analyze_kg_quality.py can glob
             // **/kg_snapshot/entities.parquet after the workdir is reused.
             val snapshotDir = sampleRoot.resolve("kg_snapshot")
-            runCatching {
-                snapshotDir.createDirectories()
-                for (name in listOf("entities.parquet", "relationships.parquet")) {
-                    val src = outputDir.resolve(name)
-                    if (Files.exists(src)) {
-                        Files.copy(src, snapshotDir.resolve(name))
-                    }
-                }
+            snapshotDir.createDirectories()
+            for (name in listOf("entities.parquet", "relationships.parquet")) {
+                Files.copy(outputDir.resolve(name), snapshotDir.resolve(name))
             }
 
             val queryStart = System.nanoTime()

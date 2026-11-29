@@ -5,6 +5,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -25,6 +27,9 @@ import pathrag.utils.ResponseCache
 import pathrag.utils.Tokenizer
 import pathrag.utils.computeArgsHash
 import pathrag.utils.computeMdHashId
+import pathrag.utils.entityVectorData
+import pathrag.utils.relationshipVectorData
+import pathrag.utils.relationshipVectorId
 import shared.chunking.chunkByTokenSizeWithOverlap
 import shared.chunking.hardTruncateStringsByTokenBudget
 import kotlin.math.pow
@@ -116,11 +121,17 @@ suspend fun extractEntities(
     entityVdb: BaseVectorStorage,
     relationshipsVdb: BaseVectorStorage,
     globalConfig: Map<String, Any?>,
+    repairExistingVectors: Boolean = false,
+    beforeGraphWrite: suspend () -> Unit = {},
 ): BaseGraphStorage {
     logger.info { "Extracting entities for ${chunks.size} chunks via LLM." }
 
     @Suppress("UNCHECKED_CAST")
-    val llm = globalConfig["llm_model_func"] as? LlmFunc ?: return knowledgeGraphInst
+    val llm =
+        globalConfig["llm_model_func"] as? LlmFunc ?: run {
+            beforeGraphWrite()
+            return knowledgeGraphInst
+        }
 
     @Suppress("UNCHECKED_CAST")
     val addonParams = globalConfig["addon_params"] as? Map<String, Any?> ?: emptyMap()
@@ -140,7 +151,7 @@ suspend fun extractEntities(
         } else {
             Prompts.ENTITY_EXTRACTION_EXAMPLES.joinToString("\n")
         }
-    val entityExtractMaxGleaning = (globalConfig["entity_extract_max_gleaning"] as? Number)?.toInt() ?: 0
+    val entityExtractMaxGleaning = (globalConfig["entity_extract_max_gleaning"] as? Number)?.toInt() ?: 1
 
     val orderedChunks = chunks.entries.toList()
     val maxTokensForExtraction = (globalConfig["max_tokens_for_extraction"] as? Int) ?: 2048
@@ -172,12 +183,24 @@ suspend fun extractEntities(
                                         "examples" to examples,
                                     ),
                                 )
-                            val response = llm(prompt, null, emptyList(), false, false, maxTokensForExtraction, null)
 
-                            fun decodePayload(raw: String): ExtractionPayload =
-                                runCatching { Json.decodeFromString<ExtractionPayload>(extractJsonPayload(raw)) }
-                                    .onFailure { logger.warn { "Failed to parse LLM extraction for chunk $chunkId: ${it.message}" } }
-                                    .getOrElse { ExtractionPayload() }
+                            suspend fun requestExtraction(
+                                prompt: String,
+                                history: List<Map<String, String>>,
+                            ): Pair<String, ExtractionPayload> {
+                                val response = llm(prompt, null, history, false, false, maxTokensForExtraction, null)
+                                return try {
+                                    response to Json.decodeFromString<ExtractionPayload>(extractJsonPayload(response))
+                                } catch (first: IllegalArgumentException) {
+                                    logger.warn(first) { "Retrying malformed extraction for chunk $chunkId" }
+                                    val retry = llm(prompt, null, history, false, false, maxTokensForExtraction, null)
+                                    try {
+                                        retry to Json.decodeFromString<ExtractionPayload>(extractJsonPayload(retry))
+                                    } catch (second: IllegalArgumentException) {
+                                        throw IllegalStateException("Invalid PathRAG extraction JSON for chunk $chunkId", second)
+                                    }
+                                }
+                            }
 
                             fun appendHistory(
                                 history: MutableList<Map<String, String>>,
@@ -187,25 +210,17 @@ suspend fun extractEntities(
                                 history.add(mapOf("role" to role, "content" to message))
                             }
 
-                            var payload = decodePayload(response)
+                            val (response, initialPayload) = requestExtraction(prompt, emptyList())
+                            var payload = initialPayload
                             val history = mutableListOf<Map<String, String>>()
                             appendHistory(history, "user", prompt)
                             appendHistory(history, "assistant", response)
                             if (entityExtractMaxGleaning > 0) {
                                 for (gleanIndex in 0 until entityExtractMaxGleaning) {
-                                    val gleanResponse =
-                                        llm(
-                                            Prompts.ENTITY_CONTINUE_JSON,
-                                            null,
-                                            history,
-                                            false,
-                                            false,
-                                            maxTokensForExtraction,
-                                            null,
-                                        )
+                                    val (gleanResponse, gleanPayload) =
+                                        requestExtraction(Prompts.ENTITY_CONTINUE_JSON, history)
                                     appendHistory(history, "user", Prompts.ENTITY_CONTINUE_JSON)
                                     appendHistory(history, "assistant", gleanResponse)
-                                    val gleanPayload = decodePayload(gleanResponse)
                                     payload =
                                         ExtractionPayload(
                                             entities = payload.entities + gleanPayload.entities,
@@ -288,6 +303,8 @@ suspend fun extractEntities(
         }
     }
 
+    beforeGraphWrite()
+
     val allEntitiesData =
         coroutineScope {
             maybeNodes
@@ -350,52 +367,56 @@ suspend fun extractEntities(
                 }.awaitAll()
         }
 
-    if (allEntitiesData.isEmpty() && allRelationshipsData.isEmpty()) {
-        logger.warn { "Didn't extract any entities and relationships, maybe your LLM is not working" }
-        return knowledgeGraphInst
-    }
+    fun belongsToRetry(row: Map<String, Any?>): Boolean =
+        splitBySep(row["source_id"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP).any { it in chunks }
 
-    if (allEntitiesData.isEmpty()) logger.warn { "Didn't extract any entities" }
-    if (allRelationshipsData.isEmpty()) logger.warn { "Didn't extract any relationships" }
-
-    if (allEntitiesData.isNotEmpty()) {
-        val toStore =
+    val entitiesToIndex =
+        if (repairExistingVectors) {
+            val updated = allEntitiesData.mapNotNull { it["entity_name"] }.toSet()
+            allEntitiesData +
+                knowledgeGraphInst.nodes().filterNot { it in updated }.mapNotNull { name ->
+                    knowledgeGraphInst.getNode(name)?.takeIf(::belongsToRetry)?.let {
+                        mapOf(
+                            "entity_name" to name,
+                            "description" to it["description"]?.toString().orEmpty(),
+                            "source_id" to it["source_id"]?.toString().orEmpty(),
+                        )
+                    }
+                }
+        } else {
             allEntitiesData
+        }
+    val relationshipsToIndex =
+        if (repairExistingVectors) {
+            val updated = allRelationshipsData.map { it["src_id"] to it["tgt_id"] }.toSet()
+            allRelationshipsData +
+                knowledgeGraphInst.edges().filterNot { it in updated }.mapNotNull { (src, tgt) ->
+                    knowledgeGraphInst.getEdge(src, tgt)?.takeIf(::belongsToRetry)?.plus(mapOf("src_id" to src, "tgt_id" to tgt))
+                }
+        } else {
+            allRelationshipsData
+        }
+
+    if (entitiesToIndex.isNotEmpty()) {
+        val toStore =
+            entitiesToIndex
                 .mapNotNull { ent ->
                     val entityName = ent["entity_name"] ?: return@mapNotNull null
                     val id = computeMdHashId(entityName, prefix = "ent-")
-                    id to
-                        mapOf(
-                            "content" to (ent["description"] ?: ""),
-                            "entity_name" to entityName,
-                            "source_id" to (ent["source_id"] ?: ""),
-                        )
+                    id to entityVectorData(entityName, ent)
                 }.toMap()
-        runCatching { entityVdb.upsert(toStore) }
-            .onFailure { logger.error(it) { "Failed to upsert ${toStore.size} entities into VDB" } }
+        entityVdb.upsert(toStore)
     }
 
-    if (allRelationshipsData.isNotEmpty()) {
+    if (relationshipsToIndex.isNotEmpty()) {
         val toStore =
-            allRelationshipsData
+            relationshipsToIndex
                 .mapNotNull { edge ->
                     val src = edge["src_id"]?.toString() ?: return@mapNotNull null
                     val tgt = edge["tgt_id"]?.toString() ?: return@mapNotNull null
-                    val description = edge["description"]?.toString() ?: ""
-                    val keywords = edge["keywords"]?.toString() ?: ""
-                    val id = computeMdHashId(src + tgt, prefix = "rel-")
-                    id to
-                        mapOf(
-                            "src_id" to src,
-                            "tgt_id" to tgt,
-                            "content" to (description + keywords),
-                            "keywords" to keywords,
-                            "description" to description,
-                            "source_id" to (edge["source_id"]?.toString() ?: ""),
-                        )
+                    relationshipVectorId(src, tgt) to relationshipVectorData(src, tgt, edge)
                 }.toMap()
-        runCatching { relationshipsVdb.upsert(toStore) }
-            .onFailure { logger.error(it) { "Failed to upsert ${toStore.size} relationships into VDB" } }
+        relationshipsVdb.upsert(toStore)
     }
 
     return knowledgeGraphInst
@@ -417,7 +438,7 @@ private suspend fun mergeNodesThenUpsert(
     if (alreadyNode != null) {
         alreadyEntityTypes.add(alreadyNode["entity_type"]?.toString().orEmpty())
         alreadySourceIds.addAll(splitBySep(alreadyNode["source_id"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP))
-        alreadyDescriptions.add(alreadyNode["description"]?.toString().orEmpty())
+        alreadyDescriptions.addAll(splitBySep(alreadyNode["description"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP))
     }
 
     val entityType =
@@ -468,12 +489,14 @@ private suspend fun mergeEdgesThenUpsert(
     if (alreadyEdge != null) {
         alreadyWeights.add((alreadyEdge["weight"] as? Number)?.toDouble() ?: 0.0)
         alreadySourceIds.addAll(splitBySep(alreadyEdge["source_id"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP))
-        alreadyDescriptions.add(alreadyEdge["description"]?.toString().orEmpty())
+        alreadyDescriptions.addAll(splitBySep(alreadyEdge["description"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP))
         alreadyKeywords.addAll(splitBySep(alreadyEdge["keywords"]?.toString().orEmpty(), Prompts.GRAPH_FIELD_SEP))
     }
 
     val weight =
-        edgesData.mapNotNull { (it["weight"] as? Number)?.toDouble() } + alreadyWeights
+        edgesData
+            .filterNot { it["source_id"] in alreadySourceIds }
+            .mapNotNull { (it["weight"] as? Number)?.toDouble() } + alreadyWeights
     var description =
         (edgesData.mapNotNull { it["description"]?.toString() } + alreadyDescriptions)
             .filter { it.isNotBlank() }
@@ -568,7 +591,12 @@ private fun extractJsonPayload(response: String): String {
  * @param id The identifier to normalize; may include surrounding double quotes.
  * @return The normalized identifier with no surrounding double quotes and in uppercase.
  */
-private fun normalizeId(id: String): String = id.trim('"').uppercase()
+private fun normalizeId(id: String): String =
+    id
+        .trim()
+        .trim('"')
+        .trim()
+        .uppercase()
 
 /**
  * Run a retrieval-augmented generation (RAG) query backed by the knowledge graph using the configured mode.
@@ -608,170 +636,228 @@ suspend fun kgQuery(
         hashingKv: Any?,
     ) -> String,
     hashingKv: ResponseCache? = null,
+    contextLock: Mutex? = null,
 ): String =
     withContext(Dispatchers.Default) {
-        val argsHash = computeArgsHash(queryParam, query)
-        val cached = hashingKv?.handleCache(argsHash, query, queryParam.mode, allowSimilar = false)
-        if (cached != null) return@withContext cached
-
         val (llKeywords, hlKeywords) = extractKeywords(llmModel, query, globalConfig)
 
-        val systemContext = "PathRAG (Kotlin) | nodes=${knowledgeGraphInst.nodes().size} | mode=${queryParam.mode}"
-        val response =
-            when (queryParam.mode.lowercase()) {
-                "local" -> {
-                    runLocalMode(
-                        llKeywords,
-                        queryParam,
-                        entitiesVdb,
-                        knowledgeGraphInst,
-                        textChunksDb,
-                        llmModel,
-                        systemContext,
-                    )
-                }
+        suspend fun buildContext(): String =
+            renderGraphContext(
+                queryParam,
+                knowledgeGraphInst,
+                { if (llKeywords.isBlank()) emptyList() else entitiesVdb.query(llKeywords, queryParam.topK) },
+                { if (hlKeywords.isBlank()) emptyList() else relationshipsVdb.query(hlKeywords, queryParam.topK) },
+                { ids -> textChunksDb.getByIds(ids) },
+            )
+        val context = contextLock?.withLock { buildContext() } ?: buildContext()
+        if (queryParam.onlyNeedContext) return@withContext context
 
-                "global" -> {
-                    runGlobalMode(
-                        hlKeywords,
-                        queryParam,
-                        knowledgeGraphInst,
-                        relationshipsVdb,
-                        textChunksDb,
-                        llmModel,
-                        systemContext,
-                    )
-                }
-
-                "hybrid" -> {
-                    runHybridMode(
-                        llKeywords,
-                        hlKeywords,
-                        query,
-                        queryParam,
-                        knowledgeGraphInst,
-                        entitiesVdb,
-                        relationshipsVdb,
-                        textChunksDb,
-                        llmModel,
-                        systemContext,
-                        hashingKv,
-                    )
-                }
-
-                else -> {
-                    throw IllegalArgumentException("Unknown query mode: ${queryParam.mode}. Supported modes: local, global, hybrid")
-                }
-            }
-        hashingKv?.upsert(queryParam.mode, argsHash, response, query)
-        response
+        generateAnswerFromContext(query, queryParam, context, llmModel, hashingKv)
     }
 
-private suspend fun runLocalMode(
+internal suspend fun generateAnswerFromContext(
     query: String,
     queryParam: QueryParam,
-    entitiesVdb: BaseVectorStorage,
-    knowledgeGraphInst: BaseGraphStorage,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
-    llmModel: suspend (
-        prompt: String,
-        systemPrompt: String?,
-        historyMessages: List<Map<String, String>>,
-        keywordExtraction: Boolean,
-        stream: Boolean,
-        maxTokens: Int?,
-        hashingKv: Any?,
-    ) -> String,
-    systemContext: String,
+    context: String,
+    llmModel: LlmFunc,
+    hashingKv: ResponseCache?,
 ): String {
-    val (entitiesCsv, relationsCsv, textCsv) =
-        getNodeData(
-            query,
-            knowledgeGraphInst,
-            entitiesVdb,
-            textChunksDb,
-            queryParam,
-        )
-
-    val context =
-        """
-        -----local-information-----
-        -----low-level entity information-----
-        ```csv
-        $entitiesCsv
-        ```
-        -----low-level relationship information-----
-        ```csv
-        $relationsCsv
-        ```
-        -----Sources-----
-        ```csv
-        $textCsv
-        ```
-        """.trimIndent()
-
-    if (queryParam.onlyNeedContext) return context
-
-    val sysPrompt =
+    val systemPrompt =
         Prompts.render(
             Prompts.RAG_RESPONSE,
-            mapOf(
-                "context_data" to context,
-                "response_type" to queryParam.responseType,
-            ),
+            mapOf("response_type" to queryParam.responseType, "context_data" to context),
         )
+    if (queryParam.onlyNeedPrompt) return systemPrompt
 
-    return llmModel(
-        query,
-        "$systemContext\n$sysPrompt",
-        emptyList(),
-        false,
-        queryParam.stream,
-        queryParam.maxTokenForTextUnit,
-        null,
-    )
+    if (context.isBlank()) return Prompts.FAIL_RESPONSE
+
+    val responseCache = hashingKv.takeUnless { queryParam.stream }
+    val argsHash = computeArgsHash(queryParam, query, systemPrompt)
+    val cached = responseCache?.handleCache(argsHash, query, queryParam.mode, allowSimilar = false)
+    if (cached != null) return cached
+
+    val response = llmModel(query, systemPrompt, emptyList(), false, queryParam.stream, null, null)
+    responseCache?.upsert(queryParam.mode, argsHash, response, query)
+    return response
 }
 
-private suspend fun getNodeData(
-    keywords: String,
-    knowledgeGraphInst: BaseGraphStorage,
-    entitiesVdb: BaseVectorStorage,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
-    queryParam: QueryParam,
-): Triple<String, String, String> {
-    val results = entitiesVdb.query(keywords, topK = queryParam.topK)
-    if (results.isEmpty()) {
-        return Triple(
-            emptyCsv(listOf("id", "entity", "type", "description", "rank")),
-            emptyCsv(listOf("context")),
-            emptyCsv(listOf("id", "content")),
+internal suspend fun renderGraphContext(
+    param: QueryParam,
+    graph: BaseGraphStorage,
+    entityHits: suspend () -> List<Map<String, Any?>>,
+    relationshipHits: suspend () -> List<Map<String, Any?>>,
+    loadChunks: suspend (List<String>) -> List<Map<String, Any>?>,
+): String {
+    val sections =
+        when (param.mode.lowercase()) {
+            "local" -> {
+                listOf(getNodeData(entityHits(), graph, loadChunks, param))
+            }
+
+            "global" -> {
+                listOf(getEdgeData(relationshipHits(), graph, loadChunks, param))
+            }
+
+            "hybrid" -> {
+                listOf(
+                    getEdgeData(relationshipHits(), graph, loadChunks, param),
+                    getNodeData(entityHits(), graph, loadChunks, param),
+                )
+            }
+
+            else -> {
+                throw IllegalArgumentException("Unknown query mode: ${param.mode}. Supported modes: local, global, hybrid")
+            }
+        }.filter { it.entities.rows.isNotEmpty() || it.relations.rows.isNotEmpty() || it.sources.isNotEmpty() }
+    val sources = sections.flatMap { it.sources }.distinctBy { it.getValue("_chunk_id") }
+    val sourceTable =
+        ContextTable(
+            "Sources",
+            listOf("id", "content"),
+            sources.mapIndexed { id, source -> listOf(id.toString(), source.getValue("content").toString()) },
         )
+    val tablesBySection =
+        sections.mapIndexed { index, section ->
+            buildList {
+                add(section.entities)
+                if (index == 0 && section.relations.reverseForPrompt) add(sourceTable)
+                add(section.relations)
+                if (index == 0 && !section.relations.reverseForPrompt) add(sourceTable)
+            }.filter { it.rows.isNotEmpty() }
+        }
+    val tables = tablesBySection.flatten()
+
+    fun render(selection: List<List<Int>>): String {
+        var index = 0
+        return buildString {
+            for ((n, section) in sections.withIndex()) {
+                var needsHeading = true
+                for (table in tablesBySection[n]) {
+                    val indices = selection[index++]
+                    if (indices.isEmpty()) continue
+                    if (needsHeading) {
+                        if (isNotEmpty()) append('\n')
+                        append("-----${section.name}-information-----")
+                        needsHeading = false
+                    }
+                    append('\n').append(table.render(indices))
+                }
+            }
+        }
     }
 
+    val candidates = tables.map { it.rows.indices.toList() }
+    val full = render(candidates)
+    val budget =
+        if (param.mode.equals("hybrid", ignoreCase = true)) {
+            minOf(param.maxTokenForTextUnit, param.maxContextTokens ?: Int.MAX_VALUE)
+        } else {
+            param.maxContextTokens ?: return full
+        }
+    if (budget <= 0) return ""
+    if (Tokenizer.count(full) <= budget) return full
+    val selected = tables.map { mutableListOf<Int>() }
+    var remaining = budget
+    val sectionForTable = tablesBySection.flatMapIndexed { section, entries -> entries.map { section } }
+    val selectedSections = mutableSetOf<Int>()
+    val order = tables.indices.sortedBy { if (tables[it] === sourceTable) 0 else 1 }
+    val positions = IntArray(tables.size)
+    val additions = mutableListOf<Int>()
+    while (remaining > 0) {
+        var hasCandidate = false
+        for (index in order) {
+            val row = candidates[index].getOrNull(positions[index]++) ?: continue
+            hasCandidate = true
+            val cost = tables[index].rowTokens(row, first = selected[index].isEmpty())
+            val section = sectionForTable[index]
+            val headingCost = if (section in selectedSections) 0 else Tokenizer.count("\n-----${sections[section].name}-information-----")
+            if (cost + headingCost > remaining) continue
+            selectedSections.add(section)
+            selected[index].add(row)
+            additions.add(index)
+            remaining -= cost + headingCost
+        }
+        if (!hasCandidate) break
+    }
+
+    // CSV row boundaries and Markdown fences affect the final token count.
+    var context = render(selected)
+    while (Tokenizer.count(context) > budget && additions.isNotEmpty()) {
+        selected[additions.removeLast()].removeLast()
+        context = render(selected)
+    }
+    return context
+}
+
+private data class ContextTable(
+    val title: String,
+    val headers: List<String>,
+    val rows: List<List<String>> = emptyList(),
+    val reverseForPrompt: Boolean = false,
+) {
+    private val serializedRows = rows.map(::serializeCsvRow)
+    private val header = serializeCsvRow(headers)
+
+    private val longestBacktickRun = serializedRows.map { row -> backtickRuns.findAll(row).maxOfOrNull { it.value.length } ?: 0 }
+
+    fun render(indices: List<Int>): String =
+        buildString {
+            val fence = "`".repeat(maxOf(3, 1 + indices.maxOf { longestBacktickRun[it] }))
+            append("-----$title-----\n").append(fence).append("csv\n")
+            append(header)
+            for (index in if (reverseForPrompt) indices.asReversed() else indices) append('\n').append(serializedRows[index])
+            append('\n').append(fence)
+        }
+
+    fun rowTokens(
+        index: Int,
+        first: Boolean,
+    ): Int = Tokenizer.count("\n" + if (first) render(listOf(index)) else serializedRows[index])
+}
+
+private val backtickRuns = Regex("`{3,}")
+
+private data class ContextSection(
+    val name: String,
+    val entities: ContextTable,
+    val relations: ContextTable,
+    val sources: List<Map<String, Any>>,
+)
+
+private fun firstSourceId(vararg values: Any?): String =
+    values.firstNotNullOfOrNull { it?.toString()?.takeIf(String::isNotBlank) }.orEmpty()
+
+private suspend fun getNodeData(
+    results: List<Map<String, Any?>>,
+    knowledgeGraphInst: BaseGraphStorage,
+    loadChunks: suspend (List<String>) -> List<Map<String, Any>?>,
+    queryParam: QueryParam,
+): ContextSection {
     val nodeDatas =
         results.mapNotNull { res ->
             val name = res["entity_name"]?.toString() ?: res["content"]?.toString()
             if (name != null) {
-                val node = knowledgeGraphInst.getNode(name)
+                val node = knowledgeGraphInst.getNode(name) ?: return@mapNotNull null
                 val degree = knowledgeGraphInst.nodeDegree(name)
-                val desc = node?.get("description") ?: res["content"]
+                val desc = node["description"] ?: res["content"]
                 mapOf(
                     "entity_name" to name,
-                    "entity_type" to (node?.get("entity_type") ?: "UNKNOWN"),
+                    "entity_type" to (node["entity_type"] ?: "UNKNOWN"),
                     "description" to (desc ?: ""),
                     "rank" to degree,
-                    "source_id" to (node?.get("source_id") ?: res["full_doc_id"] ?: ""),
+                    "source_id" to firstSourceId(node["source_id"], res["source_id"], res["full_doc_id"]),
                 )
             } else {
                 null
             }
         }
 
-    val textUnits = findMostRelatedTextUnitFromEntities(nodeDatas, queryParam, textChunksDb)
-    val relations = buildPathRelations(nodeDatas, knowledgeGraphInst, queryParam) // Explore paths between entities
+    val textUnits = findMostRelatedTextUnitFromEntities(nodeDatas, knowledgeGraphInst, queryParam, loadChunks)
+    val paths = buildPathRelations(nodeDatas, knowledgeGraphInst, queryParam)
 
-    val entitiesCsv =
-        toCsv(
+    val entities =
+        ContextTable(
+            "low-level entity information",
             listOf("id", "entity", "type", "description", "rank"),
             nodeDatas.mapIndexed { idx, n ->
                 listOf(
@@ -783,40 +869,57 @@ private suspend fun getNodeData(
                 )
             },
         )
-    val relationsCsv =
-        toCsv(
+    val relations =
+        ContextTable(
+            "low-level relationship information",
             listOf("context"),
-            relations.map { listOf(it) },
+            paths.map { listOf(it) },
+            reverseForPrompt = true,
         )
-    val textCsv =
-        toCsv(
-            listOf("id", "content"),
-            textUnits.mapIndexed { idx, t ->
-                listOf(idx.toString(), t["content"].toString())
-            },
-        )
-
-    return Triple(entitiesCsv, relationsCsv, textCsv)
+    return ContextSection("local", entities, relations, textUnits)
 }
 
 private suspend fun findMostRelatedTextUnitFromEntities(
     nodeDatas: List<Map<String, Any>>,
+    graph: BaseGraphStorage,
     queryParam: QueryParam,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
+    loadChunks: suspend (List<String>) -> List<Map<String, Any>?>,
 ): List<Map<String, Any>> {
-    val ids =
-        nodeDatas.flatMap { node ->
-            node["source_id"]
-                ?.toString()
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?: emptyList()
+    val firstSeed = mutableMapOf<String, Int>()
+    val support = mutableMapOf<String, Int>()
+    val neighborSources = mutableMapOf<String, Set<String>>()
+    nodeDatas.forEachIndexed { index, node ->
+        val sources = sourceIds(node)
+        val name = node.getValue("entity_name").toString()
+        for (id in sources) firstSeed.putIfAbsent(id, index)
+        for ((source, target) in graph.getNodeEdges(name).orEmpty()) {
+            if (source != name) continue
+            val shared = neighborSources.getOrPut(target) { sourceIds(graph.getNode(target).orEmpty()).toSet() }
+            for (id in sources) if (id in shared) support[id] = support.getOrDefault(id, 0) + 1
         }
-    val uniqueIds = ids.distinct()
-    val chunks = textChunksDb.getByIds(uniqueIds)
-    val valid = chunks.mapNotNull { it }.take(queryParam.topK)
-    return truncateByToken(valid, queryParam.maxTokenForTextUnit)
+    }
+    val ordered = firstSeed.keys.sortedWith(compareBy<String> { firstSeed.getValue(it) }.thenByDescending { support.getOrDefault(it, 0) })
+    return readSources(ordered, queryParam, loadChunks)
+}
+
+private fun sourceIds(row: Map<String, Any?>): List<String> =
+    row["source_id"]
+        ?.toString()
+        ?.split(Prompts.GRAPH_FIELD_SEP, ",")
+        ?.map { it.trim() }
+        ?.filter { it.isNotEmpty() }
+        .orEmpty()
+
+private suspend fun readSources(
+    ids: List<String>,
+    param: QueryParam,
+    loadChunks: suspend (List<String>) -> List<Map<String, Any>?>,
+): List<Map<String, Any>> {
+    val valid =
+        ids.zip(loadChunks(ids)).mapNotNull { (id, chunk) ->
+            chunk?.takeIf { !it["content"]?.toString().isNullOrBlank() }?.plus("_chunk_id" to id)
+        }
+    return truncateByToken(valid, param.maxTokenForTextUnit)
 }
 
 private suspend fun buildPathRelations(
@@ -835,154 +938,31 @@ private suspend fun buildPathRelations(
     }
     if (adjacency.isEmpty()) return emptyList()
 
-    data class PathBucket(
-        val paths: MutableList<List<String>> = mutableListOf(),
-        val edges: MutableSet<Pair<String, String>> = mutableSetOf(),
-    )
-    val result = mutableMapOf<Pair<String, String>, PathBucket>()
-    val oneHopPaths = mutableListOf<List<String>>()
-    val twoHopPaths = mutableListOf<List<String>>()
-    val threeHopPaths = mutableListOf<List<String>>()
+    val targets = targetNodes.toSet()
+    val routes = mutableMapOf<Pair<String, String>, MutableList<List<String>>>()
 
-    fun dfs(
-        current: String,
-        target: String,
-        path: List<String>,
-        depth: Int,
-    ) {
-        if (depth > 3) return
-        if (current == target) {
-            val key = path.first() to target
-            val bucket = result.getOrPut(key) { PathBucket() }
-            bucket.paths.add(path)
-            path.windowed(2).forEach { (u, v) -> bucket.edges.add(if (u <= v) u to v else v to u) }
-            when (depth) {
-                1 -> oneHopPaths.add(path)
-                2 -> twoHopPaths.add(path)
-                3 -> threeHopPaths.add(path)
-            }
-            return
+    fun visit(path: List<String>) {
+        val current = path.last()
+        if (path.size > 1 && current in targets) {
+            routes.getOrPut(path.first() to current) { mutableListOf() }.add(path)
         }
-        adjacency[current].orEmpty().forEach { n ->
-            if (n !in path) {
-                dfs(n, target, path + n, depth + 1)
-            }
+        if (path.size == 4) return
+        for (neighbor in adjacency[current].orEmpty()) {
+            if (neighbor !in path) visit(path + neighbor)
         }
     }
+    for (seed in targetNodes) visit(listOf(seed))
 
-    for (n1 in targetNodes) {
-        for (n2 in targetNodes) {
-            if (n1 != n2) {
-                dfs(n1, n2, listOf(n1), 0)
-            }
-        }
-    }
-
-    fun bfsWeightedPaths(
-        source: String,
-        target: String,
-        paths: List<List<String>>,
-        threshold: Double,
-        alpha: Double,
-    ): List<Pair<List<String>, Double>> {
-        if (paths.isEmpty()) return emptyList()
-        val follow = mutableMapOf<String, MutableSet<String>>()
-        paths.forEach { p ->
-            p.windowed(2).forEach { (u, v) ->
-                follow.computeIfAbsent(u) { mutableSetOf() }.add(v)
-            }
-        }
-        val edgeWeights = mutableMapOf<Pair<String, String>, Double>()
-        val results = mutableListOf<List<String>>()
-
-        fun incEdge(
-            u: String,
-            v: String,
-            add: Double,
-        ) {
-            edgeWeights[u to v] = (edgeWeights[u to v] ?: 0.0) + add
-        }
-
-        for (n in follow[source].orEmpty()) {
-            incEdge(source, n, 1.0 / follow[source]!!.size)
-            if (n == target) {
-                results.add(listOf(source, n))
-                continue
-            }
-            if ((edgeWeights[source to n] ?: 0.0) > threshold) {
-                for (m in follow[n].orEmpty()) {
-                    val w = (edgeWeights[source to n] ?: 0.0) * alpha / follow[n]!!.size
-                    incEdge(n, m, w)
-                    if (m == target) {
-                        results.add(listOf(source, n, m))
-                        continue
-                    }
-                    if ((edgeWeights[n to m] ?: 0.0) > threshold) {
-                        for (k in follow[m].orEmpty()) {
-                            val w2 = (edgeWeights[n to m] ?: 0.0) * alpha / follow[m]!!.size
-                            incEdge(m, k, w2)
-                            if (k == target) {
-                                results.add(listOf(source, n, m, k))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return paths.map { p ->
-            val pw =
-                if (p.size < 2) {
-                    0.0
-                } else {
-                    var sum = 0.0
-                    p.windowed(2).forEach { (u, v) -> sum += edgeWeights[u to v] ?: 0.0 }
-                    sum / (p.size - 1)
-                }
-            p to pw
-        }
-    }
-
-    val threshold = 0.3
-    val alpha = 0.8
-    val allResults = mutableListOf<Pair<List<String>, Double>>()
-    for (n1 in targetNodes) {
-        for (n2 in targetNodes) {
-            if (n1 != n2) {
-                val bucket = result[n1 to n2] ?: continue
-                val paths = bucket.paths
-                val scored = bfsWeightedPaths(n1, n2, paths, threshold, alpha)
-                allResults.addAll(scored)
-            }
-        }
-    }
-    val sortedResults = allResults.sortedByDescending { it.second }
-    val seen = mutableSetOf<String>()
-    val resultEdge = mutableListOf<Pair<List<String>, Double>>()
-    for ((p, w) in sortedResults) {
-        val key = p.sorted().joinToString("|")
-        if (key !in seen) {
-            seen.add(key)
-            resultEdge.add(p to w)
-        }
-    }
-
-    val length1 = oneHopPaths.size / 2
-    val length2 = twoHopPaths.size / 2
-    val length3 = threeHopPaths.size / 2
-    val baseResults = mutableListOf<List<String>>()
-    if (oneHopPaths.isNotEmpty()) baseResults.addAll(oneHopPaths.take(length1))
-    if (twoHopPaths.isNotEmpty()) baseResults.addAll(twoHopPaths.take(length2))
-    if (threeHopPaths.isNotEmpty()) baseResults.addAll(threeHopPaths.take(length3))
-
-    var totalEdges = 15
-    if (baseResults.size < totalEdges) totalEdges = baseResults.size
-    val sortResult =
-        if (resultEdge.isNotEmpty()) {
-            if (resultEdge.size > totalEdges) resultEdge.take(totalEdges) else resultEdge
-        } else {
-            emptyList()
-        }
-    val finalPaths = sortResult.map { it.first }
+    val seedRank = targetNodes.withIndex().associate { it.value to it.index }
+    val rankedPaths =
+        routes
+            .flatMap { (endpoints, paths) -> scorePathFlows(endpoints.first, endpoints.second, paths) }
+            .sortedWith(
+                compareByDescending<Pair<List<String>, Double>> { it.second }
+                    .thenBy { seedRank.getValue(it.first.first()) }
+                    .thenBy { seedRank.getValue(it.first.last()) }
+                    .thenComparator { a, b -> compareNodeSequences(a.first, b.first) },
+            )
 
     suspend fun describePath(path: List<String>): String? {
         suspend fun nodeDesc(id: String): String {
@@ -1035,9 +1015,14 @@ private suspend fun buildPathRelations(
     }
 
     val described = mutableListOf<String>()
-    for (p in finalPaths) {
-        val d = describePath(p)
-        if (d != null) described.add(d)
+    val seen = mutableSetOf<List<String>>()
+    for ((path, _) in rankedPaths) {
+        val key = if (path.first() <= path.last()) path else path.asReversed()
+        if (key in seen) continue
+        val description = describePath(path) ?: continue
+        seen.add(key)
+        described.add(description)
+        if (described.size == 15) break
     }
 
     val truncated =
@@ -1046,151 +1031,15 @@ private suspend fun buildPathRelations(
     return truncated
 }
 
-private suspend fun runGlobalMode(
-    query: String,
-    queryParam: QueryParam,
-    knowledgeGraphInst: BaseGraphStorage,
-    relationshipsVdb: BaseVectorStorage,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
-    llmModel: suspend (
-        prompt: String,
-        systemPrompt: String?,
-        historyMessages: List<Map<String, String>>,
-        keywordExtraction: Boolean,
-        stream: Boolean,
-        maxTokens: Int?,
-        hashingKv: Any?,
-    ) -> String,
-    systemContext: String,
-): String {
-    val (entitiesCsv, relationsCsv, textCsv) =
-        getEdgeData(query, knowledgeGraphInst, relationshipsVdb, textChunksDb, queryParam)
-
-    val context =
-        """
-        -----global-information-----
-        -----high-level entity information-----
-        ```csv
-        $entitiesCsv
-        ```
-        -----high-level relationship information-----
-        ```csv
-        $relationsCsv
-        ```
-        -----Sources-----
-        ```csv
-        $textCsv
-        ```
-        """.trimIndent()
-
-    if (queryParam.onlyNeedContext) return context
-
-    val sysPrompt =
-        Prompts.render(
-            Prompts.RAG_RESPONSE,
-            mapOf(
-                "context_data" to context,
-                "response_type" to queryParam.responseType,
-            ),
-        )
-
-    return llmModel(
-        query,
-        "$systemContext\n$sysPrompt",
-        emptyList(),
-        false,
-        queryParam.stream,
-        queryParam.maxTokenForGlobalContext,
-        null,
-    )
-}
-
-private suspend fun runHybridMode(
-    llKeywords: String,
-    hlKeywords: String,
-    userQuery: String,
-    queryParam: QueryParam,
-    knowledgeGraphInst: BaseGraphStorage,
-    entitiesVdb: BaseVectorStorage,
-    relationshipsVdb: BaseVectorStorage,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
-    llmModel: suspend (
-        prompt: String,
-        systemPrompt: String?,
-        historyMessages: List<Map<String, String>>,
-        keywordExtraction: Boolean,
-        stream: Boolean,
-        maxTokens: Int?,
-        hashingKv: Any?,
-    ) -> String,
-    systemContext: String,
-    hashingKv: ResponseCache?,
-): String {
-    val (hlEntities, hlRelations, hlText) =
-        getEdgeData(hlKeywords, knowledgeGraphInst, relationshipsVdb, textChunksDb, queryParam)
-    val (llEntities, llRelations, llText) =
-        getNodeData(llKeywords, knowledgeGraphInst, entitiesVdb, textChunksDb, queryParam)
-
-    val mergedContext =
-        """
-        -----global-information-----
-        -----high-level entity information-----
-        ```csv
-        $hlEntities
-        ```
-        -----high-level relationship information-----
-        ```csv
-        $hlRelations
-        ```
-        -----Sources-----
-        ```csv
-        $hlText
-        ```
-        -----local-information-----
-        -----low-level entity information-----
-        ```csv
-        $llEntities
-        ```
-        -----low-level relationship information-----
-        ```csv
-        $llRelations
-        ```
-        -----Sources-----
-        ```csv
-        $llText
-        ```
-        """.trimIndent()
-
-    if (queryParam.onlyNeedContext) return mergedContext
-
-    val sysPrompt =
-        Prompts.render(
-            Prompts.RAG_RESPONSE,
-            mapOf(
-                "context_data" to mergedContext,
-                "response_type" to queryParam.responseType,
-            ),
-        )
-
-    return llmModel(
-        userQuery,
-        "$systemContext\n$sysPrompt",
-        emptyList(),
-        false,
-        queryParam.stream,
-        queryParam.maxTokenForTextUnit,
-        hashingKv,
-    )
-}
-
-private fun truncateByToken(
-    list: List<Map<String, Any>>,
+private fun <T : Map<String, Any?>> truncateByToken(
+    list: List<T>,
     maxToken: Int,
     model: String = "gpt-4o-mini",
-): List<Map<String, Any>> {
+    field: String = "content",
+): List<T> {
     val keptContents =
         hardTruncateStringsByTokenBudget(
-            items = list.map { it["content"]?.toString().orEmpty() },
+            items = list.map { it[field]?.toString().orEmpty() },
             maxTokenSize = maxToken,
             model = model,
             includePartialLastItem = false,
@@ -1198,24 +1047,16 @@ private fun truncateByToken(
     return list.take(keptContents.size)
 }
 
-private fun toCsv(
-    headers: List<String>,
-    rows: List<List<String>>,
-): String {
-    val allRows = listOf(headers) + rows
-    return allRows.joinToString("\n") { row -> row.joinToString(",") { escapeCsvField(it) } }
-}
-
-private fun emptyCsv(headers: List<String>): String = headers.joinToString(",")
+private fun serializeCsvRow(row: List<String>): String = row.joinToString(",") { escapeCsvField(it) }
 
 private fun escapeCsvField(value: String): String {
-    val needsQuotes = value.contains(',') || value.contains('\n') || value.contains('"')
+    val needsQuotes = value.contains(',') || value.contains('\n') || value.contains('\r') || value.contains('"')
     if (!needsQuotes) return value
     val escaped = value.replace("\"", "\"\"")
     return "\"$escaped\""
 }
 
-private suspend fun extractKeywords(
+internal suspend fun extractKeywords(
     llmModel: suspend (
         prompt: String,
         systemPrompt: String?,
@@ -1255,44 +1096,50 @@ private suspend fun extractKeywords(
     val parsed =
         runCatching { Json.decodeFromString<KeywordPayload>(extractJsonPayload(raw)) }
             .getOrElse { KeywordPayload() }
-    val hl = parsed.highLevel.joinToString(", ")
-    val ll = parsed.lowLevel.joinToString(", ")
+    val hl = parsed.highLevel.filter(String::isNotBlank).joinToString(", ")
+    val ll = parsed.lowLevel.filter(String::isNotBlank).joinToString(", ")
     return ll to hl
 }
 
 private suspend fun getEdgeData(
-    keywords: String,
+    results: List<Map<String, Any?>>,
     knowledgeGraphInst: BaseGraphStorage,
-    relationshipsVdb: BaseVectorStorage,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
+    loadChunks: suspend (List<String>) -> List<Map<String, Any>?>,
     queryParam: QueryParam,
-): Triple<String, String, String> {
-    val results = relationshipsVdb.query(keywords, topK = queryParam.topK)
-    if (results.isEmpty()) {
-        return Triple(
-            emptyCsv(listOf("id", "entity", "type", "description", "rank")),
-            emptyCsv(listOf("id", "source", "target", "description", "keywords", "weight")),
-            emptyCsv(listOf("id", "content")),
-        )
-    }
+): ContextSection {
+    val degrees = mutableMapOf<String, Int>()
 
-    val edges =
-        results.mapNotNull { res ->
-            val src = res["src_id"]?.toString()
-            val tgt = res["tgt_id"]?.toString()
-            if (src != null && tgt != null) {
-                val edge = knowledgeGraphInst.getEdge(src, tgt)
-                if (edge != null) {
-                    edge + mapOf("src_id" to src, "tgt_id" to tgt)
+    suspend fun degree(id: String): Int = degrees.getOrPut(id) { knowledgeGraphInst.nodeDegree(id) }
+    val candidates =
+        results
+            .mapNotNull { res ->
+                val src = res["src_id"]?.toString()
+                val tgt = res["tgt_id"]?.toString()
+                if (src != null && tgt != null) {
+                    val edge = knowledgeGraphInst.getEdge(src, tgt)
+                    if (edge != null) {
+                        edge +
+                            mapOf(
+                                "rank" to degree(src) + degree(tgt),
+                                "src_id" to src,
+                                "tgt_id" to tgt,
+                                "source_id" to firstSourceId(edge["source_id"], res["source_id"], res["full_doc_id"]),
+                            )
+                    } else {
+                        null
+                    }
                 } else {
                     null
                 }
-            } else {
-                null
-            }
-        }
+            }.distinctBy { it["src_id"] to it["tgt_id"] }
 
-    val entities =
+    val ranked =
+        candidates.sortedWith(
+            compareByDescending<Map<String, Any?>> { it["rank"] as Int }.thenByDescending { (it["weight"] as? Number)?.toDouble() ?: 1.0 },
+        )
+    val edges = truncateByToken(ranked, queryParam.maxTokenForGlobalContext, field = "description")
+
+    val entityIds =
         edges
             .flatMap { e ->
                 listOfNotNull(
@@ -1300,10 +1147,10 @@ private suspend fun getEdgeData(
                     e["tgt_id"]?.toString(),
                 )
             }.distinct()
-    val nodeDatas =
-        entities.mapNotNull { name ->
+    val endpoints =
+        entityIds.mapNotNull { name ->
             val node = knowledgeGraphInst.getNode(name)
-            val degree = knowledgeGraphInst.nodeDegree(name)
+            val degree = degree(name)
             node?.let {
                 mapOf(
                     "entity_name" to name,
@@ -1315,10 +1162,12 @@ private suspend fun getEdgeData(
             }
         }
 
-    val textUnits = findRelatedTextUnitFromRelationships(edges, textChunksDb, queryParam)
+    val nodeDatas = truncateByToken(endpoints, queryParam.maxTokenForLocalContext, field = "description")
+    val textUnits = readSources(edges.flatMap(::sourceIds).distinct(), queryParam, loadChunks)
 
-    val entitiesCsv =
-        toCsv(
+    val entities =
+        ContextTable(
+            "high-level entity information",
             listOf("id", "entity", "type", "description", "rank"),
             nodeDatas.mapIndexed { idx, n ->
                 listOf(
@@ -1331,9 +1180,10 @@ private suspend fun getEdgeData(
             },
         )
 
-    val relationsCsv =
-        toCsv(
-            listOf("id", "source", "target", "description", "keywords", "weight"),
+    val relations =
+        ContextTable(
+            "high-level relationship information",
+            listOf("id", "source", "target", "description", "keywords", "weight", "rank"),
             edges.mapIndexed { idx, e ->
                 listOf(
                     idx.toString(),
@@ -1342,37 +1192,10 @@ private suspend fun getEdgeData(
                     e["description"]?.toString() ?: "",
                     e["keywords"]?.toString() ?: "",
                     e["weight"]?.toString() ?: "1.0",
+                    e["rank"].toString(),
                 )
             },
         )
 
-    val textCsv =
-        toCsv(
-            listOf("id", "content"),
-            textUnits.mapIndexed { idx, t ->
-                listOf(idx.toString(), t["content"].toString())
-            },
-        )
-
-    return Triple(entitiesCsv, relationsCsv, textCsv)
-}
-
-private suspend fun findRelatedTextUnitFromRelationships(
-    edges: List<Map<String, Any?>>,
-    textChunksDb: BaseKVStorage<Map<String, Any>>,
-    queryParam: QueryParam,
-): List<Map<String, Any>> {
-    val ids =
-        edges.flatMap { e ->
-            e["source_id"]
-                ?.toString()
-                ?.split(",")
-                ?.map { it.trim() }
-                ?.filter { it.isNotEmpty() }
-                ?: emptyList()
-        }
-    val unique = ids.distinct()
-    val chunks = textChunksDb.getByIds(unique)
-    val valid = chunks.mapNotNull { it }.take(queryParam.topK)
-    return truncateByToken(valid, queryParam.maxTokenForTextUnit)
+    return ContextSection("global", entities, relations, textUnits)
 }

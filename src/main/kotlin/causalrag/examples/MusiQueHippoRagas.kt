@@ -2,7 +2,7 @@ package causalrag.examples
 
 import causalrag.retriever.HippoRagSemanticMode
 import dev.langchain4j.model.openai.OpenAiChatModel
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 import hipporag.config.BaseConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -27,7 +27,7 @@ import java.util.concurrent.atomic.DoubleAdder
 import kotlin.io.path.createDirectories
 
 /**
- * Runs MusiQue evaluation using HippoRag for generation and ragas for scoring.
+ * Runs MusiQue evaluation using HippoRagEngine for generation and ragas for scoring.
  */
 object MusiQueHippoRagas {
     private val inputJson = Json { ignoreUnknownKeys = true }
@@ -150,7 +150,7 @@ object MusiQueHippoRagas {
                                         dataset = "musique",
                                     )
 
-                                val hippoRag = HippoRag(config)
+                                val hippoRag = HippoRagEngine(config)
                                 hippoRag.index(documents)
                                 val qaResult =
                                     when (semanticMode) {
@@ -159,7 +159,7 @@ object MusiQueHippoRagas {
                                     }
                                 val solution =
                                     checkNotNull(qaResult.solutions.firstOrNull()) {
-                                        "HippoRag returned no solutions for ${example.id}"
+                                        "HippoRagEngine returned no solutions for ${example.id}"
                                     }
                                 val prediction = solution.answer.orEmpty()
                                 val retrievedContexts = solution.docs
@@ -290,7 +290,7 @@ object MusiQueHippoRagas {
         println("MusiQue + ragas evaluation completed for $count samples")
         println("Generation Model: $modelName")
         println("Evaluation Model: $evalModelName")
-        println("Pipeline: HippoRag")
+        println("Pipeline: HippoRagEngine")
         println("Retrieval Mode: ${semanticMode.name.lowercase()}")
         println("ExactMatch: ${"%.4f".format(exactMatch)}")
         println("Correctness: ${"%.4f".format(correctness)}")

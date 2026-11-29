@@ -2,7 +2,7 @@ package causalrag
 
 import causalrag.retriever.HippoRagSemanticMode
 import causalrag.retriever.HippoRagSemanticRetrieverAdapter
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 import hipporag.utils.QuerySolution
 import io.mockk.every
 import io.mockk.mockk
@@ -13,7 +13,7 @@ import kotlin.test.assertTrue
 class TestHippoRagSemanticRetrieverAdapter {
     @Test
     fun testGraphModeMapsHippoResultsToPassageScores() {
-        val hippoRag = mockk<HippoRag>()
+        val hippoRag = mockk<HippoRagEngine>()
         every { hippoRag.retrieve(listOf("what causes flooding?"), 3, null) } returns
             (
                 listOf(
@@ -35,7 +35,7 @@ class TestHippoRagSemanticRetrieverAdapter {
 
     @Test
     fun testGraphModeFallsBackToDprWhenConfigured() {
-        val hippoRag = mockk<HippoRag>()
+        val hippoRag = mockk<HippoRagEngine>()
         every { hippoRag.retrieve(listOf("how to reduce flooding?"), 2, null) } returns
             (listOf(QuerySolution(question = "how to reduce flooding?", docs = emptyList(), docScores = doubleArrayOf())) to null)
         every { hippoRag.retrieveDpr(listOf("how to reduce flooding?"), 2, null) } returns

@@ -4,6 +4,7 @@ import causalrag.causalgraph.graph.DirectedGraph
 import causalrag.generator.llm.LLMInterface
 import causalrag.utils.EmbeddingModel
 import causalrag.utils.EmbeddingModelFactory
+import causalrag.utils.SimpleHashEmbedding
 import causalrag.utils.cosineSimilarity
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.json.Json
@@ -14,13 +15,19 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import lightrag.utils.writeStorageFileAtomically
 import shared.chunking.DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE
 import shared.chunking.DEFAULT_INGEST_CHUNK_TOKEN_SIZE
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
 import shared.chunking.chunkByTokenSizeWithOverlap
+import shared.rag.IndexingFailure
+import shared.rag.IndexingReport
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.HexFormat
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.math.max
 
 private val logger = KotlinLogging.logger {}
@@ -31,12 +38,16 @@ private val logger = KotlinLogging.logger {}
  * @property cause Cause node text.
  * @property effect Effect node text.
  * @property confidence Optional confidence score in the extracted relation.
+ * @property relation Directional predicate supplied by OpenIE, when available.
  */
 data class CausalTriple(
     val cause: String,
     val effect: String,
-    val confidence: Double? = null,
-)
+    val confidence: Double?,
+    val relation: String?,
+) {
+    constructor(cause: String, effect: String, confidence: Double? = null) : this(cause, effect, confidence, null)
+}
 
 /**
  * Extracts causal triples from free text using rule-based, LLM-based, or hybrid logic.
@@ -51,6 +62,8 @@ class CausalTripleExtractor(
     private val ingestChunkTokenSize: Int = DEFAULT_INGEST_CHUNK_TOKEN_SIZE,
     private val ingestChunkOverlapTokenSize: Int = DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE,
 ) {
+    internal var extractionTemperature = 0.1
+
     private val stopwords =
         setOf(
             "a",
@@ -96,20 +109,20 @@ class CausalTripleExtractor(
 
     private val causalPatterns =
         listOf(
-            CausalPattern(Regex("([\\w\\s]+?)\\s+causes\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+results in\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("because of\\s+([\\w\\s]+?),\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+causes\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+results in\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)because of\\s+([\\w\\s]+?),\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
             CausalPattern(
-                Regex("([\\w\\s]+?)\\s+is caused by\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE),
+                Regex("(?U)([\\w\\s]+?)\\s+is caused by\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE),
                 reversed = true,
             ),
-            CausalPattern(Regex("if\\s+([\\w\\s]+?),\\s+then\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+contributes to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+influences\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+leads\\s+to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+triggers\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+induces\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+drives\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)if\\s+([\\w\\s]+?),\\s+then\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+contributes to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+influences\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+leads\\s+to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+triggers\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+induces\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+drives\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
         )
 
     /**
@@ -118,29 +131,31 @@ class CausalTripleExtractor(
      * @param text Source text.
      * @return Deduplicated causal triples.
      */
-    fun extract(text: String): List<CausalTriple> =
+    fun extract(text: String): List<CausalTriple> = extract(text) { _, _ -> }
+
+    internal fun extract(
+        text: String,
+        onFailure: (Int, String) -> Unit,
+    ): List<CausalTriple> =
         when (method) {
             "rule" -> {
                 deduplicateTriples(ruleBasedExtraction(text))
             }
 
             "llm" -> {
-                llmBasedExtraction(text)
+                llmBasedExtraction(text, onFailure)
             }
 
             else -> {
                 val ruleTriples = deduplicateTriples(ruleBasedExtraction(text))
                 if (llmInterface != null) {
-                    val llmTriples = llmBasedExtraction(text)
-                    val existing = ruleTriples.map { it.cause.lowercase() + "|" + it.effect.lowercase() }.toSet()
-                    val combined = ruleTriples.toMutableList()
-                    for (triple in llmTriples) {
-                        val key = triple.cause.lowercase() + "|" + triple.effect.lowercase()
-                        if (key !in existing) {
-                            combined.add(triple)
-                        }
-                    }
-                    combined
+                    val llmTriples = llmBasedExtraction(text, onFailure)
+                    val labeled =
+                        llmTriples
+                            .filter { !it.relation.isNullOrBlank() }
+                            .map { it.cause.lowercase() to it.effect.lowercase() }
+                            .toSet()
+                    deduplicateTriples(ruleTriples.filterNot { (it.cause.lowercase() to it.effect.lowercase()) in labeled } + llmTriples)
                 } else {
                     ruleTriples
                 }
@@ -183,7 +198,10 @@ class CausalTripleExtractor(
         return triples
     }
 
-    private fun llmBasedExtraction(text: String): List<CausalTriple> {
+    private fun llmBasedExtraction(
+        text: String,
+        onFailure: (Int, String) -> Unit,
+    ): List<CausalTriple> {
         if (llmInterface == null) {
             logger.warn { "LLM interface not provided, cannot perform LLM-based extraction" }
             return emptyList()
@@ -196,19 +214,22 @@ class CausalTripleExtractor(
                 model = DEFAULT_TIKTOKEN_MODEL,
             ).map { it.content }
         val allTriples = mutableListOf<CausalTriple>()
-        for (chunk in chunks) {
+        for ((chunkIndex, chunk) in chunks.withIndex()) {
             val prompt = createCausalExtractionPrompt(chunk)
             try {
                 val response =
                     llmInterface.generate(
                         prompt,
-                        temperature = 1.0,
+                        temperature = extractionTemperature,
                         jsonMode = true,
                         jsonArrayMode = true,
                     )
                 allTriples.addAll(parseLlmResponse(response))
+            } catch (ex: CancellationException) {
+                throw ex
             } catch (ex: Exception) {
                 logger.error(ex) { "Error during LLM extraction" }
+                onFailure(chunkIndex, ex.message ?: ex.javaClass.simpleName)
             }
         }
         return deduplicateTriples(allTriples)
@@ -216,7 +237,7 @@ class CausalTripleExtractor(
 
     private fun createCausalExtractionPrompt(text: String): String =
         """Extract all causal relationships from the text below as a JSON list of objects.
-Each object should have 'cause', 'effect', and 'confidence' (0.0-1.0) fields.
+Each object should have 'cause', 'relation' (the directional predicate, e.g. prevents), 'effect', and 'confidence' (0.0-1.0) fields.
 Focus only on causal relationships, not merely correlations or temporal sequences.
 
 TYPES OF CAUSAL RELATIONSHIPS TO IDENTIFY:
@@ -247,57 +268,64 @@ $text
 
 OUTPUT FORMAT:
 [
-  {"cause": "climate change", "effect": "rising sea levels", "confidence": 0.95},
-  {"cause": "rising sea levels", "effect": "coastal flooding", "confidence": 0.9},
-  {"cause": "deforestation", "effect": "increased atmospheric CO2", "confidence": 0.85},
-  {"cause": "regular exercise", "effect": "reduced risk of heart disease", "confidence": 0.8}
+  {"cause": "climate change", "relation": "causes", "effect": "rising sea levels", "confidence": 0.95},
+  {"cause": "rising sea levels", "relation": "causes", "effect": "coastal flooding", "confidence": 0.9},
+  {"cause": "deforestation", "relation": "contributes to", "effect": "increased atmospheric CO2", "confidence": 0.85},
+  {"cause": "regular exercise", "relation": "promotes", "effect": "reduced risk of heart disease", "confidence": 0.8}
 ]
 
 Ensure your response contains ONLY the valid JSON array. Do not include any other explanation or text.
 CAUSAL RELATIONSHIPS:"""
 
     private fun parseLlmResponse(response: String): List<CausalTriple> {
-        val json =
-            Json {
-                ignoreUnknownKeys = true
-                isLenient = true
-            }
-        val jsonStr = response.trim()
-        val startIdx = jsonStr.indexOf('[')
-        val endIdx = jsonStr.lastIndexOf(']')
-        if (startIdx == -1 || endIdx == -1 || endIdx <= startIdx) {
-            logger.warn { "No valid JSON array found in response" }
-            return emptyList()
-        }
-        val arrayText = jsonStr.substring(startIdx, endIdx + 1)
-        return try {
-            parseJsonTriples(json, arrayText)
-        } catch (ex: RuntimeException) {
-            logger.error(ex) { "Failed to parse LLM response, attempting fix-ups" }
-            val fixed = fixJsonErrors(arrayText)
-            try {
-                parseJsonTriples(json, fixed)
-            } catch (nested: RuntimeException) {
-                logger.error(nested) { "Failed to parse LLM response after fix-ups" }
-                emptyList()
-            }
-        }
-    }
+        val json = Json
+        val text =
+            response
+                .trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+        val parsed = runCatching { json.parseToJsonElement(text) }.getOrNull()
+        val rows =
+            when (parsed) {
+                is JsonArray -> {
+                    parsed
+                }
 
-    private fun parseJsonTriples(
-        json: Json,
-        arrayText: String,
-    ): List<CausalTriple> {
-        val root = json.parseToJsonElement(arrayText)
-        if (root !is JsonArray) return emptyList()
+                is JsonObject -> {
+                    listOf("triples", "data", "results").firstNotNullOfOrNull { parsed[it] as? JsonArray }
+                        ?: if (safeExtractField(parsed, "cause").isNotBlank() && safeExtractField(parsed, "effect").isNotBlank()) {
+                            JsonArray(listOf(parsed))
+                        } else {
+                            error("Missing causal extraction JSON relationships")
+                        }
+                }
+
+                else -> {
+                    val start = text.indexOf('[')
+                    val end = text.lastIndexOf(']')
+                    check(start >= 0 && end > start) { "Missing causal extraction JSON array" }
+                    val candidate = text.substring(start, end + 1)
+                    runCatching { json.parseToJsonElement(candidate) }.getOrElse {
+                        Json { isLenient = true }.parseToJsonElement(fixJsonErrors(candidate))
+                    } as JsonArray
+                }
+            }
         val triples = mutableListOf<CausalTriple>()
-        for (element in root) {
+        for (element in rows) {
             if (element !is JsonObject) continue
-            val cause = safeExtractField(element, "cause")
-            val effect = safeExtractField(element, "effect")
+            val cause = normalizeText(safeExtractField(element, "cause"))
+            val effect = normalizeText(safeExtractField(element, "effect"))
             if (cause.isBlank() || effect.isBlank()) continue
             val confidence = safeExtractConfidence(element)
-            triples.add(CausalTriple(normalizeText(cause), normalizeText(effect), confidence))
+            val relation =
+                (element["relation"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }
+                    ?.content
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+            triples.add(CausalTriple(cause, effect, confidence, relation))
         }
         return triples
     }
@@ -320,20 +348,16 @@ CAUSAL RELATIONSHIPS:"""
         item: JsonObject,
         field: String,
     ): String {
-        item[field]?.let { return (it as? JsonPrimitive)?.content?.trim().orEmpty() }
         val alternatives =
-            mapOf(
-                "cause" to listOf("source", "from", "antecedent", "reason", "origin"),
-                "effect" to listOf("target", "to", "consequent", "result", "destination", "outcome"),
-            )
-        val altList = alternatives[field] ?: emptyList()
-        for (alt in altList) {
-            item[alt]?.let { return (it as? JsonPrimitive)?.content?.trim().orEmpty() }
-        }
-        for ((key, value) in item) {
-            if (key.equals(field, ignoreCase = true)) {
-                return (value as? JsonPrimitive)?.content?.trim().orEmpty()
+            if (field == "cause") {
+                listOf("source", "from", "antecedent", "reason", "origin")
+            } else {
+                listOf("target", "to", "consequent", "result", "destination", "outcome")
             }
+        val keys = listOf(field) + alternatives + item.keys.filter { it.equals(field, ignoreCase = true) }
+        for (key in keys) {
+            val value = item[key] as? JsonPrimitive ?: continue
+            if (value.isString && value.content.isNotBlank()) return value.content.trim()
         }
         return ""
     }
@@ -343,12 +367,12 @@ CAUSAL RELATIONSHIPS:"""
         for (field in fields) {
             val value = item[field]
             val number = (value as? JsonPrimitive)?.content?.toDoubleOrNull()
-            if (number != null) return number.coerceIn(0.0, 1.0)
+            if (number != null && number.isFinite()) return number.coerceIn(0.0, 1.0)
         }
         for ((key, value) in item) {
             if (key.equals("confidence", ignoreCase = true)) {
                 val number = (value as? JsonPrimitive)?.content?.toDoubleOrNull()
-                if (number != null) return number.coerceIn(0.0, 1.0)
+                if (number != null && number.isFinite()) return number.coerceIn(0.0, 1.0)
             }
         }
         return 0.7
@@ -377,9 +401,9 @@ CAUSAL RELATIONSHIPS:"""
     }
 
     private fun deduplicateTriples(triples: List<CausalTriple>): List<CausalTriple> {
-        val unique = mutableMapOf<String, CausalTriple>()
+        val unique = mutableMapOf<Triple<String, String?, String>, CausalTriple>()
         for (triple in triples) {
-            val key = triple.cause.lowercase() + "|" + triple.effect.lowercase()
+            val key = Triple(triple.cause.lowercase(), triple.relation?.lowercase(), triple.effect.lowercase())
             val existing = unique[key]
             if (existing == null || (triple.confidence ?: 0.0) > (existing.confidence ?: 0.0)) {
                 unique[key] = triple
@@ -410,7 +434,7 @@ class CausalGraphBuilder(
     private val normalizeNodes: Boolean = true,
     private val confidenceThreshold: Double = 0.5,
     private val nodeMergeSimilarityThreshold: Double = 0.85,
-    extractorMethod: String = "hybrid",
+    private val extractorMethod: String = "hybrid",
     llmInterface: LLMInterface? = null,
     graphPath: String? = null,
     embeddingModel: EmbeddingModel? = null,
@@ -418,7 +442,22 @@ class CausalGraphBuilder(
     ingestChunkTokenSize: Int = DEFAULT_INGEST_CHUNK_TOKEN_SIZE,
     ingestChunkOverlapTokenSize: Int = DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE,
 ) {
-    private val graph = DirectedGraph()
+    internal var extractionTemperature: Double
+        get() = extractor.extractionTemperature
+        set(value) {
+            extractor.extractionTemperature = value
+        }
+
+    internal var embeddingSpace: String? = null
+
+    private val relations = mutableMapOf<Pair<String, String>, MutableSet<String>>()
+
+    internal fun edgeRelations(
+        from: String,
+        to: String,
+    ): Set<String> = relations[from to to].orEmpty().toSet()
+
+    private var graph = DirectedGraph()
     private val _nodeText: MutableMap<String, String> = mutableMapOf()
 
     /**
@@ -457,7 +496,7 @@ class CausalGraphBuilder(
     fun addTriples(triples: List<CausalTriple>) {
         for (triple in triples) {
             val confidence = triple.confidence ?: 1.0
-            if (confidence < confidenceThreshold) continue
+            if (!confidence.isFinite() || confidence < confidenceThreshold) continue
             val causeId: String
             val effectId: String
             if (normalizeNodes) {
@@ -469,6 +508,7 @@ class CausalGraphBuilder(
                 _nodeText[causeId] = triple.cause
                 _nodeText[effectId] = triple.effect
             }
+            triple.relation?.let { relations.getOrPut(causeId to effectId) { mutableSetOf() }.add(it) }
             val existingWeight = graph.edgeWeight(causeId, effectId)
             graph.addEdge(causeId, effectId, max(existingWeight ?: 0.0, confidence))
             if (encoder != null) {
@@ -504,6 +544,9 @@ class CausalGraphBuilder(
         return text
     }
 
+    var lastIndexingReport: IndexingReport = IndexingReport()
+        private set
+
     /**
      * Extracts triples from documents and adds them to the graph in batches.
      *
@@ -516,24 +559,42 @@ class CausalGraphBuilder(
         batchSize: Int = 5,
     ): Int {
         val initialEdges = graph.numberOfEdges()
+        lastIndexingReport = IndexingReport()
+        val failures = mutableListOf<IndexingFailure>()
         val docBatches = docs.chunked(batchSize)
         var batchCount = 0
         for (batch in docBatches) {
             batchCount += 1
             val batchTriples = mutableListOf<CausalTriple>()
-            for (doc in batch) {
-                if (doc.isBlank() || doc.trim().length < 10) continue
+            val completed = mutableListOf<String>()
+            for ((offset, doc) in batch.withIndex()) {
+                if (doc.isBlank() || (extractorMethod != "llm" && doc.trim().length < 10)) {
+                    completed += passageIdentity(doc)
+                    continue
+                }
+                val failureCount = failures.size
+                val documentIndex = (batchCount - 1) * batchSize + offset
                 try {
-                    batchTriples.addAll(extractor.extract(doc))
+                    batchTriples.addAll(
+                        extractor.extract(doc) { chunkIndex, reason ->
+                            failures.add(IndexingFailure("causal", "$documentIndex:$chunkIndex", reason))
+                        },
+                    )
+                } catch (ex: CancellationException) {
+                    throw ex
                 } catch (ex: RuntimeException) {
                     logger.error(ex) { "Error extracting triples from document" }
+                    failures.add(IndexingFailure("causal", "$documentIndex", ex.message ?: ex.javaClass.simpleName))
                 }
+                if (failures.size == failureCount) completed += passageIdentity(doc)
             }
             addTriples(batchTriples)
+            completedPassages.addAll(completed)
             if (batchCount % 5 == 0 || batchCount == docBatches.size) {
                 logger.info { "Processed batch $batchCount/${docBatches.size}: found ${batchTriples.size} causal relationships" }
             }
         }
+        lastIndexingReport = IndexingReport(failures.toList())
         val newEdges = graph.numberOfEdges() - initialEdges
         logger.info { "Indexing complete: ${docs.size} documents processed" }
         logger.info { "Graph now has ${graph.numberOfNodes()} nodes and ${graph.numberOfEdges()} edges" }
@@ -547,11 +608,60 @@ class CausalGraphBuilder(
      */
     fun getGraph(): DirectedGraph = graph.copy()
 
+    /** Read-only access for neighborhood traversal of the published index. */
+    internal val retrievalGraph: DirectedGraph get() = graph
+
+    internal val completedPassages = mutableSetOf<String>()
+
+    internal fun hasCompletedPassage(text: String): Boolean = passageIdentity(text) in completedPassages
+
+    private fun passageIdentity(text: String): String =
+        HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(text.encodeToByteArray()))
+
+    internal data class IndexState(
+        val graph: DirectedGraph,
+        val labels: Map<String, String>,
+        val variants: Map<String, List<String>>,
+        val embeddings: Map<String, DoubleArray>,
+        val report: IndexingReport,
+        val completedPassages: Set<String>,
+        val relations: Map<Pair<String, String>, Set<String>> = emptyMap(),
+    )
+
+    internal fun snapshotState(): IndexState =
+        IndexState(
+            graph.copy(),
+            _nodeText.toMap(),
+            nodeVariants.mapValues { it.value.toList() },
+            _nodeEmbeddings.toMap(),
+            lastIndexingReport,
+            completedPassages.toSet(),
+            relations.mapValues { it.value.toSet() },
+        )
+
+    internal fun restoreState(state: IndexState) {
+        relations.clear()
+        state.relations.forEach { (edge, labels) -> relations[edge] = labels.toMutableSet() }
+        graph = state.graph
+        _nodeText.clear()
+        _nodeText.putAll(state.labels)
+        nodeVariants.clear()
+        state.variants.forEach { (id, variants) -> nodeVariants[id] = variants.toMutableList() }
+        _nodeEmbeddings.clear()
+        _nodeEmbeddings.putAll(state.embeddings)
+        lastIndexingReport = state.report
+        completedPassages.clear()
+        completedPassages.addAll(state.completedPassages)
+    }
+
     /**
      * Clears all indexed graph state, node metadata, and cached embeddings.
      */
     fun clear() {
+        completedPassages.clear()
+        lastIndexingReport = IndexingReport()
         graph.clear()
+        relations.clear()
         _nodeText.clear()
         nodeVariants.clear()
         _nodeEmbeddings.clear()
@@ -627,12 +737,18 @@ class CausalGraphBuilder(
                             put("from", edge.from)
                             put("to", edge.to)
                             put("weight", edge.weight)
+                            relations[edge.from to edge.to]?.let { labels ->
+                                putJsonArray("relations") { labels.forEach { add(JsonPrimitive(it)) } }
+                            }
                         }
                     },
                 )
             val root =
                 buildJsonObject {
+                    if (encoder is SimpleHashEmbedding) put("hashTokenizer", SimpleHashEmbedding.PROVIDER)
                     put("nodes", nodeJson)
+                    embeddingSpace?.let { put("embeddingSpace", it) }
+                    putJsonArray("completedPassages") { completedPassages.sorted().forEach { add(JsonPrimitive(it)) } }
                     put("variants", variantsJson)
                     put("edges", edgesJsonArray)
                     if (_nodeEmbeddings.isNotEmpty()) {
@@ -648,7 +764,7 @@ class CausalGraphBuilder(
                         )
                     }
                 }
-            Files.writeString(Path.of(filepath), json.encodeToString(JsonElement.serializer(), root))
+            writeStorageFileAtomically(Path.of(filepath).toFile(), json.encodeToString(JsonElement.serializer(), root))
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Error saving graph to $filepath" }
@@ -670,16 +786,24 @@ class CausalGraphBuilder(
             logger.error { "Graph file not found: $filepath" }
             return false
         }
+        val previous = snapshotState()
         return try {
             val json = Json { ignoreUnknownKeys = true }
             val root = json.parseToJsonElement(Files.readString(path)) as? JsonObject ?: return false
+            require(
+                root["nodes"] is JsonObject || root["vertices"] is JsonArray || root["edges"] is JsonArray ||
+                    root["completedPassages"] is JsonArray,
+            ) { "Missing graph data" }
             val nodesObj = root["nodes"] as? JsonObject ?: JsonObject(emptyMap())
+            completedPassages.clear()
+            (root["completedPassages"] as? JsonArray)?.forEach { (it as? JsonPrimitive)?.content?.let(completedPassages::add) }
             val verticesArray = root["vertices"] as? JsonArray ?: JsonArray(emptyList())
             val variantsObj = root["variants"] as? JsonObject ?: JsonObject(emptyMap())
-            val edgesArray = root["edges"] as? JsonArray ?: JsonArray(emptyList())
+            val edgesArray = root["edges"]?.let { it as JsonArray } ?: JsonArray(emptyList())
             val embeddingsObj = root["embeddings"] as? JsonObject
 
             graph.clear()
+            relations.clear()
             _nodeText.clear()
             nodeVariants.clear()
             _nodeEmbeddings.clear()
@@ -724,47 +848,68 @@ class CausalGraphBuilder(
                 nodeVariants[k] = list
             }
 
+            _nodeText.keys.forEach(graph::addNode)
             for (edge in edgesArray) {
-                if (edge !is JsonObject) continue
-                val from =
-                    resolveEdgeEndpoint(
-                        edge["from"] ?: edge["source"],
-                        vertexIndexToNodeId,
-                    ) ?: continue
-                val to =
-                    resolveEdgeEndpoint(
-                        edge["to"] ?: edge["target"],
-                        vertexIndexToNodeId,
-                    ) ?: continue
-                val weight = (edge["weight"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: 1.0
+                val (source, target, attributes) =
+                    when (edge) {
+                        is JsonObject -> {
+                            Triple(edge["from"] ?: edge["source"], edge["to"] ?: edge["target"], edge)
+                        }
+
+                        is JsonArray -> {
+                            require(edge.size == 3) { "Invalid Python graph edge" }
+                            Triple(edge[0], edge[1], edge[2] as JsonObject)
+                        }
+
+                        else -> {
+                            error("Invalid graph edge")
+                        }
+                    }
+                val from = requireNotNull(resolveEdgeEndpoint(source, vertexIndexToNodeId))
+                val to = requireNotNull(resolveEdgeEndpoint(target, vertexIndexToNodeId))
+                val weight = attributes["weight"]?.let { (it as JsonPrimitive).content.toDouble() } ?: 1.0
+                require(weight.isFinite()) { "Invalid weight for edge $from -> $to" }
                 _nodeText.putIfAbsent(from, from)
                 _nodeText.putIfAbsent(to, to)
+                (attributes["relations"] as? JsonArray)?.let { labels ->
+                    relations[from to to] = labels.mapNotNull { (it as? JsonPrimitive)?.content }.toMutableSet()
+                }
                 graph.addEdge(from, to, weight)
             }
 
-            if (embeddingsObj != null) {
+            if (embeddingsObj != null &&
+                (embeddingSpace == null || embeddingSpace == (root["embeddingSpace"] as? JsonPrimitive)?.content)
+            ) {
                 for ((nodeId, value) in embeddingsObj) {
                     val arr = value as? JsonArray ?: continue
                     val vector =
                         arr
-                            .mapNotNull { (it as? JsonPrimitive)?.content?.toDoubleOrNull() }
+                            .map { (it as JsonPrimitive).content.toDouble() }
                             .toDoubleArray()
+                    require(vector.all(Double::isFinite)) { "Invalid embedding for node $nodeId" }
                     if (vector.isNotEmpty()) {
-                        _nodeEmbeddings[nodeId] = vector
+                        _nodeEmbeddings[nodeId] =
+                            if (encoder is SimpleHashEmbedding && root["hashTokenizer"] == null) {
+                                encoder.upgradeLegacyVector(_nodeText[nodeId] ?: nodeId, vector)
+                            } else {
+                                vector
+                            }
                     }
                 }
             }
 
-            if (_nodeEmbeddings.isEmpty() && encoder != null) {
+            if (encoder != null) {
                 for ((nodeId, text) in _nodeText) {
-                    _nodeEmbeddings[nodeId] = encoder.encode(text)
+                    _nodeEmbeddings.getOrPut(nodeId) { encoder.encode(text) }
                 }
             }
             true
         } catch (ex: IOException) {
+            restoreState(previous)
             logger.error(ex) { "Error loading graph from $filepath" }
             false
         } catch (ex: RuntimeException) {
+            restoreState(previous)
             logger.error(ex) { "Error loading graph from $filepath" }
             false
         }

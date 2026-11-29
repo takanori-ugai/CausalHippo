@@ -36,6 +36,7 @@ import kotlin.math.min
  * @property llmCallsCategories LLM call counts grouped by stage.
  * @property promptTokensCategories Prompt token counts grouped by stage.
  * @property outputTokensCategories Output token counts grouped by stage.
+ * @property followUpQueries Follow-up questions parsed from the final response.
  */
 data class GlobalSearchResult(
     val answer: String,
@@ -48,6 +49,7 @@ data class GlobalSearchResult(
     val llmCallsCategories: Map<String, Int>,
     val promptTokensCategories: Map<String, Int>,
     val outputTokensCategories: Map<String, Int>,
+    val followUpQueries: List<String> = emptyList(),
 )
 
 private data class ContextBuildResult(
@@ -159,6 +161,7 @@ class GlobalSearchEngine(
                 llmCallsCategories = llmCallsCategories,
                 promptTokensCategories = promptTokensCategories,
                 outputTokensCategories = outputTokensCategories,
+                followUpQueries = reduceResult.followUpQueries,
             )
         }
 
@@ -178,7 +181,25 @@ class GlobalSearchEngine(
      * and aggregated LLM usage counts (llmCalls, promptTokens, outputTokens) attributable to the
      * context-building step.
      */
-    @Suppress("LongMethod", "CyclomaticComplexMethod")
+    internal suspend fun retrieveContext(
+        question: String,
+        conversationHistory: List<String>,
+    ): QueryResult {
+        val context = buildContextChunks(question, conversationHistory)
+        return QueryResult(
+            answer = "",
+            context = emptyList(),
+            contextRecords = context.contextRecords.toImmutableContextRecords(),
+            contextText = context.chunks.joinToString("\n\n"),
+            llmCalls = context.llmCalls,
+            promptTokens = context.promptTokens,
+            outputTokens = context.outputTokens,
+            llmCallsCategories = mapOf("build_context" to context.llmCalls),
+            promptTokensCategories = mapOf("build_context" to context.promptTokens),
+            outputTokensCategories = mapOf("build_context" to context.outputTokens),
+        )
+    }
+
     private suspend fun buildContextChunks(
         question: String,
         conversationHistory: List<String>,
@@ -190,14 +211,11 @@ class GlobalSearchEngine(
         val ratingLookup = selection.contextRecords["reports"]?.associateBy { it["id"] ?: "" }.orEmpty()
 
         val chunks = mutableListOf<String>()
-        var current =
-            StringBuilder().apply {
-                if (conversationSection.isNotBlank()) {
-                    append(conversationSection).append("\n\n")
-                }
-                append("-----Reports-----\n$header\n")
-            }
-        var tokens = tokenCount(current.toString())
+        val batchHeader = "-----Reports-----\n$header\n"
+        val historyPrefix = if (conversationSection.isBlank()) "" else "$conversationSection\n\n"
+        var current = StringBuilder(batchHeader)
+        var hasRows = false
+        var includedHistory = false
         val records = mutableListOf<MutableMap<String, String>>()
         for (report in selection.reports) {
             val rowParts =
@@ -208,14 +226,22 @@ class GlobalSearchEngine(
                     (report.rank ?: 0.0).toString(),
                 )
             val row = rowParts.joinToString("|") + "\n"
-            val rowTokens = tokenCount(row)
-            if (tokens + rowTokens > maxContextTokens && current.isNotEmpty()) {
+            if (tokenCount(batchHeader + row) > maxContextTokens) continue
+            val history =
+                historyPrefix
+                    .takeIf {
+                        !includedHistory && it.isNotEmpty() && tokenCount(it + batchHeader + row) <= maxContextTokens
+                    }.orEmpty()
+            if (hasRows && tokenCount(history + current.toString() + row) > maxContextTokens) {
                 chunks += current.toString().trimEnd()
-                current = StringBuilder("-----Reports-----\n$header\n")
-                tokens = tokenCount(current.toString())
+                current = StringBuilder(batchHeader)
+            }
+            if (history.isNotEmpty()) {
+                current.insert(0, history)
+                includedHistory = true
             }
             current.append(row)
-            tokens += rowTokens
+            hasRows = true
             records +=
                 header
                     .split("|")
@@ -227,22 +253,19 @@ class GlobalSearchEngine(
                         ratingLookup[report.communityId.toString()]?.get("rating")?.let { this["rating"] = it }
                     }
         }
-        if (current.isNotEmpty()) chunks += current.toString().trimEnd()
+        if (hasRows) chunks += current.toString().trimEnd()
         val contextRecords =
             selection.contextRecords.toMutableMap().apply {
-                if (records.isNotEmpty()) {
-                    this["reports"] = records
-                }
-                if (conversationRecords.isNotEmpty()) {
+                this["reports"] = records
+                if (includedHistory && conversationRecords.isNotEmpty()) {
                     this["conversation"] = conversationRecords.toMutableList()
                 }
             }
-        val chunkTokens = chunks.sumOf { tokenCount(it) }
         return ContextBuildResult(
             chunks = chunks,
             contextRecords = contextRecords,
             llmCalls = selection.llmCalls,
-            promptTokens = selection.promptTokens + chunkTokens,
+            promptTokens = selection.promptTokens,
             outputTokens = selection.outputTokens,
         )
     }

@@ -202,6 +202,8 @@ class Neo4jDocStatusStorage(
      * @param id The ID of the document to get.
      * @return A map representing the document.
      */
+    override suspend fun keys(): Set<String> = docs.keys.toSet()
+
     override suspend fun getById(id: String): Map<String, Any>? = docs[id]?.toMap(id)
 
     /**

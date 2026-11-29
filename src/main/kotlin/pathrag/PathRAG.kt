@@ -1,6 +1,10 @@
 package pathrag
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import lightrag.utils.writeStorageFileAtomically
 import pathrag.base.AddonParams
 import pathrag.base.BaseGraphStorage
 import pathrag.base.BaseKVStorage
@@ -14,7 +18,10 @@ import pathrag.llm.ollamaComplete
 import pathrag.llm.openAiComplete
 import pathrag.operate.chunkingByTokenSize
 import pathrag.operate.extractEntities
+import pathrag.operate.extractKeywords
+import pathrag.operate.generateAnswerFromContext
 import pathrag.operate.kgQuery
+import pathrag.operate.renderGraphContext
 import pathrag.storage.JsonKVStorage
 import pathrag.storage.MongoGraphStorage
 import pathrag.storage.MongoKVStorage
@@ -26,15 +33,22 @@ import pathrag.storage.Neo4jVectorStorage
 import pathrag.storage.NetworkXStorage
 import pathrag.utils.ResponseCache
 import pathrag.utils.computeMdHashId
+import pathrag.utils.cosineSimilarity
+import pathrag.utils.entityVectorData
+import pathrag.utils.relationshipVectorData
+import pathrag.utils.relationshipVectorId
+import shared.chunking.truncateTextByTokenSize
 import shared.config.CommonRagConfigLoader
 import shared.rag.CommonRag
 import shared.rag.spi.persistence.GraphEdgeRecord
 import shared.rag.spi.persistence.GraphNodeRecord
 import shared.rag.spi.persistence.GraphSnapshot
 import shared.rag.spi.persistence.KvSnapshot
+import shared.rag.spi.persistence.PersistenceManifest
 import shared.rag.spi.persistence.PersistenceSession
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
+import shared.rag.spi.persistence.isolatedCheckpointSession
 import tools.jackson.core.type.TypeReference
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.io.File
@@ -216,8 +230,13 @@ class PathRAG(
     private val unifiedSpiGraphNamespace = "${unifiedSpiNamespacePrefix}_graph"
     private val unifiedSpiVectorNamespace = "${unifiedSpiNamespacePrefix}_vector"
     private val unifiedSpiChunksNamespace = "${unifiedSpiNamespacePrefix}_chunks"
+    private val unifiedSpiDocumentsNamespace = "${unifiedSpiNamespacePrefix}_documents"
+    private val unifiedSpiExtractionNamespace = "${unifiedSpiNamespacePrefix}_extraction"
     private val unifiedSpiMetadataNamespace = "${unifiedSpiNamespacePrefix}_metadata"
+    private val indexMutex = Mutex()
     private var unifiedSpiInitialized = false
+    private var pendingPublication: UnifiedPublication? = null
+    private var capturePending = false
 
     private data class CustomKgEntity(
         val entityName: String,
@@ -308,11 +327,14 @@ class PathRAG(
         }
 
     private val fullDocs: BaseKVStorage<Map<String, Any>> = createKvStorage("full_docs")
+
+    // Document and chunk completion markers are separate from the stored text.
+    private val extracted: BaseKVStorage<Map<String, Any>> = createKvStorage("completed_extraction")
     private val textChunks: BaseKVStorage<Map<String, Any>> = createKvStorage("text_chunks")
     private var chunkEntityRelationGraph: BaseGraphStorage = createGraphStorage("chunk_entity_relation")
-    private val entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb")
-    private val relationshipsVdb: BaseVectorStorage = createVectorStorage("relationships_vdb")
-    private val chunksVdb: BaseVectorStorage = createVectorStorage("chunks_vdb")
+    private var entitiesVdb: BaseVectorStorage = createVectorStorage("entities_vdb")
+    private var relationshipsVdb: BaseVectorStorage = createVectorStorage("relationships_vdb")
+    private var chunksVdb: BaseVectorStorage = createVectorStorage("chunks_vdb")
 
     init {
         if (unifiedSpiEnabled) {
@@ -363,7 +385,9 @@ class PathRAG(
      * @throws IllegalStateException If embedding generation or any storage upsert fails during insertion.
      */
     @Suppress("TooGenericExceptionCaught")
-    suspend fun ainsert(stringOrStrings: Any) {
+    suspend fun ainsert(stringOrStrings: Any) = indexMutex.withLock { insertDocuments(stringOrStrings) }
+
+    private suspend fun insertDocuments(stringOrStrings: Any) {
         val inputs =
             when (stringOrStrings) {
                 is String -> listOf(stringOrStrings)
@@ -374,11 +398,18 @@ class PathRAG(
             logger.warn { "No documents provided for insertion." }
             return
         }
-        val newDocs =
+        val documents =
             inputs.associate { text ->
-                val id = computeMdHashId(text.trim(), prefix = "doc-")
-                id to mapOf("content" to text.trim())
+                val content = text.trim()
+                computeMdHashId(content, prefix = "doc-") to mapOf("content" to content)
             }
+        capturePendingPublication()
+        val newDocIds = extracted.filterKeys(documents.keys.toList())
+        val newDocs = documents.filterKeys { it in newDocIds }
+        if (newDocs.isEmpty()) {
+            flushPublication()
+            return
+        }
         val chunkMap = mutableMapOf<String, Map<String, Any>>()
         newDocs.forEach { (docKey, doc) ->
             val content = doc["content"] as String
@@ -394,22 +425,33 @@ class PathRAG(
                 chunkMap[id] = chunk + mapOf("content" to content, "full_doc_id" to docKey)
             }
         }
+        val newChunkIds = textChunks.filterKeys(chunkMap.keys.toList())
+        val newChunks = chunkMap.filterKeys { it in newChunkIds }
+        val incompleteChunkIds = extracted.filterKeys(chunkMap.keys.toList())
+        val pendingExtraction = chunkMap.filterKeys { it in incompleteChunkIds }
+        val attempts = pendingExtraction.keys.map { "started-$it" }
+        val missingAttempts = if (attempts.isEmpty()) emptySet() else extracted.filterKeys(attempts)
         try {
-            chunksVdb.upsert(chunkMap)
-            chunkEntityRelationGraph =
-                extractEntities(
-                    chunkMap,
-                    chunkEntityRelationGraph,
-                    entitiesVdb,
-                    relationshipsVdb,
-                    globalConfig(),
-                )
-            fullDocs.upsert(newDocs)
-            textChunks.upsert(chunkMap)
-            if (unifiedSpiEnabled) {
-                syncUnifiedSpiFromLocal()
-                unifiedSpiInitialized = true
+            if (pendingExtraction.isNotEmpty()) {
+                chunkEntityRelationGraph =
+                    extractEntities(
+                        pendingExtraction,
+                        chunkEntityRelationGraph,
+                        entitiesVdb,
+                        relationshipsVdb,
+                        globalConfig(),
+                        repairExistingVectors = missingAttempts.size < attempts.size,
+                        beforeGraphWrite = {
+                            chunksVdb.upsert(newChunks)
+                            extracted.upsert(attempts.associateWith { mapOf("started" to true) })
+                        },
+                    )
+                textChunks.upsert(newChunks)
+                extracted.upsert(pendingExtraction.mapValues { mapOf("complete" to true) })
             }
+            fullDocs.upsert(newDocs)
+            extracted.upsert(newDocs.mapValues { mapOf("complete" to true) })
+            if (unifiedSpiEnabled) publishUnifiedIndex()
         } catch (e: IllegalStateException) {
             logger.error(e) { "Failed to insert documents; embedding or storage update error occurred." }
             throw e
@@ -453,57 +495,74 @@ class PathRAG(
      * @param customKg Payload containing lists of chunks, entity inputs, and relationship inputs to upsert.
      * @throws IllegalStateException if chunk upsertion fails due to an embedding or storage error.
      */
-    suspend fun ainsertCustomKg(customKg: CustomKgPayload) {
-        val chunks = customKg.chunks
-        val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
-        val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
+    suspend fun ainsertCustomKg(customKg: CustomKgPayload) =
+        indexMutex.withLock {
+            capturePendingPublication()
+            val chunks = customKg.chunks
+            val entities = customKg.entities.mapNotNull { it.toCustomEntity() }
+            val relationships = customKg.relationships.mapNotNull { it.toCustomRelationship() }
 
-        val chunkData =
-            chunks.associate { chunk ->
-                val content = chunk.content.trim()
-                val id = computeMdHashId(content, prefix = "chunk-")
-                id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
+            val chunkIdsBySource = mutableMapOf<String, String>()
+            val chunkData =
+                chunks.associate { chunk ->
+                    val content = chunk.content.trim()
+                    val id = computeMdHashId(content, prefix = "chunk-")
+                    chunk.sourceId?.takeIf { it.isNotBlank() }?.let { chunkIdsBySource[it] = id }
+                    id to mapOf("content" to content, "source_id" to chunk.sourceId.orEmpty())
+                }
+            if (chunkData.isNotEmpty()) {
+                try {
+                    chunksVdb.upsert(chunkData)
+                    textChunks.upsert(chunkData)
+                } catch (e: IllegalStateException) {
+                    logger.error(e) { "Failed to insert custom KG chunks; embedding or storage update error occurred." }
+                    throw e
+                }
             }
-        if (chunkData.isNotEmpty()) {
-            try {
-                chunksVdb.upsert(chunkData)
-                textChunks.upsert(chunkData)
-            } catch (e: IllegalStateException) {
-                logger.error(e) { "Failed to insert custom KG chunks; embedding or storage update error occurred." }
-                throw e
+
+            fun resolveSource(id: String): String = chunkIdsBySource[id] ?: id.ifBlank { "UNKNOWN" }
+
+            val entityVectors =
+                entities.associate { entity ->
+                    val name = entity.entityName.trim('"').uppercase()
+                    val nodeData =
+                        mapOf(
+                            "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
+                            "description" to entity.description.ifBlank { "No description provided" },
+                            "source_id" to resolveSource(entity.sourceId),
+                        )
+                    chunkEntityRelationGraph.upsertNode(name, nodeData)
+                    computeMdHashId(name, prefix = "ent-") to entityVectorData(name, nodeData)
+                }
+            if (entityVectors.isNotEmpty()) entitiesVdb.upsert(entityVectors)
+
+            val relationVectors =
+                relationships.associate { rel ->
+                    val src = rel.srcId.trim('"').uppercase()
+                    val tgt = rel.tgtId.trim('"').uppercase()
+                    val data =
+                        mapOf(
+                            "weight" to rel.weight,
+                            "description" to rel.description,
+                            "keywords" to rel.keywords,
+                            "source_id" to resolveSource(rel.sourceId),
+                        )
+                    for (endpoint in listOf(src, tgt)) {
+                        if (!chunkEntityRelationGraph.hasNode(endpoint)) {
+                            chunkEntityRelationGraph.upsertNode(
+                                endpoint,
+                                mapOf("entity_type" to "UNKNOWN", "description" to "UNKNOWN", "source_id" to data.getValue("source_id")),
+                            )
+                        }
+                    }
+                    chunkEntityRelationGraph.upsertEdge(src, tgt, data)
+                    relationshipVectorId(src, tgt) to relationshipVectorData(src, tgt, data)
+                }
+            if (relationVectors.isNotEmpty()) relationshipsVdb.upsert(relationVectors)
+            if (unifiedSpiEnabled) {
+                publishUnifiedIndex()
             }
         }
-
-        entities.forEach { entity ->
-            val name = entity.entityName.trim('"').uppercase()
-            val nodeData =
-                mapOf(
-                    "entity_type" to entity.entityType.ifBlank { "UNKNOWN" },
-                    "description" to entity.description.ifBlank { "No description provided" },
-                    "source_id" to entity.sourceId.ifBlank { "UNKNOWN" },
-                )
-            runCatching { chunkEntityRelationGraph.upsertNode(name, nodeData) }
-                .onFailure { ex -> logger.error(ex) { "Failed to upsert node $name" } }
-        }
-
-        relationships.forEach { rel ->
-            val src = rel.srcId.trim('"').uppercase()
-            val tgt = rel.tgtId.trim('"').uppercase()
-            val data =
-                mapOf(
-                    "weight" to rel.weight,
-                    "description" to rel.description,
-                    "keywords" to rel.keywords,
-                    "source_id" to rel.sourceId.ifBlank { "UNKNOWN" },
-                )
-            runCatching { chunkEntityRelationGraph.upsertEdge(src, tgt, data) }
-                .onFailure { ex -> logger.error(ex) { "Failed to upsert edge $src -> $tgt" } }
-        }
-        if (unifiedSpiEnabled) {
-            syncUnifiedSpiFromLocal()
-            unifiedSpiInitialized = true
-        }
-    }
 
     /**
      * Convert this input into a CustomKgEntity when the input has a non-blank name.
@@ -618,26 +677,37 @@ class PathRAG(
         param: QueryParam,
     ): String {
         if (unifiedSpiEnabled) {
-            ensureUnifiedSpiIndexInitialized()
-            if (param.onlyNeedContext) {
-                val context = retrieveContextFromUnifiedSpi(query, param.topK.coerceAtLeast(1))
-                return context.joinToString(separator = "\n\n")
+            val context =
+                try {
+                    retrieveContextFromUnifiedSpi(query, param)
+                } catch (ex: RuntimeException) {
+                    if (ex is CancellationException || param.onlyNeedContext) throw ex
+                    logger.warn(ex) { "PathRAG unified context retrieval failed; using the local index for the answer prompt." }
+                    null
+                }
+            if (context != null) {
+                return if (param.onlyNeedContext) context else answerFromContext(query, param, context)
             }
         }
-        val response =
-            kgQuery(
-                query,
-                chunkEntityRelationGraph,
-                entitiesVdb,
-                relationshipsVdb,
-                textChunks,
-                param,
-                globalConfig(),
-                llmModelFunc,
-                llmResponseCache,
-            )
-        return response
+        return kgQuery(
+            query,
+            chunkEntityRelationGraph,
+            entitiesVdb,
+            relationshipsVdb,
+            textChunks,
+            param,
+            globalConfig(),
+            llmModelFunc,
+            llmResponseCache,
+            contextLock = indexMutex,
+        )
     }
+
+    internal suspend fun answerFromContext(
+        query: String,
+        param: QueryParam,
+        context: String,
+    ): String = generateAnswerFromContext(query, param, context, llmModelFunc, llmResponseCache)
 
     suspend fun aquery(query: String): String = aquery(query, QueryParam())
 
@@ -657,18 +727,22 @@ class PathRAG(
     /**
      * Drop all namespaces and clear stored data for this PathRAG instance.
      */
-    suspend fun aclear() {
-        fullDocs.drop()
-        textChunks.drop()
-        chunkEntityRelationGraph.drop()
-        entitiesVdb.drop()
-        relationshipsVdb.drop()
-        chunksVdb.drop()
-        if (unifiedSpiEnabled) {
-            clearUnifiedSpiState()
-            unifiedSpiInitialized = true
+    suspend fun aclear() =
+        indexMutex.withLock {
+            fullDocs.drop()
+            textChunks.drop()
+            extracted.drop()
+            chunkEntityRelationGraph.drop()
+            entitiesVdb.drop()
+            relationshipsVdb.drop()
+            chunksVdb.drop()
+            if (unifiedSpiEnabled) {
+                clearUnifiedSpiState()
+                pendingPublication = null
+                capturePending = false
+                unifiedSpiInitialized = true
+            }
         }
-    }
 
     /**
      * Remove the named entity and all its relationships from the graph and associated vector stores.
@@ -677,14 +751,16 @@ class PathRAG(
      *
      * @param entityName The entity identifier to delete (quotes will be trimmed; comparison is case-insensitive).
      */
-    suspend fun adeleteByEntity(entityName: String) {
-        val key = entityName.trim('"').uppercase()
-        entitiesVdb.deleteEntity(key)
-        relationshipsVdb.deleteRelation(key)
-        chunkEntityRelationGraph.deleteNode(key)
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
-        logger.info { "Entity '$key' and relationships deleted." }
-    }
+    suspend fun adeleteByEntity(entityName: String) =
+        indexMutex.withLock {
+            capturePendingPublication()
+            val key = entityName.trim('"').uppercase()
+            entitiesVdb.deleteEntity(key)
+            relationshipsVdb.deleteRelation(key)
+            chunkEntityRelationGraph.deleteNode(key)
+            if (unifiedSpiEnabled) publishUnifiedIndex()
+            logger.info { "Entity '$key' and relationships deleted." }
+        }
 
     /**
      * Remove the relationship between two entities from the graph and its associated vector entry.
@@ -713,12 +789,13 @@ class PathRAG(
     suspend fun adeleteEdge(
         srcId: String,
         tgtId: String,
-    ) {
+    ) = indexMutex.withLock {
+        capturePendingPublication()
         val srcKey = srcId.trim('"').uppercase()
         val tgtKey = tgtId.trim('"').uppercase()
         relationshipsVdb.deleteRelationBetween(srcKey, tgtKey)
         chunkEntityRelationGraph.deleteEdge(srcKey, tgtKey)
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
+        if (unifiedSpiEnabled) publishUnifiedIndex()
         logger.info { "Edge '$srcKey' -> '$tgtKey' deleted." }
     }
 
@@ -734,53 +811,62 @@ class PathRAG(
      *
      * @return A map with keys `removed_edges` and `removed_nodes` whose values are the counts of edges and nodes removed, respectively.
      */
-    suspend fun acleanupGraph(): Map<String, Int> {
-        var removedEdges = 0
-        var removedNodes = 0
+    suspend fun acleanupGraph(): Map<String, Int> =
+        indexMutex.withLock {
+            capturePendingPublication()
+            var removedEdges = 0
+            var removedNodes = 0
 
-        val nodeSet = chunkEntityRelationGraph.nodes().toSet()
-        val danglingEdges = chunkEntityRelationGraph.edges().filter { (s, t) -> s !in nodeSet || t !in nodeSet }
-        danglingEdges.forEach { (s, t) ->
-            relationshipsVdb.deleteRelationBetween(s, t)
-            chunkEntityRelationGraph.deleteEdge(s, t)
-            removedEdges += 1
-        }
-
-        val nodes = chunkEntityRelationGraph.nodes()
-        val isolated =
-            nodes.filter { node ->
-                chunkEntityRelationGraph.nodeDegree(node) == 0
+            val nodeSet = chunkEntityRelationGraph.nodes().toSet()
+            val danglingEdges = chunkEntityRelationGraph.edges().filter { (s, t) -> s !in nodeSet || t !in nodeSet }
+            danglingEdges.forEach { (s, t) ->
+                relationshipsVdb.deleteRelationBetween(s, t)
+                chunkEntityRelationGraph.deleteEdge(s, t)
+                removedEdges += 1
             }
-        isolated.forEach { node ->
-            entitiesVdb.deleteEntity(node)
-            relationshipsVdb.deleteRelation(node)
-            chunkEntityRelationGraph.deleteNode(node)
-            removedNodes += 1
-        }
 
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
-        logger.info { "Graph cleanup removed $removedEdges dangling edges and $removedNodes isolated nodes." }
-        return mapOf("removed_edges" to removedEdges, "removed_nodes" to removedNodes)
-    }
+            val nodes = chunkEntityRelationGraph.nodes()
+            val isolated =
+                nodes.filter { node ->
+                    chunkEntityRelationGraph.nodeDegree(node) == 0
+                }
+            isolated.forEach { node ->
+                entitiesVdb.deleteEntity(node)
+                relationshipsVdb.deleteRelation(node)
+                chunkEntityRelationGraph.deleteNode(node)
+                removedNodes += 1
+            }
+
+            if (unifiedSpiEnabled) publishUnifiedIndex()
+            logger.info { "Graph cleanup removed $removedEdges dangling edges and $removedNodes isolated nodes." }
+            mapOf("removed_edges" to removedEdges, "removed_nodes" to removedNodes)
+        }
 
     /**
      * Drop the graph and associated vector stores synchronously.
      */
     fun dropGraph() = runBlockingMaybe { adropGraph() }
 
+    private suspend fun dropLocalGraph() {
+        extracted.drop()
+        chunkEntityRelationGraph.drop()
+        entitiesVdb.drop()
+        relationshipsVdb.drop()
+    }
+
     /**
      * Remove the graph storage and its associated entity and relationship vector stores.
      *
      * Drops the chunk-entity-relationship graph and the entities and relationships vector databases, and logs an
-     * informational message on completion.
+     * informational message on completion. Reinsert the documents and any custom KG payloads to rebuild
+     * the graph and replace legacy relationship vectors that lack endpoint metadata.
      */
-    suspend fun adropGraph() {
-        chunkEntityRelationGraph.drop()
-        entitiesVdb.drop()
-        relationshipsVdb.drop()
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
-        logger.info { "Graph and associated entity/relationship vectors dropped." }
-    }
+    suspend fun adropGraph() =
+        indexMutex.withLock {
+            dropLocalGraph()
+            if (unifiedSpiEnabled) publishUnifiedIndex()
+            logger.info { "Graph and associated entity/relationship vectors dropped." }
+        }
 
     override fun drop() = dropAll()
 
@@ -797,53 +883,56 @@ class PathRAG(
      * Failures for individual stores are logged and do not stop the method from attempting
      * to drop the remaining stores.
      */
-    suspend fun adropAll() {
-        runCatching { textChunks.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop textChunks KV" } }
-        runCatching { fullDocs.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop fullDocs KV" } }
-        runCatching { chunkEntityRelationGraph.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop graph storage" } }
-        runCatching { entitiesVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop entities vector storage" } }
-        runCatching { relationshipsVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop relationships vector storage" } }
-        runCatching { chunksVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop chunks vector storage" } }
-        if (unifiedSpiEnabled) {
-            clearUnifiedSpiState()
-            unifiedSpiInitialized = true
+    suspend fun adropAll() =
+        indexMutex.withLock {
+            runCatching { extracted.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop extraction status" } }
+            runCatching { textChunks.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop textChunks KV" } }
+            runCatching { fullDocs.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop fullDocs KV" } }
+            runCatching { chunkEntityRelationGraph.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop graph storage" } }
+            runCatching { entitiesVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop entities vector storage" } }
+            runCatching { relationshipsVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop relationships vector storage" } }
+            runCatching { chunksVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to drop chunks vector storage" } }
+            if (unifiedSpiEnabled) {
+                clearUnifiedSpiState()
+                pendingPublication = null
+                capturePending = false
+                unifiedSpiInitialized = true
+            }
+            logger.info { "All PathRAG storages dropped." }
         }
-        logger.info { "All PathRAG storages dropped." }
-    }
 
     override suspend fun adrop() = adropAll()
 
     override fun inspectGraph(): Map<String, Any?> = runBlockingMaybe { ainspectGraph() }
 
     override suspend fun ainspectGraph(): Map<String, Any?> =
-        if (unifiedSpiEnabled) {
-            ensureUnifiedSpiIndexInitialized()
-            inspectGraphFromUnifiedSpi()
-        } else {
-            buildGraphInspectionPayload()
+        indexMutex.withLock {
+            if (unifiedSpiEnabled) {
+                ensureUnifiedSpiIndexInitialized()
+                inspectGraphFromUnifiedSpi()
+            } else {
+                buildGraphInspectionPayload()
+            }
         }
 
     override fun saveGraph(path: String) = runBlockingMaybe { asaveGraph(path) }
 
-    @Suppress("TooGenericExceptionCaught")
-    override suspend fun asaveGraph(path: String) {
+    override suspend fun asaveGraph(path: String) = indexMutex.withLock { saveGraphSnapshot(path) }
+
+    private suspend fun saveGraphSnapshot(path: String) {
         if (unifiedSpiEnabled) {
             saveUnifiedSpiCheckpoint(path)
             return
         }
-        val payload = buildGraphInspectionPayload()
-        val metadata = payload["metadata"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
-        val nodeCount = metadata["nodeCount"] as? Int ?: 0
-        val edgeCount = metadata["edgeCount"] as? Int ?: 0
-        val output = File(path)
-        output.parentFile?.mkdirs()
-        try {
-            output.writeText(objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload))
-            logger.info { "Saved graph snapshot to '$path' with $nodeCount nodes and $edgeCount edges." }
-        } catch (e: Exception) {
-            logger.error(e) { "Failed to save graph snapshot to '$path'." }
-            throw e
-        }
+        val payload =
+            buildGraphInspectionPayload() +
+                mapOf(
+                    "version" to 2,
+                    "chunks" to textChunks.checkpointRows(),
+                    "documents" to fullDocs.checkpointRows(),
+                    "extraction" to extracted.checkpointRows(),
+                )
+        writeStorageFileAtomically(File(path), objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload))
     }
 
     private suspend fun buildGraphInspectionPayload(): Map<String, Any?> {
@@ -876,8 +965,10 @@ class PathRAG(
 
     override fun loadGraph(path: String) = runBlockingMaybe { aloadGraph(path) }
 
-    @Suppress("TooGenericExceptionCaught", "UNCHECKED_CAST")
-    override suspend fun aloadGraph(path: String) {
+    override suspend fun aloadGraph(path: String) = indexMutex.withLock { loadGraphSnapshot(path) }
+
+    @Suppress("TooGenericExceptionCaught")
+    private suspend fun loadGraphSnapshot(path: String) {
         if (unifiedSpiEnabled) {
             loadUnifiedSpiCheckpoint(path)
             return
@@ -892,55 +983,8 @@ class PathRAG(
                 logger.error(e) { "Failed to parse graph snapshot from '$path'." }
                 throw e
             }
-        val nodesRaw = payload["nodes"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
-        val edgesRaw = payload["edges"] as? List<*> ?: emptyList<Any?>()
-
-        adropGraph()
-
-        nodesRaw.forEach { (rawNodeId, rawNodeData) ->
-            val nodeId = rawNodeId?.toString()?.trim().orEmpty()
-            if (nodeId.isBlank()) return@forEach
-            val nodeData = (rawNodeData as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value } ?: emptyMap()
-            chunkEntityRelationGraph.upsertNode(nodeId, nodeData)
-            val vectorId = computeMdHashId(nodeId, prefix = "ent-")
-            entitiesVdb.upsert(
-                mapOf(
-                    vectorId to
-                        mapOf(
-                            "content" to nodeData["description"]?.toString().orEmpty(),
-                            "entity_name" to nodeId,
-                            "source_id" to nodeData["source_id"]?.toString().orEmpty(),
-                        ),
-                ),
-            )
-        }
-
-        edgesRaw.forEach { rawEdge ->
-            val edge = rawEdge as? Map<*, *> ?: return@forEach
-            val source = edge["source"]?.toString()?.trim().orEmpty()
-            val target = edge["target"]?.toString()?.trim().orEmpty()
-            if (source.isBlank() || target.isBlank()) return@forEach
-            val edgeData = (edge["data"] as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value } ?: emptyMap()
-            chunkEntityRelationGraph.upsertEdge(source, target, edgeData)
-            val description = edgeData["description"]?.toString().orEmpty()
-            val keywords = edgeData["keywords"]?.toString().orEmpty()
-            val relId = computeMdHashId(source + target, prefix = "rel-")
-            relationshipsVdb.upsert(
-                mapOf(
-                    relId to
-                        mapOf(
-                            "src_id" to source,
-                            "tgt_id" to target,
-                            "content" to (description + keywords),
-                            "keywords" to keywords,
-                            "description" to description,
-                            "source_id" to edgeData["source_id"]?.toString().orEmpty(),
-                        ),
-                ),
-            )
-        }
-
-        logger.info { "Loaded graph snapshot from '$path' with ${nodesRaw.size} nodes and ${edgesRaw.size} edges." }
+        val checkpoint = parseGraphCheckpoint(payload)
+        restoreLocalIndex(checkpoint.graph, checkpoint.corpus)
     }
 
     /**
@@ -971,7 +1015,8 @@ class PathRAG(
         description: String = "",
         entityType: String = "UNKNOWN",
         sourceId: String? = null,
-    ) {
+    ) = indexMutex.withLock {
+        capturePendingPublication()
         val key = entityName.trim('"').uppercase()
         val nodeData =
             mapOf(
@@ -984,18 +1029,9 @@ class PathRAG(
         runCatching { chunkEntityRelationGraph.upsertNode(key, nodeData) }
             .onFailure { ex -> logger.error(ex) { "Failed to upsert node $key" } }
         runCatching {
-            entitiesVdb.upsert(
-                mapOf(
-                    vectorId to
-                        mapOf(
-                            "content" to description,
-                            "entity_name" to key,
-                            "source_id" to (sourceId ?: ""),
-                        ),
-                ),
-            )
+            entitiesVdb.upsert(mapOf(vectorId to entityVectorData(key, nodeData)))
         }.onFailure { ex -> logger.error(ex) { "Failed to upsert entity vector $vectorId" } }
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
+        if (unifiedSpiEnabled) publishUnifiedIndex()
         logger.info { "Entity '$key' upserted." }
     }
 
@@ -1016,7 +1052,7 @@ class PathRAG(
      *
      * The entity identifiers are normalized (trimmed of quoting and uppercased) before upsertion. The graph edge is
      * stored with metadata including `weight`, `description`, `keywords`, and `source_id`. A relationship vector entry
-     * is created/updated with `src_id`, `tgt_id`, concatenated `content` (description + keywords), `keywords`,
+     * is created/updated with `src_id`, `tgt_id`, concatenated `content` (keywords, source, target, description), `keywords`,
      * `description`, and `source_id`.
      *
      * Failures during graph or vector upsertion are logged and do not propagate exceptions.
@@ -1035,7 +1071,8 @@ class PathRAG(
         keywords: String = "",
         weight: Double = 1.0,
         sourceId: String? = null,
-    ) {
+    ) = indexMutex.withLock {
+        capturePendingPublication()
         val srcKey = srcId.trim('"').uppercase()
         val tgtKey = tgtId.trim('"').uppercase()
         val data =
@@ -1047,28 +1084,43 @@ class PathRAG(
             )
         runCatching { chunkEntityRelationGraph.upsertEdge(srcKey, tgtKey, data) }
             .onFailure { ex -> logger.error(ex) { "Failed to upsert edge $srcKey -> $tgtKey" } }
-        val relId = computeMdHashId(srcKey + tgtKey, prefix = "rel-")
+        val relId = relationshipVectorId(srcKey, tgtKey)
         runCatching {
-            relationshipsVdb.upsert(
-                mapOf(
-                    relId to
-                        mapOf(
-                            "src_id" to srcKey,
-                            "tgt_id" to tgtKey,
-                            "content" to (description + keywords),
-                            "keywords" to keywords,
-                            "description" to description,
-                            "source_id" to (sourceId ?: ""),
-                        ),
-                ),
-            )
+            relationshipsVdb.upsert(mapOf(relId to relationshipVectorData(srcKey, tgtKey, data)))
         }.onFailure { ex -> logger.error(ex) { "Failed to upsert relationship vector $relId" } }
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
+        if (unifiedSpiEnabled) publishUnifiedIndex()
         logger.info { "Edge '$srcKey' -> '$tgtKey' upserted." }
     }
 
+    private data class UnifiedPublication(
+        val nodes: List<GraphNodeRecord>,
+        val edges: List<GraphEdgeRecord>,
+        val corpus: CorpusCheckpoint,
+    )
+
+    private suspend fun publishUnifiedIndex() {
+        capturePending = true
+        flushPublication()
+    }
+
+    private suspend fun capturePendingPublication() {
+        if (!capturePending) return
+        pendingPublication = capturePublication()
+        capturePending = false
+    }
+
+    private suspend fun flushPublication() {
+        capturePendingPublication()
+        val publication = pendingPublication ?: return
+        writePublication(publication)
+        unifiedSpiInitialized = true
+        pendingPublication = null
+    }
+
     private suspend fun ensureUnifiedSpiIndexInitialized() {
-        if (!unifiedSpiEnabled || unifiedSpiInitialized) return
+        if (!unifiedSpiEnabled) return
+        flushPublication()
+        if (unifiedSpiInitialized) return
         val session = unifiedSpiSession ?: return
         try {
             val graphSnapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
@@ -1078,9 +1130,10 @@ class PathRAG(
                 graphSnapshot.nodes.isNotEmpty() ||
                     graphSnapshot.edges.isNotEmpty() ||
                     chunkSnapshot.entries.isNotEmpty() ||
-                    vectorSnapshot.records.isNotEmpty()
+                    vectorSnapshot.records.isNotEmpty() ||
+                    session.kv(unifiedSpiMetadataNamespace).get("updatedAt") != null
             if (hasSpiState) {
-                hydrateLocalIndexFromUnifiedSpi()
+                hydrateLocalIndexFromUnifiedSpi(session)
                 unifiedSpiInitialized = true
                 return
             }
@@ -1099,29 +1152,62 @@ class PathRAG(
     private suspend fun saveUnifiedSpiCheckpoint(path: String) {
         val session = unifiedSpiSession ?: return
         val checkpointPath = "$path.unified_spi"
-        syncUnifiedSpiFromLocal()
-        session.checkpoint(checkpointPath)
+        ensureUnifiedSpiIndexInitialized()
+        session.isolatedCheckpointSession().use { isolated ->
+            copyCheckpointNamespaces(session, isolated)
+            isolated.checkpoint(session.resolveCheckpointPath(checkpointPath).toString())
+        }
     }
 
     private suspend fun loadUnifiedSpiCheckpoint(path: String) {
         val session = unifiedSpiSession ?: return
         val checkpointPath = "$path.unified_spi"
-        session.restore(checkpointPath)
-        hydrateLocalIndexFromUnifiedSpi()
+        session.isolatedCheckpointSession().use { isolated ->
+            val root = session.resolveCheckpointPath(checkpointPath)
+            val manifest =
+                objectMapper.readValue(
+                    root.resolve("manifest.json").toFile(),
+                    PersistenceManifest::class.java,
+                )
+            require(manifest.graph.any { it.namespace == unifiedSpiGraphNamespace }) { "Missing PathRAG graph namespace" }
+            isolated.restore(root.toString())
+            hydrateLocalIndexFromUnifiedSpi(isolated)
+            copyCheckpointNamespaces(isolated, session)
+        }
         unifiedSpiInitialized = true
+        pendingPublication = null
+        capturePending = false
+    }
+
+    private fun copyCheckpointNamespaces(
+        from: PersistenceSession,
+        to: PersistenceSession,
+    ) {
+        to.graph(unifiedSpiGraphNamespace).restore(from.graph(unifiedSpiGraphNamespace).snapshot())
+        to.vector(unifiedSpiVectorNamespace).restore(from.vector(unifiedSpiVectorNamespace).snapshot())
+        for (namespace in listOf(
+            unifiedSpiChunksNamespace,
+            unifiedSpiDocumentsNamespace,
+            unifiedSpiExtractionNamespace,
+            unifiedSpiMetadataNamespace,
+        )) {
+            to.kv(namespace).restore(from.kv(namespace).snapshot())
+        }
     }
 
     private fun clearUnifiedSpiState() {
         val session = unifiedSpiSession ?: return
         session.graph(unifiedSpiGraphNamespace).restore(GraphSnapshot())
         session.vector(unifiedSpiVectorNamespace).restore(VectorSnapshot(metric = "cosine"))
+        session.kv(unifiedSpiDocumentsNamespace).restore(KvSnapshot())
+        session.kv(unifiedSpiExtractionNamespace).restore(KvSnapshot())
         session.kv(unifiedSpiChunksNamespace).restore(KvSnapshot())
         session.kv(unifiedSpiMetadataNamespace).restore(KvSnapshot())
     }
 
-    private suspend fun syncUnifiedSpiFromLocal() {
-        val session = unifiedSpiSession ?: return
+    private suspend fun syncUnifiedSpiFromLocal() = writePublication(capturePublication())
 
+    private suspend fun capturePublication(): UnifiedPublication {
         val nodeIds = chunkEntityRelationGraph.nodes()
         val edgePairs = chunkEntityRelationGraph.edges()
         val nodes =
@@ -1134,6 +1220,38 @@ class PathRAG(
                 val edgeData = chunkEntityRelationGraph.getEdge(source, target) ?: return@mapNotNull null
                 GraphEdgeRecord(source = source, target = target, data = edgeData)
             }
+
+        fun chunkSources(data: Map<String, Any?>): List<String> =
+            data["source_id"]
+                ?.toString()
+                .orEmpty()
+                .split(pathrag.prompt.Prompts.GRAPH_FIELD_SEP, ",")
+                .map(String::trim)
+                .filter { it.startsWith("chunk-") }
+
+        val graphSources = (nodes.flatMap { chunkSources(it.data) } + edges.flatMap { chunkSources(it.data) }).distinct()
+        val incompleteSources = if (graphSources.isEmpty()) emptySet() else extracted.filterKeys(graphSources)
+        val incompleteAttempts = incompleteSources.associateBy { "started-$it" }
+        val missingAttempts = if (incompleteAttempts.isEmpty()) emptySet() else extracted.filterKeys(incompleteAttempts.keys.toList())
+        val failedSources = incompleteAttempts.filterKeys { it !in missingAttempts }.values.toSet()
+
+        fun hasCommittedSources(data: Map<String, Any?>): Boolean = chunkSources(data).none { it in failedSources }
+
+        val committedNodes = nodes.filter { hasCommittedSources(it.data) }
+        val committedIds = committedNodes.map { it.id }.toSet()
+        val committedEdges = edges.filter { it.source in committedIds && it.target in committedIds && hasCommittedSources(it.data) }
+        return UnifiedPublication(
+            committedNodes,
+            committedEdges,
+            CorpusCheckpoint(textChunks.checkpointRows(), fullDocs.checkpointRows(), extracted.checkpointRows()),
+        )
+    }
+
+    private suspend fun writePublication(publication: UnifiedPublication) {
+        val session = unifiedSpiSession ?: return
+        val (nodes, edges, corpus) = publication
+        val chunkRecords = corpus.chunks
+        val vectorRecords = buildUnifiedSpiVectorRecords(nodes, edges, chunkRecords)
         session.graph(unifiedSpiGraphNamespace).restore(
             GraphSnapshot(
                 nodes = nodes,
@@ -1147,15 +1265,6 @@ class PathRAG(
             ),
         )
 
-        val chunkIds = textChunks.allKeys()
-        val chunkRecords =
-            textChunks
-                .getByIds(chunkIds)
-                .mapIndexedNotNull { index, row ->
-                    val id = chunkIds.getOrNull(index) ?: return@mapIndexedNotNull null
-                    val payload = row ?: return@mapIndexedNotNull null
-                    id to payload
-                }.toMap()
         session.kv(unifiedSpiChunksNamespace).restore(
             KvSnapshot(
                 entries = chunkRecords,
@@ -1163,7 +1272,8 @@ class PathRAG(
             ),
         )
 
-        val vectorRecords = buildUnifiedSpiVectorRecords(nodes, edges, chunkRecords)
+        session.kv(unifiedSpiDocumentsNamespace).restore(KvSnapshot(corpus.documents))
+        session.kv(unifiedSpiExtractionNamespace).restore(KvSnapshot(corpus.extraction))
         val dimensions = vectorRecords.firstOrNull()?.vector?.size
         session.vector(unifiedSpiVectorNamespace, dimensions = dimensions, metric = "cosine").restore(
             VectorSnapshot(
@@ -1192,55 +1302,29 @@ class PathRAG(
     ): List<VectorRecord> {
         val records = mutableListOf<VectorRecord>()
 
-        val entityContents = nodes.map { node -> "${node.id}\n${node.data["description"]?.toString().orEmpty()}".trim() }
-        val entityVectors = embedTexts(entityContents)
+        val entityRows = nodes.map { entityVectorData(it.id, it.data) }
+        val entityVectors = if (entityRows.isEmpty()) emptyList() else embeddingFunc(entityRows.map { it.getValue("content") })
         nodes.forEachIndexed { index, node ->
-            val vector = entityVectors.getOrNull(index)?.toList() ?: return@forEachIndexed
-            records +=
-                VectorRecord(
-                    id = "entity:${node.id}",
-                    vector = vector,
-                    metadata =
-                        mapOf(
-                            "kind" to "entity",
-                            "entity_name" to node.id,
-                            "source_id" to (node.data["source_id"]?.toString().orEmpty()),
-                            "content" to entityContents[index],
-                        ),
-                )
+            records += VectorRecord("entity:${node.id}", entityVectors[index].toList(), entityRows[index] + ("kind" to "entity"))
         }
 
-        val relationContents =
-            edges.map { edge ->
-                val description = edge.data["description"]?.toString().orEmpty()
-                val keywords = edge.data["keywords"]?.toString().orEmpty()
-                "$keywords ${edge.source} ${edge.target} $description".trim()
-            }
-        val relationVectors = embedTexts(relationContents)
+        val relationRows = edges.map { relationshipVectorData(it.source, it.target, it.data) }
+        val relationVectors = if (relationRows.isEmpty()) emptyList() else embeddingFunc(relationRows.map { it.getValue("content") })
         edges.forEachIndexed { index, edge ->
-            val vector = relationVectors.getOrNull(index)?.toList() ?: return@forEachIndexed
             records +=
                 VectorRecord(
-                    id = "relation:${edge.source}#${edge.target}",
-                    vector = vector,
-                    metadata =
-                        mapOf(
-                            "kind" to "relation",
-                            "src_id" to edge.source,
-                            "tgt_id" to edge.target,
-                            "source_id" to (edge.data["source_id"]?.toString().orEmpty()),
-                            "content" to relationContents[index],
-                        ),
+                    relationshipVectorId(edge.source, edge.target),
+                    relationVectors[index].toList(),
+                    relationRows[index] + ("kind" to "relation"),
                 )
         }
 
-        val chunkEntries = chunks.entries.toList()
+        val chunkEntries = chunks.entries.filter { !it.value["content"]?.toString().isNullOrBlank() }
         val chunkContents = chunkEntries.map { (_, payload) -> payload["content"]?.toString().orEmpty().trim() }
-        val chunkVectors = embedTexts(chunkContents)
+        val chunkVectors = if (chunkContents.isEmpty()) emptyList() else embeddingFunc(chunkContents)
         chunkEntries.forEachIndexed { index, (chunkId, payload) ->
             val content = chunkContents[index]
-            if (content.isBlank()) return@forEachIndexed
-            val vector = chunkVectors.getOrNull(index)?.toList() ?: return@forEachIndexed
+            val vector = chunkVectors[index].toList()
             records +=
                 VectorRecord(
                     id = "chunk:$chunkId",
@@ -1256,81 +1340,60 @@ class PathRAG(
                 )
         }
 
+        check(records.all { it.vector.isNotEmpty() && it.vector.all(Double::isFinite) }) {
+            "Invalid PathRAG vectors for publication"
+        }
         return records
     }
 
-    private suspend fun hydrateLocalIndexFromUnifiedSpi() {
-        val session = unifiedSpiSession ?: return
+    private suspend fun hydrateLocalIndexFromUnifiedSpi(session: PersistenceSession) {
         val graphSnapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
-        val chunkSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
-
-        resetLocalStoragesWithoutSpi()
-
-        graphSnapshot.nodes.forEach { node ->
-            chunkEntityRelationGraph.upsertNode(node.id, node.data)
-        }
-        graphSnapshot.edges.forEach { edge ->
-            chunkEntityRelationGraph.upsertEdge(edge.source, edge.target, edge.data)
-        }
-
-        val chunkUpserts =
-            chunkSnapshot.entries
-                .mapNotNull { (key, value) ->
-                    val row = value as? Map<*, *> ?: return@mapNotNull null
-                    key to row.entries.mapNotNull { (k, v) -> v?.let { k.toString() to it } }.toMap()
-                }.toMap()
-        if (chunkUpserts.isNotEmpty()) {
-            textChunks.upsert(chunkUpserts)
-            chunksVdb.upsert(
-                chunkUpserts.mapValues { (_, payload) ->
-                    mapOf(
-                        "content" to payload["content"]?.toString().orEmpty(),
-                        "full_doc_id" to payload["full_doc_id"]?.toString().orEmpty(),
-                        "source_id" to payload["source_id"]?.toString().orEmpty(),
-                    )
-                },
+        val corpus =
+            CorpusCheckpoint(
+                checkpointRows(session.kv(unifiedSpiChunksNamespace).snapshot().entries),
+                checkpointRows(session.kv(unifiedSpiDocumentsNamespace).snapshot().entries),
+                checkpointRows(session.kv(unifiedSpiExtractionNamespace).snapshot().entries),
             )
-        }
-
-        val entityUpserts =
-            graphSnapshot.nodes.associate { node ->
-                computeMdHashId(node.id, prefix = "ent-") to
-                    mapOf(
-                        "content" to node.data["description"]?.toString().orEmpty(),
-                        "entity_name" to node.id,
-                        "source_id" to node.data["source_id"]?.toString().orEmpty(),
-                    )
-            }
-        if (entityUpserts.isNotEmpty()) {
-            entitiesVdb.upsert(entityUpserts)
-        }
-
-        val relationUpserts =
-            graphSnapshot.edges.associate { edge ->
-                val description = edge.data["description"]?.toString().orEmpty()
-                val keywords = edge.data["keywords"]?.toString().orEmpty()
-                computeMdHashId(edge.source + edge.target, prefix = "rel-") to
-                    mapOf(
-                        "src_id" to edge.source,
-                        "tgt_id" to edge.target,
-                        "content" to (description + keywords),
-                        "keywords" to keywords,
-                        "description" to description,
-                        "source_id" to edge.data["source_id"]?.toString().orEmpty(),
-                    )
-            }
-        if (relationUpserts.isNotEmpty()) {
-            relationshipsVdb.upsert(relationUpserts)
-        }
+        restoreLocalIndex(graphSnapshot, corpus)
     }
 
-    private suspend fun resetLocalStoragesWithoutSpi() {
-        runCatching { textChunks.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to reset text chunks storage" } }
-        runCatching { fullDocs.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to reset full docs storage" } }
-        runCatching { chunkEntityRelationGraph.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to reset graph storage" } }
-        runCatching { entitiesVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to reset entities vector storage" } }
-        runCatching { relationshipsVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to reset relation vector storage" } }
-        runCatching { chunksVdb.drop() }.onFailure { ex -> logger.warn(ex) { "Failed to reset chunks vector storage" } }
+    private suspend fun restoreLocalIndex(
+        graphSnapshot: GraphSnapshot,
+        corpus: CorpusCheckpoint?,
+    ) {
+        val entityRows =
+            graphSnapshot.nodes.associate { node -> computeMdHashId(node.id, prefix = "ent-") to entityVectorData(node.id, node.data) }
+        val relationshipRows =
+            graphSnapshot.edges.associate { edge ->
+                relationshipVectorId(edge.source, edge.target) to relationshipVectorData(edge.source, edge.target, edge.data)
+            }
+
+        suspend fun rebuildVectors(
+            current: BaseVectorStorage,
+            rows: Map<String, Map<String, Any?>>,
+        ): BaseVectorStorage {
+            val target = if (current is NanoVectorDBStorage) createVectorStorage(current.namespace) else current.also { it.drop() }
+            target.upsert(rows)
+            return target
+        }
+
+        val newEntities = rebuildVectors(entitiesVdb, entityRows)
+        val newRelationships = rebuildVectors(relationshipsVdb, relationshipRows)
+        val newChunks = corpus?.let { rebuildVectors(chunksVdb, it.chunks) } ?: chunksVdb
+        extracted.drop()
+        chunkEntityRelationGraph.drop()
+        graphSnapshot.nodes.forEach { node -> chunkEntityRelationGraph.upsertNode(node.id, node.data) }
+        graphSnapshot.edges.forEach { edge -> chunkEntityRelationGraph.upsertEdge(edge.source, edge.target, edge.data) }
+        if (corpus != null) {
+            textChunks.drop()
+            fullDocs.drop()
+            textChunks.upsert(corpus.chunks)
+            fullDocs.upsert(corpus.documents)
+        }
+        entitiesVdb = newEntities
+        relationshipsVdb = newRelationships
+        chunksVdb = newChunks
+        if (corpus != null) extracted.upsert(corpus.extraction)
     }
 
     private fun inspectGraphFromUnifiedSpi(): Map<String, Any?> {
@@ -1364,39 +1427,89 @@ class PathRAG(
 
     private suspend fun retrieveContextFromUnifiedSpi(
         query: String,
-        topK: Int,
-    ): List<String> {
-        val session = unifiedSpiSession ?: return emptyList()
-        val chunkSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
+        param: QueryParam,
+    ): String {
+        val session = unifiedSpiSession ?: return ""
+        val (snapshot, vectors, chunks) =
+            indexMutex.withLock {
+                ensureUnifiedSpiIndexInitialized()
+                val graph = session.graph(unifiedSpiGraphNamespace).snapshot()
+                val sources = session.kv(unifiedSpiChunksNamespace).snapshot()
+                if (graph.nodes.isEmpty() && graph.edges.isEmpty()) {
+                    return retrieveUngraphedContext(query, param, session, sources)
+                }
+                Triple(graph, session.vector(unifiedSpiVectorNamespace).snapshot().records, sources)
+            }
+        val graph = NetworkXStorage("query", emptyMap(), null)
+        for (node in snapshot.nodes) graph.upsertNode(node.id, node.data)
+        for (edge in snapshot.edges) graph.upsertEdge(edge.source, edge.target, edge.data)
+        val (low, high) = extractKeywords(llmModelFunc, query, globalConfig())
+        val embeddings = mutableMapOf<String, DoubleArray>()
+
+        suspend fun hits(
+            kind: String,
+            keywords: String,
+        ): List<Map<String, Any?>> {
+            if (keywords.isBlank()) return emptyList()
+            val candidates = vectors.filter { it.metadata["kind"] == kind }
+            if (candidates.isEmpty()) return emptyList()
+            val embedding = embeddings.getOrPut(keywords) { embeddingFunc(listOf(keywords)).first() }
+            return candidates
+                .filter { it.vector.size == embedding.size }
+                .map { cosineSimilarity(embedding, it.vector.toDoubleArray()) to it.metadata }
+                .sortedByDescending { it.first }
+                .take(param.topK.coerceAtLeast(1))
+                .map { it.second }
+        }
+        return renderGraphContext(param, graph, { hits("entity", low) }, { hits("relation", high) }) { ids ->
+            ids.map { id -> (chunks.entries[id] as? Map<*, *>)?.get("content")?.let { mapOf("content" to it) } }
+        }
+    }
+
+    private suspend fun retrieveUngraphedContext(
+        query: String,
+        param: QueryParam,
+        session: PersistenceSession,
+        chunkSnapshot: KvSnapshot,
+    ): String {
+        val topK = param.topK.coerceAtLeast(1)
         val lexicalCandidates =
             chunkSnapshot.entries.values
                 .mapNotNull { value ->
                     val row = value as? Map<*, *> ?: return@mapNotNull null
                     row["content"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
                 }
-        if (lexicalCandidates.isNotEmpty()) {
-            return lexicalCandidates
-                .map { candidate -> candidate to lexicalMatchScore(query, candidate) }
-                .sortedByDescending { it.second }
-                .take(topK.coerceAtLeast(1))
-                .map { it.first }
-        }
-
-        val queryEmbedding = embedTexts(listOf(query)).firstOrNull()?.toList() ?: return emptyList()
-        return try {
-            session
-                .vector(unifiedSpiVectorNamespace, dimensions = queryEmbedding.size, metric = "cosine")
-                .query(queryEmbedding, topK = topK.coerceAtLeast(1))
-                .mapNotNull { record ->
-                    record.metadata["content"]
-                        ?.toString()
-                        ?.trim()
-                        ?.takeIf { it.isNotBlank() }
+        val selected =
+            if (lexicalCandidates.isNotEmpty()) {
+                lexicalCandidates
+                    .map { candidate -> candidate to lexicalMatchScore(query, candidate) }
+                    .sortedByDescending { it.second }
+                    .take(topK)
+                    .map { it.first }
+            } else {
+                val queryEmbedding = embedTexts(listOf(query)).firstOrNull()?.toList() ?: return ""
+                try {
+                    session
+                        .vector(unifiedSpiVectorNamespace, dimensions = queryEmbedding.size, metric = "cosine")
+                        .query(queryEmbedding, topK = topK)
+                        .mapNotNull { record ->
+                            record.metadata["content"]
+                                ?.toString()
+                                ?.trim()
+                                ?.takeIf { it.isNotBlank() }
+                        }
+                } catch (ex: RuntimeException) {
+                    logger.warn(ex) { "Unified SPI vector retrieval failed for PathRAG." }
+                    emptyList()
                 }
-        } catch (ex: RuntimeException) {
-            logger.warn(ex) { "Unified SPI vector retrieval failed for PathRAG." }
-            emptyList()
-        }
+            }
+        return truncateTextByTokenSize(
+            selected.joinToString("\n\n"),
+            minOf(
+                param.maxTokenForTextUnit,
+                param.maxContextTokens ?: Int.MAX_VALUE,
+            ),
+        )
     }
 
     private suspend fun embedTexts(texts: List<String>): List<DoubleArray> {
@@ -1424,12 +1537,13 @@ class PathRAG(
     /**
      * Releases resources used by PathRAG by closing any underlying storage components.
      *
-     * Closes the configured storage components (fullDocs, textChunks, chunkEntityRelationGraph,
+     * Closes the configured storage components (fullDocs, extraction status, textChunks, chunkEntityRelationGraph,
      * entitiesVdb, relationshipsVdb, chunksVdb) when they implement `AutoCloseable`.
      */
     override fun close() {
         listOf(
             fullDocs,
+            extracted,
             textChunks,
             chunkEntityRelationGraph,
             entitiesVdb,

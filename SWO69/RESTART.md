@@ -1,13 +1,43 @@
-  ### 3. Recommended Action Before Running
+# SWO69 実験の再実行
 
-  Because E0 LightRAG ran before the fix and did not save its kg_snapshot inside the e0_lightrag_musique directory,
-  delete its per_question output so it regenerates its snapshot (takes ~7s):
+リポジトリ直下の `run_experiment_swo69.sh` は、各条件を Gradle の `execute` タスクで起動する。チェックアウト中の Kotlin ソースと依存関係を使用する。
 
-    # 1. Remove the old E0 LightRAG marker so its snapshot is regenerated
-    rm -f eval_results/swo69_20260819_043352/e0_lightrag_musique/per_question/lightrag.jsonl
+| 実験 | 条件 | 事例数 |
+| --- | --- | --- |
+| E0 | GraphRAG、LightRAG、PathRAG、HippoRAG、YoutuRAG × MuSiQue、Causal-Reasoning-QA、Webis | 15条件 × 30 |
+| E1 | 同じ5手法・3データセットで中・弱モデルを実行。強モデルは E0 と共通 | 追加30条件 × 30 |
+| E2 | MuSiQue の LightRAG で、E0 の各グラフから P0 と9種類の摂動を生成して再検索 | 10条件 × 30 |
 
-    # 2. Remove the premature DONE line from run.log (if running mode=all)
-    sed -i '/DONE mode=all/d' eval_results/swo69_20260819_043352/logs/run.log
+入力は `data/*_experiment/*balanced_30.jsonl`、正解アノテーションは `data/gold_annotations/` にある。埋め込みは全条件で `nomic-embed-text`。抽出モデルは強・中・弱の順に `qwen3.8:27b`、`gemma4:e4b`、`llama3.2:3b` を使う。E1 は保存済みの実行記録に合わせ、LightRAG では回答モデルを強モデルに固定し、ほかの4手法では抽出・回答の両方を切り替える。抽出モデルだけを変えた比較には LightRAG の結果を使う。
 
-    # 3. Launch continuation supervisor
-    bash SWO69/continue_swo69.sh run
+## モデルに接続せずに確認する
+
+次のコマンドは条件名、事例数、抽出モデル、回答モデルを表示する。
+
+```bash
+./run_experiment_swo69.sh all --plan
+```
+
+既に実行したフェーズは、保存したグラフと質問別の回答から評価をやり直せる。以下は E2 の例。実行時に `--limit` を指定した場合は、再集計時にも同じ件数を指定する。
+
+```bash
+./run_experiment_swo69.sh e2 --analysis-only --run-dir eval_results/swo69_rerun
+```
+
+## 推論を含む実験を実行する
+
+JDK 21 と Python 3.12 を使用する。分析用 Python 環境には `networkx pyarrow numpy scipy matplotlib` が必要。推論には上記4モデルを提供する Ollama が必要で、接続先は `OLLAMA_BASE_URL`（既定値 `http://127.0.0.1:11434`）で指定できる。
+
+```bash
+./run_experiment_swo69.sh all --run-dir eval_results/swo69_rerun
+```
+
+最初に動作を確認するには、別の出力先で各条件の先頭1件を実行する。
+
+```bash
+./run_experiment_swo69.sh all --limit 1 --run-dir eval_results/swo69_smoke_latest
+```
+
+中断後は同じコマンドで再開する。各条件の `completed.json` には実効設定、モデル名、事例 ID が入る。質問別の結果、グラフ、評価 CSV がそろった条件は推論を省略する。単独の `e2` 実行は必要な LightRAG の E0 を先に用意する。コードを更新して比較するときは新しい出力先を指定する。
+
+各条件の `per_question/`、`kg_quality/`、`discovery_metrics/` に質問別の結果を保存する。全条件の実行後、`e0_aggregate/analysis/` に5手法の比較、`lightrag_e0_e1/analysis/` に抽出モデルを変えた相関・回帰分析、`e2/analysis/` に摂動条件の比較を出力する。

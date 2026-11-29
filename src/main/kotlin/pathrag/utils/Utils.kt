@@ -52,7 +52,7 @@ data class EmbeddingFunc(
      *
      * @param inputs The list of input strings to embed; result order corresponds to this list.
      * @return A list of `DoubleArray` where each array is the embedding vector for the corresponding input.
-     * @throws IllegalStateException If any returned embedding does not have length equal to `embeddingDim`.
+     * @throws IllegalStateException If the number or dimensions of returned embeddings differ from the request.
      */
     suspend operator fun invoke(inputs: List<String>): List<DoubleArray> {
         val exec: suspend () -> List<DoubleArray> = { func(inputs) }
@@ -63,6 +63,7 @@ data class EmbeddingFunc(
             } else {
                 lock.withPermit { exec() }
             }
+        check(vectors.size == inputs.size) { "Expected ${inputs.size} embeddings, received ${vectors.size}" }
         vectors.forEachIndexed { idx, vec ->
             if (vec.size != embeddingDim) {
                 val message = "Embedding dimension mismatch at index $idx: expected $embeddingDim, got ${vec.size}"
@@ -360,6 +361,7 @@ class ResponseCache(
         return null
     }
 
+    @Synchronized
     private fun persist() {
         val path = cachePath ?: return
         val payload =
@@ -489,3 +491,45 @@ private data class Quadruple<A, B, C, D>(
     val third: C,
     val fourth: D,
 )
+
+internal fun entityVectorData(
+    name: String,
+    data: Map<String, Any?>,
+): Map<String, String> =
+    mapOf(
+        "entity_name" to name,
+        "content" to (name + data["description"]?.toString().orEmpty()),
+        "source_id" to data["source_id"]?.toString().orEmpty(),
+    )
+
+internal fun relationshipVectorData(
+    source: String,
+    target: String,
+    data: Map<String, Any?>,
+): Map<String, String> {
+    val description = data["description"]?.toString().orEmpty()
+    val keywords = data["keywords"]?.toString().orEmpty()
+    return mapOf(
+        "src_id" to source,
+        "tgt_id" to target,
+        "content" to (keywords + source + target + description),
+        "description" to description,
+        "keywords" to keywords,
+        "source_id" to data["source_id"]?.toString().orEmpty(),
+    )
+}
+
+/** Unambiguous ID for an ordered relationship. */
+internal fun relationshipVectorId(
+    source: String,
+    target: String,
+): String = computeMdHashId("${source.length}:$source$target", prefix = "rel-v2-")
+
+internal fun legacyRelationshipVectorIds(
+    source: String,
+    target: String,
+): List<String> =
+    listOf(
+        computeMdHashId(source + target, prefix = "rel-"),
+        computeMdHashId("${source.length}:$source$target", prefix = "rel-"),
+    )

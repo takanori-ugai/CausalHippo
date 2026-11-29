@@ -12,6 +12,10 @@ You are a causal reasoning assistant. Answer the following question using:
 
 Ensure your answer reflects the causal mechanisms described in the context.
 
+@if(pathSummaries != null && !pathSummaries.isEmpty())
+Causal overview: ${pathSummaries.get(0)}
+@endif
+
 @if(causalPaths != null && !causalPaths.isEmpty())
 Relevant causal relationships:
 @for(int i = 0; i < causalPaths.size(); i++)
@@ -26,10 +30,4 @@ Context passages:
 
 Question: ${query}
 
-Final answer requirements:
-- Return only the shortest possible answer span.
-- Prefer a single entity/date/number/phrase copied from context.
-- No explanation, no full sentence, no labels, no alternatives.
-- If multiple forms exist, choose the minimal canonical form.
-
-Final answer:
+Answer (explain the causal relationships that lead to your conclusion):

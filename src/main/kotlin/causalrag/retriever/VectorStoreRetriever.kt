@@ -13,9 +13,12 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import shared.rag.publishSnapshotFiles
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.UUID
 
 private val logger = KotlinLogging.logger {}
 private const val DEFAULT_LOCAL_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
@@ -66,6 +69,17 @@ class VectorStoreRetriever(
                 SimpleHashEmbedding(expectedVectorDimension ?: DEFAULT_HASH_DIMENSION)
             }
         }
+    private val embeddingProvider =
+        when {
+            embeddingModelOverride != null -> embeddingModelOverride.javaClass.name
+            !embeddingApiKey.isNullOrBlank() -> "openai"
+            else -> SimpleHashEmbedding.PROVIDER
+        }
+    internal val embeddingIdentity = "$embeddingProvider:$resolvedEmbeddingModel"
+
+    internal fun isLegacyHashIdentity(identity: Any?): Boolean =
+        embeddingProvider == SimpleHashEmbedding.PROVIDER && identity == "hash:$resolvedEmbeddingModel"
+
     private val vectors = mutableListOf<DoubleArray>()
     private val passages = mutableListOf<String>()
     private val metadata = mutableListOf<Map<String, Any>>()
@@ -114,20 +128,10 @@ class VectorStoreRetriever(
                     metadata
                 }
             }
-        val normalizedIds =
-            when {
-                ids == null -> {
-                    texts.indices.map { it.toString() }
-                }
-
-                ids.size != texts.size -> {
-                    logger.warn { "IDs length (${ids.size}) doesn't match texts (${texts.size})" }
-                    texts.indices.map { it.toString() }
-                }
-
-                else -> {
-                    ids
-                }
+        val explicitIds = ids?.takeIf { it.size == texts.size }
+        val rows =
+            normalizedMetadata.mapIndexed { index, row ->
+                row + ("id" to (explicitIds?.get(index) ?: row["id"]?.toString() ?: index.toString()))
             }
 
         if (!storeOriginal) {
@@ -136,23 +140,58 @@ class VectorStoreRetriever(
                     "retaining passages to keep hits aligned with vectors."
             }
         }
-        passages.clear()
-        passages.addAll(texts)
-        this.metadata.clear()
-        this.metadata.addAll(normalizedMetadata)
-
-        vectors.clear()
-        for (i in texts.indices step batchSize) {
-            val batch = texts.subList(i, minOf(i + batchSize, texts.size))
-            val batchVectors = encoder.encodeAll(batch)
-            vectors.addAll(batchVectors)
-        }
+        restoreState(IndexState(texts, rows, embed(texts)))
 
         if (cacheDir != null) {
-            cacheVectors(cacheDir, normalizedIds, normalizedMetadata)
+            cacheVectors(cacheDir)
         }
 
         logger.info { "Indexed ${texts.size} passages" }
+    }
+
+    internal data class IndexState(
+        val passages: List<String>,
+        val metadata: List<Map<String, Any>>,
+        val vectors: List<DoubleArray>,
+    )
+
+    internal fun snapshotState(): IndexState = IndexState(passages.toList(), metadata.toList(), vectors.toList())
+
+    internal fun restoreState(state: IndexState) {
+        val dimension = expectedVectorDimension ?: state.vectors.firstOrNull()?.size
+        require(state.vectors.size == state.passages.size && state.metadata.size == state.passages.size)
+        require(state.vectors.all { it.isNotEmpty() && it.size == dimension && it.all(Double::isFinite) }) {
+            "Invalid passage embeddings in restored index"
+        }
+        clearIndex()
+        passages.addAll(state.passages)
+        metadata.addAll(state.metadata)
+        vectors.addAll(state.vectors)
+    }
+
+    internal fun appendCorpus(texts: List<String>) {
+        val newVectors = embed(texts)
+        val start = passages.size
+        passages.addAll(texts)
+        vectors.addAll(newVectors)
+        metadata.addAll(
+            texts.indices.map { offset ->
+                mapOf("id" to UUID.randomUUID().toString(), "position" to start + offset)
+            },
+        )
+    }
+
+    private fun embed(texts: List<String>): List<DoubleArray> {
+        val model = checkNotNull(encoder)
+        val encoded =
+            texts.chunked(batchSize).flatMap { batch ->
+                model.encodeAll(batch).also { check(it.size == batch.size) { "Embedding batch size mismatch" } }
+            }
+        val dimension = expectedVectorDimension ?: encoded.firstOrNull()?.size
+        check(encoded.all { it.isNotEmpty() && it.size == dimension && it.all(Double::isFinite) }) {
+            "Invalid passage embeddings"
+        }
+        return encoded
     }
 
     /**
@@ -266,13 +305,8 @@ class VectorStoreRetriever(
         return output
     }
 
-    private fun cacheVectors(
-        dir: String,
-        ids: List<String>,
-        metadata: List<Map<String, Any>>,
-    ): Boolean =
+    private fun cacheVectors(dir: String): Boolean =
         try {
-            Files.createDirectories(Path.of(dir))
             val json = Json { prettyPrint = true }
             val vectorsJson =
                 buildJsonArray {
@@ -282,15 +316,20 @@ class VectorStoreRetriever(
                 }
             val metaJson =
                 buildJsonObject {
-                    put("ids", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+                    putJsonArray("ids") {
+                        metadata.forEachIndexed { index, row -> add(JsonPrimitive(row["id"]?.toString() ?: index.toString())) }
+                    }
                     put("metadata", buildJsonArray { metadata.forEach { add(mapToJson(it)) } })
                     put("passages", buildJsonArray { passages.forEach { add(JsonPrimitive(it)) } })
                     put("backend", JsonPrimitive(backend))
                     put("embedding_model", JsonPrimitive(resolvedEmbeddingModel))
+                    put("embedding_provider", JsonPrimitive(embeddingProvider))
                     put("vector_dimension", JsonPrimitive(vectors.firstOrNull()?.size ?: 0))
                 }
-            Files.writeString(Path.of(dir, "vectors.json"), json.encodeToString(JsonElement.serializer(), vectorsJson))
-            Files.writeString(Path.of(dir, "metadata.json"), json.encodeToString(JsonElement.serializer(), metaJson))
+            publishSnapshotFiles(Path.of(dir), listOf("vectors.json", "metadata.json")) { staging ->
+                Files.writeString(staging.resolve("vectors.json"), json.encodeToString(JsonElement.serializer(), vectorsJson))
+                Files.writeString(staging.resolve("metadata.json"), json.encodeToString(JsonElement.serializer(), metaJson))
+            }
             logger.info { "Cached vectors to $dir" }
             true
         } catch (ex: IOException) {
@@ -319,62 +358,54 @@ class VectorStoreRetriever(
             val vectorsJson = json.parseToJsonElement(Files.readString(vectorsPath)) as? JsonArray
             val metaJson = json.parseToJsonElement(Files.readString(metaPath)) as? JsonObject
             if (vectorsJson == null || metaJson == null) return false
-            clearIndex()
-            for (vecElement in vectorsJson) {
-                if (vecElement is JsonArray) {
-                    vectors.add(
-                        vecElement
-                            .mapNotNull { (it as? JsonPrimitive)?.content?.toDoubleOrNull() }
-                            .toDoubleArray(),
-                    )
-                }
-            }
-            val passagesJson = metaJson["passages"] as? JsonArray ?: JsonArray(emptyList())
-            for (p in passagesJson) {
-                passages.add((p as? JsonPrimitive)?.content.orEmpty())
-            }
-            val metaArray = metaJson["metadata"] as? JsonArray ?: JsonArray(emptyList())
-            for (m in metaArray) {
-                if (m is JsonObject) {
-                    metadata.add(jsonObjectToMap(m))
-                }
-            }
-            val vectorSizes = vectors.map { it.size }.toSet()
-            if (vectorSizes.size > 1) {
-                logger.error { "Cached index is inconsistent: vectors contain multiple dimensions $vectorSizes" }
-                clearIndex()
+            val cachedModel = (metaJson["embedding_model"] as? JsonPrimitive)?.content
+            if (cachedModel != null && cachedModel != resolvedEmbeddingModel) {
+                logger.error { "Cached embedding model $cachedModel does not match $resolvedEmbeddingModel" }
                 return false
             }
-            val actualVectorDimension = vectorSizes.firstOrNull() ?: 0
-            val cachedVectorDimension = (metaJson["vector_dimension"] as? JsonPrimitive)?.content?.toIntOrNull()
-            if (cachedVectorDimension != null && cachedVectorDimension != actualVectorDimension) {
-                logger.error {
-                    "Cached index is inconsistent: metadata dimension=$cachedVectorDimension, actual=$actualVectorDimension"
+            val cachedProvider = (metaJson["embedding_provider"] as? JsonPrimitive)?.content
+            val legacyHash = encoder is SimpleHashEmbedding && (cachedProvider == null || cachedProvider == "hash")
+            if (cachedProvider != null && cachedProvider != embeddingProvider && !legacyHash) return false
+
+            val loadedVectors =
+                vectorsJson.map { row ->
+                    (row as JsonArray).map { (it as JsonPrimitive).content.toDouble() }.toDoubleArray()
                 }
-                clearIndex()
+            val loadedPassages =
+                (metaJson["passages"] as? JsonArray).orEmpty().map { (it as JsonPrimitive).content }
+            val actualDimension = loadedVectors.firstOrNull()?.size ?: 0
+            val cachedDimension = (metaJson["vector_dimension"] as? JsonPrimitive)?.content?.toIntOrNull()
+            if (loadedVectors.size != loadedPassages.size ||
+                loadedVectors.any { it.isEmpty() || it.size != actualDimension || !it.all(Double::isFinite) } ||
+                (cachedDimension != null && cachedDimension != actualDimension) ||
+                (loadedVectors.isNotEmpty() && expectedVectorDimension != null && actualDimension != expectedVectorDimension)
+            ) {
+                logger.error { "Cached vector index has inconsistent passages or dimensions" }
                 return false
             }
-            if (passages.size != vectors.size) {
-                logger.error { "Cached index is inconsistent: vectors=${vectors.size}, passages=${passages.size}" }
-                clearIndex()
-                return false
-            }
-            if (expectedVectorDimension != null && actualVectorDimension != expectedVectorDimension) {
-                logger.error {
-                    "Cached index dimension ($actualVectorDimension) does not match retriever expectation ($expectedVectorDimension)"
+            val metadataRows = metaJson["metadata"] as? JsonArray
+            val ids = metaJson["ids"] as? JsonArray
+            val loadedMetadata =
+                loadedPassages.indices.map { position ->
+                    val row = (metadataRows?.getOrNull(position) as? JsonObject)?.let(::jsonObjectToMap).orEmpty()
+                    val id = (ids?.getOrNull(position) as? JsonPrimitive)?.content ?: position.toString()
+                    val restoredId = if (id == position.toString()) row["id"]?.toString() ?: id else id
+                    mapOf("position" to position) + row + ("id" to restoredId)
                 }
-                clearIndex()
-                return false
-            }
+            val compatibleVectors =
+                if (legacyHash) {
+                    loadedVectors.mapIndexed { i, vector -> encoder.upgradeLegacyVector(loadedPassages[i], vector) }
+                } else {
+                    loadedVectors
+                }
+            restoreState(IndexState(loadedPassages, loadedMetadata, compatibleVectors))
             logger.info { "Loaded ${vectors.size} vectors from cache" }
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Error loading cached vectors" }
-            clearIndex()
             false
         } catch (ex: RuntimeException) {
             logger.error(ex) { "Error loading cached vectors" }
-            clearIndex()
             false
         }
     }
@@ -387,13 +418,7 @@ class VectorStoreRetriever(
      */
     fun saveIndex(dir: String): Boolean =
         try {
-            if (vectors.isEmpty() || passages.isEmpty()) {
-                logger.warn { "No vectors to save" }
-                false
-            } else {
-                val ids = passages.indices.map { it.toString() }
-                cacheVectors(dir, ids, metadata)
-            }
+            cacheVectors(dir)
         } catch (ex: IOException) {
             logger.error(ex) { "Error saving index" }
             false
@@ -470,7 +495,7 @@ class VectorStoreRetriever(
         for ((k, v) in obj) {
             when (v) {
                 is JsonPrimitive -> {
-                    result[k] = v.content.toBooleanStrictOrNull() ?: v.content.toDoubleOrNull() ?: v.content
+                    result[k] = if (v.isString) v.content else v.content.toBooleanStrictOrNull() ?: v.content.toDoubleOrNull() ?: v.content
                 }
 
                 else -> {

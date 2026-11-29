@@ -71,7 +71,7 @@ class GraphRagUnifiedAdapter(
         GraphQueryParam(
             mode = mode,
             responseType = query.stringExtra("responseType", DEFAULT_RESPONSE_TYPE) ?: DEFAULT_RESPONSE_TYPE,
-            streaming = query.streaming,
+            streaming = query.streaming && !(query.includeFollowUps && (mode == "local" || mode == "global")),
             topK = query.coercedTopK(),
             maxContextTokens = query.intExtra("maxContextTokens", query.maxContextTokens ?: 12000),
             topKEntities = query.intExtra("topKEntities", 5),
@@ -82,6 +82,7 @@ class GraphRagUnifiedAdapter(
             maxIterations = query.intExtra("maxIterations", 3),
             chatModelName = query.stringExtra("chatModelName"),
             embeddingModelName = query.stringExtra("embeddingModelName"),
+            includeAnswer = query.includeAnswer || query.includeFollowUps,
         )
 
     private fun modeFor(mode: UnifiedMode): String =
@@ -120,8 +121,9 @@ class GraphRagUnifiedAdapter(
 
         val references =
             if (query.includeReferences) {
-                contextRecords.entries.flatMap { (group, rows) ->
-                    rows.mapIndexed { index, row ->
+                contextRecords.entries.filterNot { it.key == "actions" }.flatMap { (group, rows) ->
+                    rows.mapIndexedNotNull { index, row ->
+                        if (row["in_context"].equals("false", ignoreCase = true)) return@mapIndexedNotNull null
                         val snippet = row["content"] ?: row["text"] ?: row["description"] ?: row.toString()
                         ReferenceItem(
                             id = "$group:$index",

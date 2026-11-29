@@ -53,9 +53,31 @@ class TestReranker {
     @BeforeTest
     fun setUp() {
         mockRetriever = mockk()
-        every { mockRetriever.retrievePathNodes(any(), any(), any(), any()) } returns testNodes
+        every { mockRetriever.retrievePathNodeLabels(any()) } returns testNodes
         every { mockRetriever.retrievePaths(any(), any(), any(), any()) } returns testPaths
         reranker = CausalPathReranker(mockRetriever)
+    }
+
+    @Test
+    fun explanationReportsOnlyMatchableLabelsAndFullyMentionedPairs() {
+        val nodes = listOf("rainfall", "flooding", "erosion", "UV", "🌧🌧")
+        every { mockRetriever.retrievePathNodeLabels("query") } returns nodes
+        every { mockRetriever.retrievePaths("query", any(), any(), any()) } returns
+            listOf(listOf("UV", "rainfall", "flooding", "erosion"), listOf("rainfall", "🌧🌧"))
+        val explanation = reranker.getExplanation("query", "Rainfall and FLOODING under UV and 🌧🌧.", null)
+        assertEquals(
+            listOf(
+                "Causal ranking explanation for passage:",
+                "",
+                "Matched concepts (2/5):",
+                "- rainfall",
+                "- flooding",
+                "",
+                "Preserved causal relationships:",
+                "- rainfall -> flooding",
+            ),
+            explanation.lines(),
+        )
     }
 
     /**
@@ -143,6 +165,19 @@ class TestReranker {
         assertTrue(ranked.first().first.contains("climate change leads to rising sea levels", ignoreCase = true))
     }
 
+    @Test
+    fun shortNodesAndPairsRetainTheirWeightInTheDenominators() {
+        every { mockRetriever.retrievePathNodeLabels(any()) } returns listOf("rain", "flood", "x", "🌧🌧")
+        every { mockRetriever.retrievePaths(any(), any(), any(), any()) } returns
+            listOf(listOf("rain", "flood", "x"), listOf("x", "🌧🌧"))
+        val docs = listOf("rain then flood", "flood before rain", "semantic only", "🌧🌧")
+        val scores = reranker.rerank("rain", docs, listOf(emptyMap(), emptyMap(), mapOf("score" to 1))).toMap()
+        assertEquals(1.0, scores.getValue(docs[0]))
+        assertEquals(0.6, scores.getValue(docs[1]), 1e-9)
+        assertEquals(0.4, scores.getValue(docs[2]), 1e-9)
+        assertEquals(0.0, scores.getValue(docs[3]))
+    }
+
     /**
      * Verifies that custom weights still favor passages preserving the full chain.
      */
@@ -193,7 +228,7 @@ class TestReranker {
         bm25Retriever.indexCorpus(testDocs)
 
         every { vectorRetriever.searchWithScores(any(), any()) } returns emptyList()
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns emptyList()
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns emptyList()
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns emptyList()
 
         val retriever =
@@ -227,7 +262,7 @@ class TestReranker {
                 neutralPassage to 0.95,
                 causalPassage to 0.35,
             )
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns listOf("a", "b")
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns listOf("a", "b")
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns
             listOf(
                 listOf("a", "b"),
@@ -277,7 +312,7 @@ class TestReranker {
                 neutralPassage to 0.95,
                 causalPassage to 0.35,
             )
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns listOf("a", "b")
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns listOf("a", "b")
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns listOf(listOf("a", "b"))
 
         val retriever =
@@ -315,7 +350,7 @@ class TestReranker {
                 docA to 0.90,
                 docB to 0.70,
             )
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns emptyList()
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns emptyList()
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns emptyList()
 
         val retriever =
@@ -338,5 +373,21 @@ class TestReranker {
         val diagnostics = details["weight_diagnostics"] as Map<*, *>
         assertTrue(semanticWeight > causalWeight)
         assertEquals("enabled", diagnostics["confidence_switch"])
+    }
+
+    @Test
+    fun testHybridCacheRespectsRequestedTopK() {
+        val semanticRetriever = mockk<SemanticRetriever>()
+        val graphRetriever = mockk<CausalPathRetriever>(relaxed = true)
+        val ranked = (1..10).map { "evidence $it" to (1.0 / it) }
+        every { semanticRetriever.searchWithScores(any(), any()) } answers { ranked.take(secondArg()) }
+        val retriever = HybridRetriever(semanticRetriever, graphRetriever, rerankingFactor = 1)
+
+        assertEquals(1, retriever.retrieve("evidence", topK = 1).size)
+        assertEquals(5, retriever.retrieve("evidence", topK = 5).size)
+        assertTrue(retriever.getExplanation("evidence", "evidence 4").contains("Semantic relevance score"))
+        assertTrue(retriever.getExplanation("another query", "evidence 4").contains("No detailed scoring information"))
+        retriever.clearCache()
+        assertTrue(retriever.getExplanation("evidence", "evidence 4").contains("No detailed scoring information"))
     }
 }

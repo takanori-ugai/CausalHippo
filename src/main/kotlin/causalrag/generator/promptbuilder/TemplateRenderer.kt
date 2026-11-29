@@ -37,7 +37,7 @@ class TemplateRenderer {
         context: Context,
     ): String {
         val result = StringBuilder()
-        renderSection(template, 0, context, mutableMapOf(), result)
+        renderSection(template, 0, context, emptyMap(), result)
         return result.toString()
     }
 
@@ -45,7 +45,7 @@ class TemplateRenderer {
         template: String,
         startIndex: Int,
         context: Context,
-        locals: MutableMap<String, Any>,
+        locals: Map<String, Any>,
         output: StringBuilder,
     ): Int {
         var index = startIndex
@@ -101,15 +101,15 @@ class TemplateRenderer {
                             val varName = parts[0].trim()
                             val listName = parts[1].trim()
                             val list = evalList(listName, context, locals)
-                            val innerTemplate = StringBuilder()
-                            index = renderSection(template, end + 2, context, locals, innerTemplate)
-                            for (i in list.indices) {
-                                locals[varName] = list[i]
-                                locals["loop.index"] = i + 1
-                                output.append(renderRaw(innerTemplate.toString(), context, locals))
+                            val bodyStart = end + 2
+                            if (list.isEmpty()) {
+                                index = renderSection(template, bodyStart, context, locals, StringBuilder())
+                            } else {
+                                for ((i, value) in list.withIndex()) {
+                                    val bindings = locals + mapOf(varName to value, "loop.index" to i + 1)
+                                    index = renderSection(template, bodyStart, context, bindings, output)
+                                }
                             }
-                            locals.remove(varName)
-                            locals.remove("loop.index")
                         } else {
                             index = end + 2
                         }
@@ -127,16 +127,6 @@ class TemplateRenderer {
             }
         }
         return index
-    }
-
-    private fun renderRaw(
-        template: String,
-        context: Context,
-        locals: MutableMap<String, Any>,
-    ): String {
-        val result = StringBuilder()
-        renderSection(template, 0, context, locals, result)
-        return result.toString()
     }
 
     private fun evalList(

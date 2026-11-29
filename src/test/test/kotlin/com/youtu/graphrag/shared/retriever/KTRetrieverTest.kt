@@ -818,7 +818,7 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `buildIndices ingests npz embedding caches`() {
+    fun `buildIndices rebuilds untagged legacy vectors under the hash model`() {
         val root = Files.createTempDirectory("youtu-graphrag-retriever-npz-cache-load-test")
         val config = createTestConfig(root)
         val datasetName = "npz_cache_load_ds"
@@ -881,8 +881,10 @@ class KTRetrieverTest {
                 .path(0)
                 .asDouble()
 
-        assertEquals(1.0, tripleFirst)
-        assertEquals(1.0, chunkFirst)
+        assertTrue(tripleCacheTree.path("modelTag").asText().startsWith("hash:"))
+        assertTrue(chunkCacheTree.path("modelTag").asText().startsWith("hash:"))
+        assertTrue(tripleFirst != 1.0)
+        assertTrue(chunkFirst != 1.0)
         assertTrue(cacheRoot.resolve("triple_embedding_cache.npz").exists())
         assertTrue(cacheRoot.resolve("chunk_embedding_cache.npz").exists())
     }
@@ -1192,6 +1194,26 @@ class KTRetrieverTest {
                 topK = -1,
             )
         }
+    }
+
+    @Test
+    fun `excluded relations do not consume the top K quota`() {
+        val root = Files.createTempDirectory("youtu-topk-eligible")
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("retrieval" to mapOf("strategy" to mapOf("enabled" to listOf("lexical_triple")))))
+        val graph = root.resolve("output/graphs/sample_new.json")
+        writeGraph(
+            graph,
+            listOf(
+                relationship("Alpha", "entity", "represented_by", "Beta", "entity", "c1"),
+                relationship("Alpha", "entity", "links_to", "Gamma", "entity", "c2"),
+            ),
+        )
+        val retriever = createRetriever("sample", config, graph.toString(), root, topK = 1)
+        val (results, _) = retriever.processRetrievalResults("Alpha represented_by Beta")
+        val triples = results["triples"] as List<*>
+        assertEquals(1, triples.size)
+        assertTrue(triples.single().toString().contains("links_to"))
     }
 
     private fun createRetriever(

@@ -1,13 +1,22 @@
 package lightrag.core
 
 import dev.langchain4j.model.embedding.EmbeddingModel
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import lightrag.operate.relationKey
 import lightrag.services.IngestionService
+import lightrag.services.LightIndexCheckpoint
 import lightrag.services.QueryService
 import lightrag.services.StorageManager
+import lightrag.services.replaceRows
+import lightrag.services.snapshotRows
 import lightrag.utils.computeMd5
+import lightrag.utils.writeStorageFileAtomically
 import shared.rag.CommonRag
 import shared.rag.spi.persistence.GraphEdgeRecord
 import shared.rag.spi.persistence.GraphNodeRecord
@@ -16,9 +25,11 @@ import shared.rag.spi.persistence.KvSnapshot
 import shared.rag.spi.persistence.PersistenceSession
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
+import shared.rag.spi.persistence.saveSpiCheckpoint
 import tools.jackson.core.type.TypeReference
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.io.File
+import java.nio.file.Files
 import java.time.Instant
 
 private val logger =
@@ -77,6 +88,10 @@ data class QueryParam(
     val enableRerank: Boolean = true,
     @SerialName("include_references")
     val includeReferences: Boolean = false,
+    @SerialName("system_prompt")
+    val systemPrompt: String? = null,
+    @SerialName("disable_user_prompt_prefix")
+    val disableUserPromptPrefix: Boolean = false,
 )
 
 class LightRAG(
@@ -89,6 +104,7 @@ class LightRAG(
     private val persistenceNamespacePrefix: String = "lightrag",
 ) : CommonRag<QueryParam, QueryResult?> {
     private val objectMapper = jacksonObjectMapper()
+    private val indexMutex = Mutex()
 
     private val unifiedSpiSession = persistenceSession
     private val unifiedSpiEnabled = useUnifiedSpiForRetrievalAndIndex && unifiedSpiSession != null
@@ -96,8 +112,29 @@ class LightRAG(
     private val unifiedSpiGraphNamespace = "${unifiedSpiNamespacePrefix}_graph"
     private val unifiedSpiVectorNamespace = "${unifiedSpiNamespacePrefix}_vector"
     private val unifiedSpiChunksNamespace = "${unifiedSpiNamespacePrefix}_chunks"
+    private val unifiedSpiDocumentsNamespace = "${unifiedSpiNamespacePrefix}_documents"
+    private val unifiedSpiStatusesNamespace = "${unifiedSpiNamespacePrefix}_statuses"
     private val unifiedSpiMetadataNamespace = "${unifiedSpiNamespacePrefix}_metadata"
     private var unifiedSpiInitialized = false
+    private var unifiedSpiPublicationPending = false
+
+    private data class PublishedIndex(
+        val graph: GraphSnapshot,
+        val chunks: KvSnapshot,
+        val vectors: VectorSnapshot,
+    )
+
+    private fun PublishedIndex.hasCompleteChunkIndex(): Boolean {
+        val ids =
+            vectors.records
+                .asSequence()
+                .filter { it.metadata["kind"] == "chunk" }
+                .mapNotNull { it.metadata["chunk_id"] as? String }
+                .toHashSet()
+        return ids.isNotEmpty() && ids.containsAll(chunks.entries.keys)
+    }
+
+    private var publishedReadView: Pair<PublishedIndex, StorageManager>? = null
 
     init {
         if (unifiedSpiEnabled) {
@@ -114,7 +151,10 @@ class LightRAG(
     suspend fun insert(
         input: String,
         fileSource: String? = null,
-    ): String = ingestionService.insert(input, fileSource)
+    ): String =
+        indexMutex.withLock {
+            ingestionService.insert(input, fileSource).also { publishUnifiedIndex() }
+        }
 
     /**
      * Inserts multiple documents.
@@ -125,7 +165,10 @@ class LightRAG(
     suspend fun insert(
         input: List<String>,
         fileSources: List<String>? = null,
-    ): String = ingestionService.insert(input, fileSources)
+    ): String =
+        indexMutex.withLock {
+            ingestionService.insert(input, fileSources).also { publishUnifiedIndex() }
+        }
 
     override fun upsert(data: String) = runBlocking { aupsert(data) }
 
@@ -138,10 +181,6 @@ class LightRAG(
             return
         }
         insert(doc)
-        if (unifiedSpiEnabled) {
-            syncUnifiedSpiFromLocal()
-            unifiedSpiInitialized = true
-        }
     }
 
     override suspend fun aupsert(data: Collection<String>) {
@@ -154,20 +193,23 @@ class LightRAG(
             return
         }
         insert(docs)
-        if (unifiedSpiEnabled) {
-            syncUnifiedSpiFromLocal()
-            unifiedSpiInitialized = true
-        }
     }
 
     /**
      * Rebuilds the derived storage if it is empty.
      */
-    suspend fun rebuildDerivedStorageIfEmpty() {
-        ingestionService.rebuildDerivedStorageIfEmpty()
+    suspend fun rebuildDerivedStorageIfEmpty() =
+        indexMutex.withLock {
+            ingestionService.rebuildDerivedStorageIfEmpty()
+            publishUnifiedIndex()
+        }
+
+    private suspend fun publishUnifiedIndex() {
         if (unifiedSpiEnabled) {
+            unifiedSpiPublicationPending = true
             syncUnifiedSpiFromLocal()
             unifiedSpiInitialized = true
+            unifiedSpiPublicationPending = false
         }
     }
 
@@ -185,62 +227,95 @@ class LightRAG(
     override suspend fun aquery(
         query: String,
         param: QueryParam,
-    ): QueryResult? {
-        if (unifiedSpiEnabled) {
-            ensureUnifiedSpiIndexInitializedInternal()
-            if (param.onlyNeedContext) {
-                val contextItems = retrieveContextFromUnifiedSpi(query, param.chunkTopK.coerceAtLeast(1))
-                return QueryResult(
-                    content = contextItems.joinToString(separator = "\n\n"),
-                    rawData = mapOf("data" to mapOf("context" to contextItems)),
-                )
+    ): QueryResult? =
+        indexMutex.withLock {
+            if (unifiedSpiEnabled && param.mode in setOf("local", "global", "hybrid", "mix", "naive")) {
+                ensureUnifiedSpiIndexInitializedInternal()
+                val session = checkNotNull(unifiedSpiSession)
+                val graph = session.graph(unifiedSpiGraphNamespace).snapshot()
+                val index =
+                    PublishedIndex(
+                        graph,
+                        session.kv(unifiedSpiChunksNamespace).snapshot(),
+                        session.vector(unifiedSpiVectorNamespace).snapshot(),
+                    )
+                val hasGraph = graph.nodes.isNotEmpty() || graph.edges.isNotEmpty()
+                val publishedGraph = hasGraph || session.kv(unifiedSpiMetadataNamespace).get("nodeCount") != null
+                if ((param.mode != "naive" && publishedGraph) || (param.mode in setOf("mix", "naive") && index.hasCompleteChunkIndex())) {
+                    val stores =
+                        publishedReadView?.takeIf { it.first == index }?.second ?: run {
+                            val view =
+                                StorageManager(
+                                    ".",
+                                    storageManager.chunksVdb.embeddingFunc,
+                                    addonConfig = AddonConfig(cosineBetterThreshold = storageManager.entitiesVdb.cosineBetterThanThreshold),
+                                    globalConfig = storageManager.chunksVdb.globalConfig,
+                                )
+                            populatePublishedIndex(view, index.graph, index.chunks, index.vectors)
+                            publishedReadView = index to view
+                            view
+                        }
+                    return@withLock queryService.queryPublishedIndex(stores, query, param)
+                }
+                // Older SPI checkpoints may contain only chunk text. Use the same evidence for
+                // previews and answers when graph or chunk-vector retrieval is unavailable.
+                val candidates = retrieveContextFromUnifiedSpi(query, maxOf(param.topK, param.chunkTopK, 1), index.chunks)
+                return@withLock queryService.queryChunks(query, param, candidates = candidates)
             }
+            queryService.query(query, param)
         }
-        return queryService.query(query, param)
-    }
 
     override fun drop() = runBlocking { adrop() }
 
     override suspend fun adrop() {
-        storageManager.drop()
-        if (unifiedSpiEnabled) {
-            clearUnifiedSpiState()
-            unifiedSpiInitialized = true
-        }
+        dropStorage()
     }
+
+    internal suspend fun dropStorage(): Map<String, Map<String, String>> =
+        indexMutex.withLock {
+            storageManager.drop().also {
+                storageManager.graphOnlyImport = false
+                if (unifiedSpiEnabled) {
+                    clearUnifiedSpiState()
+                    unifiedSpiInitialized = true
+                    unifiedSpiPublicationPending = false
+                }
+            }
+        }
 
     override fun inspectGraph(): Map<String, Any?> = runBlocking { ainspectGraph() }
 
     override suspend fun ainspectGraph(): Map<String, Any?> =
-        if (unifiedSpiEnabled) {
-            inspectGraphFromUnifiedSpi()
-        } else {
-            inspectGraphFromLocal()
+        indexMutex.withLock {
+            if (unifiedSpiEnabled) {
+                ensureUnifiedSpiIndexInitializedInternal()
+                inspectGraphFromUnifiedSpi()
+            } else {
+                inspectGraphFromLocal()
+            }
         }
 
     override fun saveGraph(path: String) = runBlocking { asaveGraph(path) }
 
     @Suppress("TooGenericExceptionCaught")
-    override suspend fun asaveGraph(path: String) {
-        require(path.isNotBlank()) { "path must not be blank" }
-        if (unifiedSpiEnabled) {
-            saveUnifiedSpiCheckpoint(path)
-            return
+    override suspend fun asaveGraph(path: String) =
+        indexMutex.withLock {
+            require(path.isNotBlank()) { "path must not be blank" }
+            if (unifiedSpiEnabled) saveUnifiedSpiCheckpoint(path) else saveLocalSnapshot(path)
         }
-        saveLocalSnapshot(path)
-    }
 
     override fun loadGraph(path: String) = runBlocking { aloadGraph(path) }
 
     @Suppress("TooGenericExceptionCaught", "UNCHECKED_CAST")
-    override suspend fun aloadGraph(path: String) {
-        require(path.isNotBlank()) { "path must not be blank" }
-        if (unifiedSpiEnabled) {
-            loadUnifiedSpiCheckpoint(path)
-            return
+    override suspend fun aloadGraph(path: String) =
+        indexMutex.withLock {
+            require(path.isNotBlank()) { "path must not be blank" }
+            if (unifiedSpiEnabled) {
+                loadUnifiedSpiCheckpoint(path)
+            } else {
+                loadLocalSnapshot(path)
+            }
         }
-        loadLocalSnapshot(path)
-    }
 
     /**
      * Gets the processing status of the documents.
@@ -253,25 +328,17 @@ class LightRAG(
      * @param docId The ID of the document to delete.
      * @return A map of the status.
      */
-    suspend fun deleteByDocId(docId: String): Map<String, String> = ingestionService.deleteByDocId(docId)
+    suspend fun deleteByDocId(docId: String): Map<String, String> =
+        indexMutex.withLock {
+            check(!storageManager.graphOnlyImport) { "Cannot delete documents from an imported graph without chunk provenance" }
+            ingestionService.deleteByDocId(docId).also { result ->
+                if (result["status"] == "success" || unifiedSpiPublicationPending) publishUnifiedIndex()
+            }
+        }
 
     private suspend fun saveLocalSnapshot(path: String) {
-        val payload = inspectGraphFromLocal()
-        val metadata = payload["metadata"] as? Map<*, *> ?: emptyMap<Any?, Any?>()
-        val nodeCount = metadata["nodeCount"] as? Int ?: 0
-        val edgeCount = metadata["edgeCount"] as? Int ?: 0
-
-        val output = File(path)
-        output.parentFile?.mkdirs()
-        try {
-            output.writeText(objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(payload))
-            logger.info {
-                "Saved LightRAG graph snapshot to '$path' with $nodeCount nodes and $edgeCount edges."
-            }
-        } catch (e: Exception) {
-            logger.error(e) { "Failed to save LightRAG graph snapshot to '$path'." }
-            throw e
-        }
+        val snapshot = LightIndexCheckpoint.capture(storageManager)
+        writeStorageFileAtomically(File(path), objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(snapshot))
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -288,14 +355,44 @@ class LightRAG(
                 throw e
             }
 
-        val nodesRaw = payload["nodes"] as? List<*> ?: emptyList<Any?>()
-        val edgesRaw = payload["edges"] as? List<*> ?: emptyList<Any?>()
+        val version = payload["formatVersion"]
+        val checkpoint =
+            if ("formatVersion" in payload) {
+                require(version == 2) { "Unsupported LightRAG checkpoint version: $version" }
+                objectMapper.convertValue(payload, LightIndexCheckpoint::class.java)
+            } else {
+                null
+            }
+        require(payload["nodes"] is List<*> && payload["edges"] is List<*>) { "Expected nodes and edges in LightRAG snapshot" }
+        val previous = LightIndexCheckpoint.capture(storageManager)
+        try {
+            if (checkpoint != null) {
+                checkpoint.restore(storageManager)
+            } else {
+                restoreLegacyGraph(payload["nodes"] as List<*>, payload["edges"] as List<*>)
+                replaceRows(storageManager.fullDocs, emptyMap())
+                replaceRows(storageManager.docStatusStorage, emptyMap())
+                storageManager.persist()
+            }
+        } catch (ex: Exception) {
+            withContext(NonCancellable) {
+                runCatching { previous.restore(storageManager) }.exceptionOrNull()?.let(ex::addSuppressed)
+                storageManager.graphOnlyImport = previous.graphOnly
+            }
+            throw ex
+        }
+    }
 
+    private suspend fun restoreLegacyGraph(
+        nodesRaw: List<*>,
+        edgesRaw: List<*>,
+    ) {
         resetLocalDerivedState()
+        storageManager.graphOnlyImport = nodesRaw.isNotEmpty() || edgesRaw.isNotEmpty()
 
         nodesRaw.forEach { rawNode ->
             val nodeMap = asStringMap(rawNode)
-            val nodeId = nodeIdentifier(nodeMap) ?: return@forEach
+            val nodeId = requireNotNull(nodeIdentifier(nodeMap)) { "Missing snapshot node identifier" }
             val nodeData = nodeStorageData(nodeMap, nodeId)
 
             storageManager.chunkEntityRelationGraph.upsertNode(nodeId, nodeData)
@@ -315,13 +412,16 @@ class LightRAG(
 
         edgesRaw.forEach { rawEdge ->
             val edgeMap = asStringMap(rawEdge)
-            val source = edgeSource(edgeMap) ?: return@forEach
-            val target = edgeTarget(edgeMap) ?: return@forEach
-            val edgeData = edgeStorageData(edgeMap, source, target)
+            val source = requireNotNull(edgeSource(edgeMap)) { "Missing snapshot edge source" }
+            val target = requireNotNull(edgeTarget(edgeMap)) { "Missing snapshot edge target" }
+            // Legacy snapshots can use source_id for the endpoint itself.
+            val legacyEndpoint = edgeMap["source"]?.toString().isNullOrBlank() && edgeMap["src_id"]?.toString().isNullOrBlank()
+            val properties = if (legacyEndpoint) edgeMap - "source_id" else edgeMap
+            val edgeData = edgeStorageData(properties, source, target)
 
             storageManager.chunkEntityRelationGraph.upsertEdge(source, target, edgeData)
 
-            val edgeKey = "$source#$target"
+            val edgeKey = relationKey(source, target)
             storageManager.fullRelations.upsert(mapOf(edgeKey to edgeData.mapValues { it.value as Any }))
             val relContent =
                 "${edgeData["keywords"].orEmpty()}\t$source\n$target\n${edgeData["description"].orEmpty()}"
@@ -336,28 +436,44 @@ class LightRAG(
                 ),
             )
         }
-
-        logger.info {
-            "Loaded LightRAG graph snapshot from '$path' with ${nodesRaw.size} nodes and ${edgesRaw.size} edges."
-        }
     }
 
     private suspend fun saveUnifiedSpiCheckpoint(path: String) {
         val session = unifiedSpiSession ?: return
-        syncUnifiedSpiFromLocal()
-        session.checkpoint(path)
+        ensureUnifiedSpiIndexInitializedInternal()
+        saveSpiCheckpoint(session, path, "lightrag-objects")
         session.kv(unifiedSpiMetadataNamespace).put("lastCheckpointPath", path)
     }
 
     private suspend fun loadUnifiedSpiCheckpoint(path: String) {
         val session = unifiedSpiSession ?: return
-        session.restore(path)
-        hydrateLocalIndexFromUnifiedSpi()
-        unifiedSpiInitialized = true
+        val previous = LightIndexCheckpoint.capture(storageManager)
+        val backup = Files.createTempDirectory("lightrag-restore-")
+        try {
+            session.checkpoint(backup.toString())
+            try {
+                session.restore(path)
+                hydrateLocalIndexFromUnifiedSpi()
+                unifiedSpiInitialized = true
+                unifiedSpiPublicationPending = false
+                publishedReadView = null
+            } catch (ex: Exception) {
+                withContext(NonCancellable) {
+                    runCatching { session.restore(backup.toString()) }.exceptionOrNull()?.let(ex::addSuppressed)
+                    runCatching { previous.restore(storageManager) }.exceptionOrNull()?.let(ex::addSuppressed)
+                    storageManager.graphOnlyImport = previous.graphOnly
+                }
+                throw ex
+            }
+        } finally {
+            backup.toFile().deleteRecursively()
+        }
     }
 
     private suspend fun ensureUnifiedSpiIndexInitializedInternal() {
-        if (!unifiedSpiEnabled || unifiedSpiInitialized) return
+        if (!unifiedSpiEnabled) return
+        if (unifiedSpiPublicationPending) publishUnifiedIndex()
+        if (unifiedSpiInitialized) return
         val session = unifiedSpiSession ?: return
         val graphSnapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
         val chunksSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
@@ -366,7 +482,7 @@ class LightRAG(
             graphSnapshot.nodes.isNotEmpty() ||
                 graphSnapshot.edges.isNotEmpty() ||
                 chunksSnapshot.entries.isNotEmpty() ||
-                vectorSnapshot.records.isNotEmpty()
+                vectorSnapshot.records.isNotEmpty() || session.kv(unifiedSpiMetadataNamespace).get("updatedAt") != null
         if (hasSpiState) {
             hydrateLocalIndexFromUnifiedSpi()
             unifiedSpiInitialized = true
@@ -375,18 +491,21 @@ class LightRAG(
 
         val localHasGraph = storageManager.chunkEntityRelationGraph.getAllNodes().isNotEmpty()
         val localHasChunks = !storageManager.textChunks.isEmpty()
-        if (localHasGraph || localHasChunks) {
+        if (localHasGraph || localHasChunks || !storageManager.fullDocs.isEmpty() || !storageManager.docStatusStorage.isEmpty()) {
             syncUnifiedSpiFromLocal()
         }
         unifiedSpiInitialized = true
     }
 
     private fun clearUnifiedSpiState() {
+        publishedReadView = null
         val session = unifiedSpiSession ?: return
         session.graph(unifiedSpiGraphNamespace).restore(GraphSnapshot())
         session.vector(unifiedSpiVectorNamespace).restore(VectorSnapshot(metric = "cosine"))
         session.kv(unifiedSpiChunksNamespace).restore(KvSnapshot())
         session.kv(unifiedSpiMetadataNamespace).restore(KvSnapshot())
+        session.kv(unifiedSpiDocumentsNamespace).restore(KvSnapshot())
+        session.kv(unifiedSpiStatusesNamespace).restore(KvSnapshot())
     }
 
     private suspend fun syncUnifiedSpiFromLocal() {
@@ -430,7 +549,7 @@ class LightRAG(
             ),
         )
 
-        val chunkIds = collectChunkIds(graphNodes, graphEdges)
+        val chunkIds = storageManager.textChunks.keys().orEmpty() + collectChunkIds(graphNodes, graphEdges)
         val chunkEntries =
             buildMap<String, Any?> {
                 for (chunkId in chunkIds) {
@@ -458,9 +577,12 @@ class LightRAG(
                 ),
             )
 
+        session.kv(unifiedSpiDocumentsNamespace).restore(KvSnapshot(snapshotRows(storageManager.fullDocs)))
+        session.kv(unifiedSpiStatusesNamespace).restore(KvSnapshot(snapshotRows(storageManager.docStatusStorage)))
         session.kv(unifiedSpiMetadataNamespace).putAll(
             mapOf(
                 "updatedAt" to Instant.now().toString(),
+                "graphOnly" to storageManager.graphOnlyImport,
                 "recordCount" to vectorRecords.size,
                 "chunkCount" to chunkEntries.size,
                 "nodeCount" to graphNodes.size,
@@ -475,18 +597,61 @@ class LightRAG(
         val chunkSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
         val vectorSnapshot = session.vector(unifiedSpiVectorNamespace).snapshot()
 
+        fun rows(name: String) =
+            session.kv(name).snapshot().entries.mapValues { (_, row) ->
+                asStringMap(row).mapValues { (_, value) -> requireNotNull(value) }
+            }
+        val documentIds =
+            chunkSnapshot.entries.values
+                .mapNotNull { asStringMap(it)["full_doc_id"] as? String }
+                .toSet()
+        val hasOwnership = session.kv(unifiedSpiMetadataNamespace).get("graphOnly") is Boolean
+        val documents =
+            if (hasOwnership) {
+                rows(unifiedSpiDocumentsNamespace)
+            } else {
+                buildMap {
+                    for (id in documentIds) storageManager.fullDocs.getById(id)?.let { put(id, it) }
+                }
+            }
+        val statuses =
+            if (hasOwnership) {
+                rows(unifiedSpiStatusesNamespace)
+            } else {
+                buildMap {
+                    for (id in documents.keys) storageManager.docStatusStorage.getById(id)?.let { put(id, it) }
+                }
+            }
         resetLocalDerivedState()
+        storageManager.graphOnlyImport =
+            session.kv(unifiedSpiMetadataNamespace).get("graphOnly") == true ||
+            (
+                (documents.isEmpty() || !documents.keys.containsAll(documentIds)) &&
+                    (graphSnapshot.nodes.isNotEmpty() || graphSnapshot.edges.isNotEmpty())
+            )
 
+        populatePublishedIndex(storageManager, graphSnapshot, chunkSnapshot, vectorSnapshot)
+        replaceRows(storageManager.fullDocs, documents)
+        replaceRows(storageManager.docStatusStorage, statuses)
+        storageManager.persist()
+    }
+
+    private suspend fun populatePublishedIndex(
+        stores: StorageManager,
+        graphSnapshot: GraphSnapshot,
+        chunkSnapshot: KvSnapshot,
+        vectorSnapshot: VectorSnapshot,
+    ) {
         graphSnapshot.nodes.forEach { node ->
             val nodeData = nodeStorageData(asStringMap(node.data), node.id)
-            storageManager.chunkEntityRelationGraph.upsertNode(node.id, nodeData)
-            storageManager.fullEntities.upsert(mapOf(node.id to nodeData.mapValues { it.value as Any }))
+            stores.chunkEntityRelationGraph.upsertNode(node.id, nodeData)
+            stores.fullEntities.upsert(mapOf(node.id to nodeData.mapValues { it.value as Any }))
         }
         graphSnapshot.edges.forEach { edge ->
             val edgeData = edgeStorageData(asStringMap(edge.data), edge.source, edge.target)
-            storageManager.chunkEntityRelationGraph.upsertEdge(edge.source, edge.target, edgeData)
-            val edgeKey = "${edge.source}#${edge.target}"
-            storageManager.fullRelations.upsert(mapOf(edgeKey to edgeData.mapValues { it.value as Any }))
+            stores.chunkEntityRelationGraph.upsertEdge(edge.source, edge.target, edgeData)
+            val edgeKey = relationKey(edge.source, edge.target)
+            stores.fullRelations.upsert(mapOf(edgeKey to edgeData.mapValues { it.value as Any }))
         }
 
         val chunkUpserts =
@@ -500,7 +665,7 @@ class LightRAG(
                     }
                 }.toMap()
         if (chunkUpserts.isNotEmpty()) {
-            storageManager.textChunks.upsert(chunkUpserts)
+            stores.textChunks.upsert(chunkUpserts)
         }
 
         val entityVectors =
@@ -510,7 +675,7 @@ class LightRAG(
                     val entityName =
                         record.metadata["entity_name"]?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                     val content = record.metadata["content"]?.toString() ?: "$entityName\n"
-                    record.id to
+                    computeMd5(entityName) to
                         mapOf(
                             "content" to content,
                             "entity_name" to entityName,
@@ -518,7 +683,7 @@ class LightRAG(
                         )
                 }.toMap()
         if (entityVectors.isNotEmpty()) {
-            storageManager.entitiesVdb.upsert(entityVectors)
+            stores.entitiesVdb.upsert(entityVectors)
         }
 
         val relationVectors =
@@ -528,7 +693,7 @@ class LightRAG(
                     val src = record.metadata["src_id"]?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                     val tgt = record.metadata["tgt_id"]?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
                     val content = record.metadata["content"]?.toString() ?: "$src\n$tgt\n"
-                    record.id to
+                    computeMd5(relationKey(minOf(src, tgt), maxOf(src, tgt))) to
                         mapOf(
                             "content" to content,
                             "src_id" to src,
@@ -537,7 +702,7 @@ class LightRAG(
                         )
                 }.toMap()
         if (relationVectors.isNotEmpty()) {
-            storageManager.relationshipsVdb.upsert(relationVectors)
+            stores.relationshipsVdb.upsert(relationVectors)
         }
 
         val chunkVectors =
@@ -556,39 +721,33 @@ class LightRAG(
                         )
                 }.toMap()
         val resolvedChunkVectors =
-            if (chunkVectors.isNotEmpty()) {
-                chunkVectors
-            } else {
-                chunkUpserts.mapValues { (_, row) ->
-                    mapOf(
-                        "content" to (row["content"]?.toString() ?: ""),
-                        "full_doc_id" to (row["full_doc_id"]?.toString() ?: ""),
-                        "file_path" to (row["file_path"]?.toString() ?: "unknown_source"),
-                    )
+            chunkUpserts +
+                chunkVectors.mapValues { (id, vector) ->
+                    vector + chunkUpserts[id].orEmpty() + ("vector" to vector.getValue("vector"))
                 }
-            }
         if (resolvedChunkVectors.isNotEmpty()) {
-            storageManager.chunksVdb.upsert(resolvedChunkVectors)
+            stores.chunksVdb.upsert(resolvedChunkVectors)
         }
     }
 
     private suspend fun retrieveContextFromUnifiedSpi(
         query: String,
         topK: Int,
-    ): List<String> {
+        chunkSnapshot: KvSnapshot,
+    ): List<Map<String, Any?>> {
         val session = unifiedSpiSession ?: return emptyList()
-        val chunkSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
         val lexicalCandidates =
             chunkSnapshot.entries
-                .mapNotNull { (_, payload) ->
-                    asStringMap(payload)["content"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                .mapNotNull { (id, payload) ->
+                    val row = asStringMap(payload)
+                    row.takeUnless { it["content"]?.toString().isNullOrBlank() }?.plus("chunk_id" to id)
                 }
 
         if (lexicalCandidates.isNotEmpty()) {
             return lexicalCandidates
-                .map { candidate -> candidate to lexicalMatchScore(query, candidate) }
+                .map { candidate -> candidate to lexicalMatchScore(query, candidate.getValue("content").toString()) }
                 .sortedByDescending { it.second }
-                .take(topK.coerceAtLeast(1))
+                .take(topK)
                 .map { it.first }
         }
 
@@ -598,10 +757,12 @@ class LightRAG(
                 .vector(unifiedSpiVectorNamespace, dimensions = queryEmbedding.size, metric = "cosine")
                 .query(queryEmbedding, topK = topK.coerceAtLeast(1))
                 .mapNotNull { record ->
-                    record.metadata["content"]
-                        ?.toString()
-                        ?.trim()
-                        ?.takeIf { it.isNotBlank() }
+                    val row = record.metadata
+                    if ((row["kind"] == null || row["kind"] == "chunk") && !row["content"]?.toString().isNullOrBlank()) {
+                        row + ("chunk_id" to (row["chunk_id"] ?: record.id))
+                    } else {
+                        null
+                    }
                 }
         } catch (ex: RuntimeException) {
             logger.warn(ex) { "Unified SPI vector retrieval failed for LightRAG." }
@@ -660,17 +821,23 @@ class LightRAG(
         )
     }
 
-    private fun buildUnifiedSpiVectorRecords(
+    private suspend fun buildUnifiedSpiVectorRecords(
         nodes: List<GraphNodeRecord>,
         edges: List<GraphEdgeRecord>,
         chunkEntries: Map<String, Any?>,
     ): List<VectorRecord> {
         val records = mutableListOf<VectorRecord>()
 
+        val entityVectors = storageManager.entitiesVdb.getVectorsByIds(nodes.map { computeMd5(it.id) })
+
+        fun edgeId(edge: GraphEdgeRecord) = computeMd5(relationKey(minOf(edge.source, edge.target), maxOf(edge.source, edge.target)))
+        val relationVectors = storageManager.relationshipsVdb.getVectorsByIds(edges.map(::edgeId))
+        val chunkVectors = storageManager.chunksVdb.getVectorsByIds(chunkEntries.keys.toList())
+
         nodes.forEach { node ->
             val description = node.data["description"]?.toString().orEmpty()
             val content = "${node.id}\n$description".trim()
-            val vector = embedForSpi(content) ?: return@forEach
+            val vector = entityVectors[computeMd5(node.id)]?.map(Float::toDouble) ?: embedForSpi(content) ?: return@forEach
             records +=
                 VectorRecord(
                     id = "entity:${node.id}",
@@ -688,10 +855,10 @@ class LightRAG(
             val keywords = edge.data["keywords"]?.toString().orEmpty()
             val description = edge.data["description"]?.toString().orEmpty()
             val content = "$keywords\t${edge.source}\n${edge.target}\n$description".trim()
-            val vector = embedForSpi(content) ?: return@forEach
+            val vector = relationVectors[edgeId(edge)]?.map(Float::toDouble) ?: embedForSpi(content) ?: return@forEach
             records +=
                 VectorRecord(
-                    id = "relation:${edge.source}#${edge.target}",
+                    id = "relation:${relationKey(edge.source, edge.target)}",
                     vector = vector,
                     metadata =
                         mapOf(
@@ -707,7 +874,7 @@ class LightRAG(
             val row = asStringMap(payload)
             val content = row["content"]?.toString()?.trim().orEmpty()
             if (content.isBlank()) return@forEach
-            val vector = embedForSpi(content) ?: return@forEach
+            val vector = chunkVectors[chunkId]?.map(Float::toDouble) ?: embedForSpi(content) ?: return@forEach
             records +=
                 VectorRecord(
                     id = "chunk:$chunkId",
@@ -798,7 +965,6 @@ class LightRAG(
         edgeData.remove("type")
         edgeData.remove("source")
         edgeData.remove("target")
-        edgeData.remove("source_id")
         edgeData.remove("target_id")
         edgeData.remove("src_id")
         edgeData.remove("tgt_id")

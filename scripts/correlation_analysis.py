@@ -48,7 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 QUALITY_METRICS = ["er", "rr", "density", "kgc"]
 PERF_METRICS = ["rh_at_5", "cic", "support_recall_at_5", "f1", "faithfulness"]
 
-PERT_ORDER = ["p0", "p1_10", "p1_30", "p1_50", "p2_10", "p2_30", "p3", "p5_10", "p5_30"]
+PERT_ORDER = ["p0", "p1_10", "p1_30", "p1_50", "p2_10", "p2_30", "p3", "p4", "p5_10", "p5_30"]
 PERT_LABEL = {
     "p0": "P0",
     "p1_10": "P1 10%",
@@ -365,14 +365,14 @@ def main(argv: list[str] | None = None) -> int:
     # Merge on (system|condition, sample_id)
     dm_by_key = {}
     for r in dm_rows:
-        key = (r.get("system") or r.get("condition"), r.get("sample_id"))
+        key = (r.get("run"), r.get("system") or r.get("condition"), r.get("sample_id"))
         dm_by_key.setdefault(key, r)
     merged = []
     for r in kg_rows:
-        key = (r.get("system"), r.get("sample_id"))
+        key = (r.get("run"), r.get("system"), r.get("sample_id"))
         d = dm_by_key.get(key, {})
         m = dict(r)
-        for col in PERF_METRICS + ["kgc", "cig", "cic", "cic_all", "plr", "exact_match", "support_recall_at_5", "bridge_coverage_at_5", "mrr_at_5", "ndcg_at_5", "faithfulness", "error"]:
+        for col in PERF_METRICS + ["kgc", "dcr_at_5", "cig", "cic", "cic_all", "plr", "exact_match", "support_recall_at_5", "bridge_coverage_at_5", "mrr_at_5", "ndcg_at_5", "faithfulness", "error"]:
             if col not in m or m[col] in (None, ""):
                 m[col] = d.get(col)
         m["system"] = r.get("system")

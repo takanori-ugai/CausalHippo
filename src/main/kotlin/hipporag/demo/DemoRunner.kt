@@ -1,6 +1,6 @@
 package hipporag.demo
 
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 import hipporag.config.BaseConfig
 import hipporag.utils.jsonWithDefaults
 import kotlinx.serialization.builtins.ListSerializer
@@ -39,7 +39,7 @@ fun runDemo(
             configure(this, parsed)
         }
 
-    val hipporag = HippoRag(config = config)
+    val hipporag = HippoRagEngine(config = config)
     hipporag.index(docs)
     hipporag.ragQa(queries = queries, goldDocs = null, goldAnswers = null)
 }

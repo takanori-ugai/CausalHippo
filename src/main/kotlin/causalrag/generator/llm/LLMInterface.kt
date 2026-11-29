@@ -7,8 +7,8 @@ import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.model.googleai.GoogleAiGeminiChatModel
 import dev.langchain4j.model.ollama.OllamaChatModel
-import dev.langchain4j.model.openai.OpenAiChatRequestParameters
 import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatModel
+import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatRequestParameters
 import io.github.oshai.kotlinlogging.KotlinLogging
 import shared.llm.supportsTemperature
 
@@ -54,7 +54,7 @@ class LLMInterface(
      * Generates a chat completion for the supplied prompt.
      *
      * @param prompt User prompt.
-     * @param temperature Sampling temperature. Currently applied only to the OpenAI provider.
+     * @param temperature Sampling temperature for models that support it.
      * @param maxTokens Maximum completion token budget. Currently applied only to the OpenAI provider.
      * @param stream Whether streaming was requested. Streaming is currently ignored for all providers.
      * @param jsonMode Whether to request JSON output when supported. Currently only the OpenAI provider uses this flag.
@@ -84,7 +84,7 @@ class LLMInterface(
                 }
 
                 "ollama" -> {
-                    val model = getOllamaModel()
+                    val model = getOllamaModel(temperature)
                     extractResponseText(model.chat(buildMessages(prompt)))
                 }
 
@@ -184,7 +184,7 @@ class LLMInterface(
                     .apiKey(apiKeyValue)
                     .modelName(modelName)
                     .defaultRequestParameters(
-                        OpenAiChatRequestParameters
+                        OpenAiOfficialChatRequestParameters
                             .builder()
                             .modelName(modelName)
                             .also { builder ->
@@ -214,13 +214,14 @@ class LLMInterface(
         return chatModel!!
     }
 
-    private fun getOllamaModel(): ChatModel {
-        if (chatModel == null) {
-            val builder = OllamaChatModel.builder().modelName(modelName)
+    private fun getOllamaModel(temperature: Double): ChatModel {
+        if (chatModel == null || lastTemperature != temperature) {
+            val builder = OllamaChatModel.builder().modelName(modelName).temperature(temperature)
             if (baseUrl != null) {
                 builder.baseUrl(baseUrl)
             }
             chatModel = builder.build()
+            lastTemperature = temperature
         }
         return chatModel!!
     }

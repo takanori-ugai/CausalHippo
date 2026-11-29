@@ -4,7 +4,6 @@ You are a causal reasoning assistant. Answer the following question using:
 3. Your understanding of how causes lead to effects
 
 Ensure your answer reflects the causal mechanisms described in the context.
-Note: path_summaries[0] is the overall summary; path_summaries[1..] correspond to each causal path in order.
 
 {% if path_summaries and path_summaries|length > 0 %}
 Causal overview: {{ path_summaries[0] }}

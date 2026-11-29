@@ -3,10 +3,12 @@ package hipporag.informationextraction
 import hipporag.llm.BaseLLM
 import hipporag.prompts.PromptTemplateManager
 import hipporag.utils.EmbeddingRow
+import hipporag.utils.LlmResult
 import hipporag.utils.NerRawOutput
 import hipporag.utils.TripleRawOutput
 import hipporag.utils.extractJsonObjectWithKey
 import hipporag.utils.filterInvalidTriples
+import hipporag.utils.fixBrokenGeneratedJson
 import hipporag.utils.jsonWithDefaults
 import io.github.oshai.kotlinlogging.KLogger
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -73,7 +75,7 @@ class OpenIE(
             if (logger.isDebugEnabled()) {
                 logger.debug { "OpenIE NER response for chunk $chunkKey:\n${result.response}" }
             }
-            val entities = extractNamedEntitiesFromResponse(result.response, json)
+            val entities = extractNamedEntitiesFromResponse(result, json)
             NerRawOutput(
                 chunkId = chunkKey,
                 response = result.response,
@@ -114,7 +116,7 @@ class OpenIE(
             if (logger.isDebugEnabled()) {
                 logger.debug { "OpenIE triple extraction response for chunk $chunkKey:\n${result.response}" }
             }
-            val triples = extractTriplesFromResponse(result.response, json)
+            val triples = extractTriplesFromResponse(result, json)
             TripleRawOutput(
                 chunkId = chunkKey,
                 response = result.response,
@@ -170,7 +172,7 @@ private fun twoPhaseOpenie(
                 },
             ) {
                 val result = llmModel.infer(messages)
-                val entities = extractNamedEntitiesFromResponse(result.response, json)
+                val entities = extractNamedEntitiesFromResponse(result, json)
                 if (entities.isEmpty()) {
                     logger.warn { "No entities extracted for chunk_id: $chunkKey" }
                 }
@@ -208,7 +210,7 @@ private fun twoPhaseOpenie(
                 },
             ) {
                 val result = llmModel.infer(messages)
-                val triples = extractTriplesFromResponse(result.response, json)
+                val triples = extractTriplesFromResponse(result, json)
                 if (triples.isEmpty()) {
                     logger.warn { "No triples extracted for chunk_id: $chunkKey" }
                 }
@@ -268,42 +270,57 @@ private fun buildNamedEntityJson(
     )
 
 private fun extractNamedEntitiesFromResponse(
-    response: String,
+    result: LlmResult,
     json: Json,
 ): List<String> {
-    val directArray =
-        runCatching { json.parseToJsonElement(response).jsonArray }
-            .getOrNull()
-    if (directArray != null) {
-        return directArray
-            .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
-            .filter { it.isNotEmpty() }
-    }
-    val jsonObject = extractJsonObjectWithKey(response, "named_entities", json) ?: return emptyList()
-    val entities = jsonObject["named_entities"]?.jsonArray ?: return emptyList()
+    val entities = extractionArray(result, "named_entities", json)
     return entities
         .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
         .filter { it.isNotEmpty() }
 }
 
 private fun extractTriplesFromResponse(
-    response: String,
+    result: LlmResult,
     json: Json,
 ): List<List<String>> {
-    val jsonObject = extractJsonObjectWithKey(response, "triples", json) ?: return emptyList()
-    val triplesArray = jsonObject["triples"]?.jsonArray ?: return emptyList()
-    val triples = mutableListOf<List<String>>()
-    for (tripleEl in triplesArray) {
-        val tripleArray = tripleEl.asJsonArrayOrNull() ?: continue
-        val triple = tripleArray.mapNotNull { it.jsonPrimitive.contentOrNull?.trim() }.filter { it.isNotEmpty() }
-        if (triple.size == 3) {
-            triples.add(triple)
-        }
+    return extractionArray(result, "triples", json).mapNotNull { row ->
+        val fields = row as? JsonArray ?: return@mapNotNull null
+        if (fields.size != 3) return@mapNotNull null
+        val triple = fields.map { (it as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
+        triple.takeIf { parts -> parts.all { it.isNotEmpty() } }
     }
-    return triples
 }
 
-private fun JsonElement.asJsonArrayOrNull(): JsonArray? = runCatching { this.jsonArray }.getOrNull()
+private fun extractionArray(
+    result: LlmResult,
+    key: String,
+    json: Json,
+): JsonArray {
+    val response =
+        result.response
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+    val parsed =
+        runCatching { json.parseToJsonElement(response) }.getOrNull()
+            ?: if (result.metadata["finish_reason"] == "length") {
+                sequenceOf(response + "}", response + "]}", response + "]", fixBrokenGeneratedJson(response))
+                    .firstNotNullOfOrNull { candidate -> runCatching { json.parseToJsonElement(candidate) }.getOrNull() }
+            } else {
+                null
+            }
+    val array =
+        when (parsed) {
+            is JsonArray -> parsed
+            is JsonObject -> parsed[key] as? JsonArray
+            else -> null
+        }
+    return checkNotNull(
+        array ?: (extractJsonObjectWithKey(response, key, json)?.get(key) as? JsonArray),
+    ) { "Missing OpenIE $key JSON array" }
+}
 
 private inline fun <T> safeExtract(
     logger: KLogger,

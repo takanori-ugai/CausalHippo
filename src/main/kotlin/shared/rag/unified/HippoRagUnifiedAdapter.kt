@@ -49,7 +49,7 @@ class HippoRagUnifiedAdapter(
         query: String,
         param: UnifiedQuery,
     ): UnifiedResponse {
-        if (!param.includeAnswer && !param.includeContext) {
+        if (!param.includeAnswer && !param.includeContext && !param.includeReferences) {
             return UnifiedResponse(
                 metadata =
                     buildMetadata(
@@ -83,11 +83,23 @@ class HippoRagUnifiedAdapter(
         modeUsed: String,
         unsupported: List<String>,
     ): UnifiedResponse {
-        val selectedDocs = if (query.includeContext) docs else emptyList()
+        val selectedDocs = if (query.includeAnswer) answerContext ?: docs else docs
         return UnifiedResponse(
             answer = answer?.takeIf { query.includeAnswer && it.isNotBlank() },
-            context = textContextItems(selectedDocs),
-            references = if (query.includeReferences) textReferences(selectedDocs) else emptyList(),
+            context =
+                if (query.includeContext) {
+                    selectedDocs.mapIndexed { rank, text ->
+                        ContextItem(id = rank.toString(), text = text, score = docScores?.getOrNull(rank))
+                    }
+                } else {
+                    emptyList()
+                },
+            references =
+                if (query.includeReferences) {
+                    selectedDocs.mapIndexed { rank, text -> ReferenceItem(id = rank.toString(), snippet = text) }
+                } else {
+                    emptyList()
+                },
             metadata =
                 buildMetadata(
                     ragId = RagId.HIPPO_RAG,

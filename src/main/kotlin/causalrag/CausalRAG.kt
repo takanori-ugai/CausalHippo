@@ -1,17 +1,20 @@
 package causalrag
 
 import causalrag.causalgraph.builder.CausalGraphBuilder
-import causalrag.causalgraph.builder.CausalTriple
 import causalrag.causalgraph.graph.DirectedGraph
 import causalrag.causalgraph.retriever.CausalPathRetriever
+import causalrag.causalgraph.retriever.expandPathNodes
 import causalrag.generator.llm.LLMInterface
-import causalrag.generator.promptbuilder.buildPrompt
+import causalrag.generator.promptbuilder.PromptBuilder
 import causalrag.reranker.CausalPathReranker
 import causalrag.retriever.Bm25Retriever
 import causalrag.retriever.HybridRetriever
+import causalrag.retriever.SemanticRetriever
 import causalrag.retriever.VectorStoreRetriever
+import causalrag.utils.SimpleHashEmbedding
 import causalrag.utils.cosineSimilarity
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import shared.chunking.DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE
@@ -19,26 +22,31 @@ import shared.chunking.DEFAULT_INGEST_CHUNK_TOKEN_SIZE
 import shared.chunking.DEFAULT_PROMPT_CONTEXT_TOKEN_BUDGET
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
 import shared.chunking.chunkByTokenSizeWithOverlap
-import shared.chunking.hardTruncateStringsByTokenBudget
-import shared.config.CaualRagConfig
+import shared.config.CausalRagConfig
 import shared.config.CommonRagConfigLoader
 import shared.rag.CommonRag
 import shared.rag.CommonVectorStorage
+import shared.rag.IndexingReport
+import shared.rag.publishSnapshotGeneration
+import shared.rag.resolveSnapshotGeneration
 import shared.rag.spi.persistence.GraphEdgeRecord
 import shared.rag.spi.persistence.GraphNodeRecord
 import shared.rag.spi.persistence.GraphSnapshot
 import shared.rag.spi.persistence.KvSnapshot
+import shared.rag.spi.persistence.PersistenceManifest
 import shared.rag.spi.persistence.PersistenceSession
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
+import shared.rag.spi.persistence.isolatedCheckpointSession
+import shared.rag.spi.persistence.saveSpiCheckpoint
+import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
 
 private val logger = KotlinLogging.logger("CausalRAG")
-private val caualRagConfigJson = Json { ignoreUnknownKeys = true }
-private val wordRegex = Regex("\\w+")
+private val causalRagConfigJson = Json { ignoreUnknownKeys = true }
 
 /**
  * Output produced by CausalRAG query execution.
@@ -76,7 +84,7 @@ class CausalRAG(
     persistenceNamespacePrefix: String = "causalrag",
 ) : CommonRag<QueryParam, CausalRagRunResult>,
     CommonVectorStorage<Any?> {
-    private val config: CaualRagConfig? = configPath?.let { loadConfig(it) }
+    private val config: CausalRagConfig? = configPath?.let { loadConfig(it) }
     private val effectiveModelName = config?.modelName ?: modelName
     private val effectiveEmbeddingModel = config?.embeddingModel ?: embeddingModel
     private val effectiveGraphPath = config?.graphPath ?: graphPath
@@ -109,6 +117,7 @@ class CausalRAG(
         )
     internal val evaluatorLlmInterface: LLMInterface
         get() = llm
+    private val indexLock = Any()
     private val graphBuilder: CausalGraphBuilder =
         CausalGraphBuilder(
             modelName = effectiveEmbeddingModel,
@@ -129,7 +138,17 @@ class CausalRAG(
     private val graphRetriever: CausalPathRetriever = CausalPathRetriever(graphBuilder)
     private val hybridRetriever: HybridRetriever =
         HybridRetriever(
-            semanticRetriever = vectorRetriever,
+            semanticRetriever =
+                if (unifiedSpiEnabled) {
+                    object : SemanticRetriever {
+                        override fun searchWithScores(
+                            query: String,
+                            topK: Int,
+                        ): List<Pair<String, Double>> = retrieveContextFromUnifiedSpi(query, topK)
+                    }
+                } else {
+                    vectorRetriever
+                },
             graphRetriever,
             semanticWeight = 0.4,
             causalWeight = 0.5,
@@ -147,7 +166,11 @@ class CausalRAG(
         if (unifiedSpiEnabled) {
             ensureUnifiedSpiIndexInitialized()
         }
+        refreshBm25()
     }
+
+    val lastIndexingReport: IndexingReport
+        get() = synchronized(indexLock) { graphBuilder.lastIndexingReport }
 
     override fun upsert(data: String) = runBlocking { aupsert(data) }
 
@@ -161,8 +184,10 @@ class CausalRAG(
             logger.warn { "No valid documents provided for CausalRAG upsert." }
             return
         }
-        indexDocuments(documents)
-        hybridRetriever.clearCache()
+        updateIndex {
+            indexDocuments(documents, replace = false)
+            if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
+        }
     }
 
     fun reindex(data: String) = runBlocking { areindex(data) }
@@ -173,51 +198,45 @@ class CausalRAG(
 
     suspend fun areindex(data: Collection<String>) {
         val documents = normalizeDocuments(data)
-        hybridRetriever.clearCache()
-        graphBuilder.clear()
-        vectorRetriever.clear()
-        bm25Retriever.clear()
-        if (documents.isEmpty()) {
-            if (unifiedSpiEnabled) clearUnifiedSpiState()
-            logger.warn { "No valid documents provided for CausalRAG reindex." }
-            return
+        updateIndex {
+            graphBuilder.clear()
+            vectorRetriever.clear()
+            if (documents.isNotEmpty()) indexDocuments(documents, replace = true)
+            if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
         }
-        indexDocuments(documents)
-        hybridRetriever.clearCache()
     }
 
     override fun drop() = runBlocking { adrop() }
 
     override suspend fun adrop() {
-        hybridRetriever.clearCache()
-        graphBuilder.clear()
-        vectorRetriever.clear()
-        bm25Retriever.clear()
-        if (unifiedSpiEnabled) clearUnifiedSpiState()
+        updateIndex {
+            graphBuilder.clear()
+            vectorRetriever.clear()
+            if (unifiedSpiEnabled) clearUnifiedSpiState()
+        }
     }
 
     override fun inspectGraph(): Map<String, Any?> = runBlocking { ainspectGraph() }
 
     override suspend fun ainspectGraph(): Map<String, Any?> =
-        if (unifiedSpiEnabled) {
-            inspectGraphFromUnifiedSpi()
-        } else {
-            inspectGraphFromLocal()
+        synchronized(indexLock) {
+            if (unifiedSpiEnabled) inspectGraphFromUnifiedSpi() else inspectGraphFromLocal()
         }
 
     override fun saveGraph(path: String) = runBlocking { asaveGraph(path) }
 
     override suspend fun asaveGraph(path: String) {
         require(path.isNotBlank()) { "path must not be blank" }
-        check(save(path)) { "Failed to save CausalRAG graph data to '$path'." }
+        synchronized(indexLock) { check(save(path)) { "Failed to save CausalRAG graph data to '$path'." } }
     }
 
     override fun loadGraph(path: String) = runBlocking { aloadGraph(path) }
 
     override suspend fun aloadGraph(path: String) {
         require(path.isNotBlank()) { "path must not be blank" }
-        check(load(path)) { "Failed to load CausalRAG graph data from '$path'." }
-        hybridRetriever.clearCache()
+        updateIndex {
+            check(load(path)) { "Failed to load CausalRAG graph data from '$path'." }
+        }
     }
 
     override fun query(
@@ -229,145 +248,91 @@ class CausalRAG(
         query: String,
         param: QueryParam,
     ): CausalRagRunResult {
-        val topK = param.topK.coerceAtLeast(1)
-        val maxPaths = param.maxPaths.coerceAtLeast(1)
-
-        if (param.onlyNeedContext || param.onlyNeedCausalPaths) {
-            val context =
-                if (param.onlyNeedContext) {
-                    retrieveContext(query, topK = topK)
-                } else {
-                    emptyList()
-                }
-            val causalPaths =
-                if (param.onlyNeedCausalPaths) {
-                    retrieveCausalPaths(query, maxPaths = maxPaths)
-                } else {
-                    emptyList()
-                }
-            return CausalRagRunResult(answer = "", context = context, causalPaths = causalPaths)
+        val contextOnly = param.onlyNeedContext || param.onlyNeedCausalPaths
+        if (param.onlyNeedCausalPaths && !param.onlyNeedContext) {
+            return CausalRagRunResult("", emptyList(), retrieveCausalPaths(query, param.maxPaths))
         }
-
-        val result = runWithContext(query, topK = topK)
-        return if (maxPaths == 3) {
-            result
-        } else {
-            result.copy(causalPaths = retrieveCausalPaths(query, maxPaths = maxPaths))
-        }
+        val evidence = preparePrompt(query, param.topK, param.maxPaths, summarize = !contextOnly)
+        val answer =
+            if (contextOnly) "" else llm.generate(evidence.text, jsonMode = requiresJsonResponseFormat(effectiveTemplateStyle))
+        val paths = if (contextOnly && !param.onlyNeedCausalPaths) emptyList() else evidence.paths
+        return CausalRagRunResult(answer, evidence.passages, paths)
     }
 
     override suspend fun query(
         query: String,
         topK: Int,
-    ): List<Map<String, Any?>> = vectorStorageBackend.query(query, topK)
+    ): List<Map<String, Any?>> = synchronized(indexLock) { vectorStorageBackend.search(query, topK) }
 
-    override suspend fun upsert(data: Map<String, Map<String, Any?>>) {
-        vectorStorageBackend.upsert(data)
-        bm25Retriever.clear()
-        val passages = vectorRetriever.getPassages()
-        if (passages.isNotEmpty()) {
-            bm25Retriever.indexDocuments(passages)
+    override suspend fun upsert(data: Map<String, Map<String, Any?>>) =
+        mutateVectors {
+            vectorStorageBackend.upsertEntries(data)
         }
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
-        hybridRetriever.clearCache()
-    }
 
-    override suspend fun deleteEntity(entityName: String) {
-        vectorStorageBackend.deleteEntity(entityName)
-        bm25Retriever.clear()
-        val passages = vectorRetriever.getPassages()
-        if (passages.isNotEmpty()) {
-            bm25Retriever.indexDocuments(passages)
+    override suspend fun deleteEntity(entityName: String) =
+        mutateVectors {
+            vectorStorageBackend.removeEntity(entityName)
         }
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
-        hybridRetriever.clearCache()
-    }
 
-    override suspend fun deleteEntityRelation(entityName: String) {
-        vectorStorageBackend.deleteEntityRelation(entityName)
-        bm25Retriever.clear()
-        val passages = vectorRetriever.getPassages()
-        if (passages.isNotEmpty()) {
-            bm25Retriever.indexDocuments(passages)
+    override suspend fun deleteEntityRelation(entityName: String) =
+        mutateVectors {
+            vectorStorageBackend.removeEntityRelation(entityName)
         }
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
-        hybridRetriever.clearCache()
+
+    private fun mutateVectors(mutate: () -> Unit) {
+        updateIndex {
+            mutate()
+            if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
+        }
     }
 
     fun run(
         query: String,
         topK: Int = 5,
-    ): String = runWithContext(query, topK = topK).answer
+    ): String = runBlocking { aquery(query, QueryParam(topK = topK)).answer }
 
     fun retrieveContext(
         query: String,
         topK: Int = 5,
-    ): List<String> =
-        if (unifiedSpiEnabled) {
-            retrieveContextFromUnifiedSpi(query, topK)
-        } else {
-            hybridRetriever.retrieve(query, topK = topK)
-        }
+    ): List<String> = preparePrompt(query, topK, maxPaths = 3, summarize = false).passages
 
     fun retrieveCausalPaths(
         query: String,
         maxPaths: Int = 3,
     ): List<List<String>> =
-        if (unifiedSpiEnabled) {
-            retrieveCausalPathsFromUnifiedSpi(query, maxPaths)
-        } else {
-            graphRetriever.retrievePaths(query, maxPaths = maxPaths)
+        synchronized(indexLock) {
+            if (maxPaths <= 0) return@synchronized emptyList()
+            if (unifiedSpiEnabled) {
+                retrieveCausalPathsFromUnifiedSpi(query, maxPaths)
+            } else {
+                graphRetriever.retrievePaths(query, maxPaths = maxPaths)
+            }
         }
 
-    private fun runWithContext(
+    private fun preparePrompt(
         query: String,
-        topK: Int = 5,
-    ): CausalRagRunResult {
-        val topPassages =
-            if (unifiedSpiEnabled) {
-                retrieveContextFromUnifiedSpi(query, topK = topK)
-            } else {
-                val candidates = hybridRetriever.retrieve(query, topK = topK)
-                val reranked = reranker.rerank(query, candidates)
-                reranked.map { it.first }.take(topK)
+        topK: Int,
+        maxPaths: Int,
+        summarize: Boolean,
+    ): PromptBuilder.BudgetedPrompt {
+        val safeTopK = topK.coerceAtLeast(0)
+        val (passages, paths) =
+            synchronized(indexLock) {
+                val candidates = hybridRetriever.retrieve(query, topK = safeTopK)
+                val ranked = reranker.rerank(query, candidates).map { it.first }.take(safeTopK)
+                ranked to retrieveCausalPaths(query, maxPaths)
             }
-        val rerankedPassages =
-            hardTruncateStringsByTokenBudget(
-                items = topPassages,
-                maxTokenSize = effectivePromptContextTokenBudget,
-                model = DEFAULT_TIKTOKEN_MODEL,
-                includePartialLastItem = false,
-            )
-
-        val causalNodes = retrievePathNodes(query)
-        val causalPaths = retrieveCausalPaths(query, maxPaths = 3)
-        val prompt =
-            buildPrompt(
-                query,
-                rerankedPassages,
-                causalPaths = causalPaths,
-                causalNodes = causalNodes,
-                templateStyle = effectiveTemplateStyle,
-                llmInterface = llm,
-            )
-        val answer = llm.generate(prompt, jsonMode = requiresJsonResponseFormat(effectiveTemplateStyle))
-        return CausalRagRunResult(answer, rerankedPassages, causalPaths)
+        return PromptBuilder(templateStyle = effectiveTemplateStyle, llmInterface = llm)
+            .buildBudgetedPrompt(query, passages, paths, effectivePromptContextTokenBudget, summarize)
     }
 
-    private fun retrievePathNodes(query: String): List<String> =
-        if (unifiedSpiEnabled) {
-            retrievePathNodesFromUnifiedSpi(query)
-        } else {
-            graphRetriever.retrievePathNodes(query)
-        }
-
-    private fun loadConfig(configPath: String): CaualRagConfig {
+    private fun loadConfig(configPath: String): CausalRagConfig {
         val path = Path.of(configPath)
         require(Files.exists(path)) { "Config file not found: $configPath" }
         return try {
             val content = Files.readString(path)
-            CommonRagConfigLoader.parseOrNull(content)?.toCaualRagConfig()
-                ?: caualRagConfigJson.decodeFromString(CaualRagConfig.serializer(), content)
+            CommonRagConfigLoader.parseOrNull(content)?.toCausalRagConfig()
+                ?: causalRagConfigJson.decodeFromString(CausalRagConfig.serializer(), content)
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to load config from $configPath" }
             throw ex
@@ -377,12 +342,62 @@ class CausalRAG(
         }
     }
 
-    private fun indexDocuments(documents: List<String>) {
+    private fun indexDocuments(
+        documents: List<String>,
+        replace: Boolean,
+    ) {
         val prepared = chunkDocumentsForIngest(documents)
-        graphBuilder.indexDocuments(prepared)
-        vectorRetriever.indexCorpus(prepared)
-        bm25Retriever.indexDocuments(prepared)
-        if (unifiedSpiEnabled) syncUnifiedSpiFromLocal()
+        val newPassages = if (replace) prepared else prepared.distinct() - vectorRetriever.getPassages().toSet()
+        if (newPassages.isNotEmpty()) {
+            if (replace) vectorRetriever.indexCorpus(newPassages) else vectorRetriever.appendCorpus(newPassages)
+        }
+        val pending = prepared.distinct().filterNot(graphBuilder::hasCompletedPassage)
+        if (pending.isNotEmpty()) graphBuilder.indexDocuments(pending)
+    }
+
+    private fun refreshBm25() {
+        bm25Retriever.clear()
+        val passages = vectorRetriever.getPassages()
+        if (passages.isNotEmpty()) bm25Retriever.indexDocuments(passages)
+    }
+
+    private fun updateIndex(update: () -> Unit) {
+        synchronized(indexLock) {
+            val graph = graphBuilder.snapshotState()
+            val vectors = vectorRetriever.snapshotState()
+            val session = unifiedSpiSession?.takeIf { unifiedSpiEnabled }
+            val graphStore = session?.graph(unifiedSpiGraphNamespace)
+            val vectorStore = session?.vector(unifiedSpiVectorNamespace)
+            val kvStore = session?.kv(unifiedSpiMetadataNamespace)
+            val persistedGraph = graphStore?.snapshot()
+            val persistedVectors = vectorStore?.snapshot()
+            val persistedMetadata = kvStore?.snapshot()
+            try {
+                update()
+                refreshBm25()
+                hybridRetriever.clearCache()
+            } catch (failure: Exception) {
+                graphBuilder.restoreState(graph)
+                vectorRetriever.restoreState(vectors)
+                for (rollback in listOf<() -> Unit>(
+                    { refreshBm25() },
+                    { if (persistedGraph != null) session.graph(unifiedSpiGraphNamespace).restore(persistedGraph) },
+                    {
+                        if (persistedVectors != null) {
+                            vectorStore.restore(persistedVectors)
+                        }
+                    },
+                    { if (persistedMetadata != null) session.kv(unifiedSpiMetadataNamespace).restore(persistedMetadata) },
+                )) {
+                    try {
+                        rollback()
+                    } catch (rollbackFailure: Exception) {
+                        if (rollbackFailure !== failure) failure.addSuppressed(rollbackFailure)
+                    }
+                }
+                throw failure
+            }
+        }
     }
 
     private fun chunkDocumentsForIngest(documents: List<String>): List<String> =
@@ -409,11 +424,11 @@ class CausalRAG(
 
     private fun saveLocalSnapshot(dir: String): Boolean =
         try {
-            val path = Path.of(dir)
-            Files.createDirectories(path)
-            val graphSaved = graphBuilder.save(path.resolve("graph.json").toString())
-            val vectorsSaved = vectorRetriever.saveIndex(path.resolve("vector_cache").toString())
-            graphSaved && vectorsSaved
+            publishSnapshotGeneration(Path.of(dir)) { staging ->
+                check(graphBuilder.save(staging.resolve("graph.json").toString()))
+                check(vectorRetriever.saveIndex(staging.resolve("vector_cache").toString()))
+            }
+            true
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to save pipeline data to $dir" }
             false
@@ -425,8 +440,10 @@ class CausalRAG(
     private fun saveUnifiedSpiCheckpoint(dir: String): Boolean {
         val session = unifiedSpiSession ?: return false
         return try {
-            syncUnifiedSpiFromLocal()
-            runBlocking { session.checkpoint(dir) }
+            session.isolatedCheckpointSession().use { isolated ->
+                copyCheckpointNamespaces(session, isolated)
+                runBlocking { saveSpiCheckpoint(isolated, session.resolveCheckpointPath(dir).toString(), "causalrag-objects") }
+            }
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to save unified SPI checkpoint to $dir" }
@@ -446,17 +463,9 @@ class CausalRAG(
 
     private fun loadLocalSnapshot(dir: String): Boolean =
         try {
-            val path = Path.of(dir)
+            val path = resolveSnapshotGeneration(Path.of(dir))
             val graphLoaded = graphBuilder.load(path.resolve("graph.json").toString())
             val vectorsLoaded = vectorRetriever.loadIndex(path.resolve("vector_cache").toString())
-            if (vectorsLoaded) {
-                val passages = vectorRetriever.getPassages()
-                if (passages.isNotEmpty()) {
-                    bm25Retriever.indexDocuments(passages)
-                } else {
-                    logger.warn { "Vector index loaded but no passages found to rebuild BM25 index." }
-                }
-            }
             graphLoaded && vectorsLoaded
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to load pipeline data from $dir" }
@@ -469,8 +478,19 @@ class CausalRAG(
     private fun loadUnifiedSpiCheckpoint(dir: String): Boolean {
         val session = unifiedSpiSession ?: return false
         return try {
-            runBlocking { session.restore(dir) }
-            hydrateLocalIndexFromUnifiedSpi()
+            val root = session.resolveCheckpointPath(dir)
+            val manifest = jacksonObjectMapper().readValue(root.resolve("manifest.json").toFile(), PersistenceManifest::class.java)
+            require(
+                manifest.graph.any { it.namespace == unifiedSpiGraphNamespace } &&
+                    manifest.vector.any { it.namespace == unifiedSpiVectorNamespace },
+            ) {
+                "Checkpoint is missing the CausalRAG graph or vector namespace"
+            }
+            session.isolatedCheckpointSession().use { isolated ->
+                isolated.restore(root, manifest)
+                hydrateLocalIndexFromUnifiedSpi(isolated)
+                copyCheckpointNamespaces(isolated, session)
+            }
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to restore unified SPI checkpoint from $dir" }
@@ -479,6 +499,15 @@ class CausalRAG(
             logger.error(ex) { "Failed to restore unified SPI checkpoint from $dir" }
             false
         }
+    }
+
+    private fun copyCheckpointNamespaces(
+        from: PersistenceSession,
+        to: PersistenceSession,
+    ) {
+        to.graph(unifiedSpiGraphNamespace).restore(from.graph(unifiedSpiGraphNamespace).snapshot())
+        to.vector(unifiedSpiVectorNamespace).restore(from.vector(unifiedSpiVectorNamespace).snapshot())
+        to.kv(unifiedSpiMetadataNamespace).restore(from.kv(unifiedSpiMetadataNamespace).snapshot())
     }
 
     private fun normalizeDocuments(data: Collection<String>): List<String> =
@@ -566,7 +595,7 @@ class CausalRAG(
         val hasSpiState =
             graphSnapshot.nodes.isNotEmpty() || graphSnapshot.edges.isNotEmpty() || vectorSnapshot.records.isNotEmpty()
         if (hasSpiState) {
-            hydrateLocalIndexFromUnifiedSpi()
+            hydrateLocalIndexFromUnifiedSpi(session)
             return
         }
 
@@ -583,21 +612,36 @@ class CausalRAG(
         session.kv(unifiedSpiMetadataNamespace).restore(KvSnapshot())
     }
 
-    private fun syncUnifiedSpiFromLocal() {
-        val session = unifiedSpiSession ?: return
+    private fun syncUnifiedSpiFromLocal(session: PersistenceSession? = unifiedSpiSession) {
+        if (session == null) return
         val graph = graphBuilder.getGraph()
         val nodeText = graphBuilder.nodeText
 
+        val graphStore = session.graph(unifiedSpiGraphNamespace)
+        val nodesWithStoredVectors by lazy {
+            graphStore
+                .snapshot()
+                .nodes
+                .filter { "embedding" in it.data }
+                .mapTo(mutableSetOf()) { it.id }
+        }
         val graphSnapshot =
             GraphSnapshot(
                 nodes =
                     graph
                         .nodes()
-                        .sorted()
                         .map { nodeId ->
                             GraphNodeRecord(
                                 id = nodeId,
-                                data = mapOf("text" to (nodeText[nodeId] ?: nodeId)),
+                                data =
+                                    buildMap {
+                                        put("text", nodeText[nodeId] ?: nodeId)
+                                        val vector = graphBuilder.getEmbedding(nodeId)
+                                        if (vector != null || nodeId in nodesWithStoredVectors) {
+                                            put("embedding", vector?.toList().orEmpty())
+                                        }
+                                        put("variants", graphBuilder.getNodeVariants(nodeId).drop(1))
+                                    },
                             )
                         },
                 edges =
@@ -609,12 +653,13 @@ class CausalRAG(
                         )
                     },
                 metadata =
-                    mapOf(
-                        "nodeCount" to graph.numberOfNodes(),
-                        "edgeCount" to graph.numberOfEdges(),
-                    ),
+                    buildMap {
+                        put("nodeCount", graph.numberOfNodes())
+                        put("edgeCount", graph.numberOfEdges())
+                        if (graphBuilder.getEncoder() is SimpleHashEmbedding) put("hashTokenizer", SimpleHashEmbedding.PROVIDER)
+                    },
             )
-        session.graph(unifiedSpiGraphNamespace).restore(graphSnapshot)
+        graphStore.restore(graphSnapshot)
 
         val passages = vectorRetriever.getPassages()
         val vectors = vectorRetriever.getVectors()
@@ -644,7 +689,7 @@ class CausalRAG(
 
         val dimensions = records.firstOrNull()?.vector?.size
         session
-            .vector(unifiedSpiVectorNamespace, dimensions = dimensions, metric = "cosine")
+            .vector(unifiedSpiVectorNamespace)
             .restore(
                 VectorSnapshot(
                     dimensions = dimensions,
@@ -659,26 +704,30 @@ class CausalRAG(
                 "recordCount" to records.size,
                 "nodeCount" to graphSnapshot.nodes.size,
                 "edgeCount" to graphSnapshot.edges.size,
+                "embeddingIdentity" to vectorRetriever.embeddingIdentity,
+                "completedPassages" to graphBuilder.completedPassages.toList(),
             ),
         )
     }
 
-    private fun hydrateLocalIndexFromUnifiedSpi() {
-        val session = unifiedSpiSession ?: return
+    private fun hydrateLocalIndexFromUnifiedSpi(session: PersistenceSession) {
         val graphSnapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
-        graphBuilder.clear()
-        if (graphSnapshot.edges.isNotEmpty()) {
-            val nodeLabels = graphSnapshot.nodes.associate { node -> node.id to (node.data["text"]?.toString() ?: node.id) }
-            val triples =
-                graphSnapshot.edges.map { edge ->
-                    CausalTriple(
-                        cause = nodeLabels[edge.source] ?: edge.source,
-                        effect = nodeLabels[edge.target] ?: edge.target,
-                        confidence = (edge.data["weight"] as? Number)?.toDouble(),
-                    )
-                }
-            graphBuilder.addTriples(triples)
-        }
+        val metadataSnapshot = session.kv(unifiedSpiMetadataNamespace).snapshot()
+        val complete = metadataSnapshot.entries["completedPassages"] as? List<*>
+        val (graph, labels) = graphFromSnapshot(graphSnapshot)
+        graphBuilder.restoreState(
+            CausalGraphBuilder.IndexState(
+                graph = graph,
+                labels = labels,
+                variants =
+                    graphSnapshot.nodes.associate {
+                        it.id to (it.data["variants"] as? List<*>).orEmpty().filterIsInstance<String>()
+                    },
+                embeddings = graphEmbeddings(graphSnapshot, labels),
+                report = IndexingReport(),
+                completedPassages = complete.orEmpty().filterIsInstance<String>().toSet(),
+            ),
+        )
 
         val vectorSnapshot = session.vector(unifiedSpiVectorNamespace).snapshot()
         val records = vectorSnapshot.records.sortedBy { it.id }
@@ -702,23 +751,28 @@ class CausalRAG(
             }
         val ids = records.map { it.id }
 
-        vectorRetriever.indexCorpus(
-            texts = passages,
-            metadata = metadata,
-            ids = ids,
-        )
-        bm25Retriever.clear()
-        if (passages.isNotEmpty()) {
-            bm25Retriever.indexDocuments(passages)
+        val identity = metadataSnapshot.entries["embeddingIdentity"]
+        if (identity == null || vectorRetriever.isLegacyHashIdentity(identity)) {
+            vectorRetriever.indexCorpus(passages, metadata.mapIndexed { index, row -> row + ("id" to ids[index]) }, ids)
+            syncUnifiedSpiFromLocal(session)
+        } else {
+            check(identity == vectorRetriever.embeddingIdentity) { "Unified CausalRAG index uses a different embedding model or provider" }
+            vectorRetriever.restoreState(
+                VectorStoreRetriever.IndexState(
+                    passages,
+                    metadata.mapIndexed { index, row -> row + ("id" to ids[index]) },
+                    records.map { it.vector.toDoubleArray() },
+                ),
+            )
         }
+        refreshBm25()
         hybridRetriever.clearCache()
     }
 
     private fun retrieveContextFromUnifiedSpi(
         query: String,
         topK: Int,
-    ): List<String> {
-        ensureUnifiedSpiIndexInitialized()
+    ): List<Pair<String, Double>> {
         val session = unifiedSpiSession ?: return emptyList()
         val queryEmbedding = vectorRetriever.encodeForQuery(query) ?: return emptyList()
         return try {
@@ -726,9 +780,8 @@ class CausalRAG(
                 .vector(unifiedSpiVectorNamespace, dimensions = queryEmbedding.size, metric = "cosine")
                 .query(queryEmbedding.toList(), topK = topK.coerceAtLeast(1))
                 .map { record ->
-                    record.metadata["passage"]?.toString()
-                        ?: record.metadata["content"]?.toString()
-                        ?: record.id
+                    val passage = record.metadata["passage"]?.toString() ?: record.metadata["content"]?.toString() ?: record.id
+                    passage to cosineSimilarity(queryEmbedding, record.vector.toDoubleArray())
                 }
         } catch (ex: RuntimeException) {
             logger.error(ex) { "Unified SPI vector retrieval failed; returning empty context." }
@@ -736,85 +789,59 @@ class CausalRAG(
         }
     }
 
-    private fun retrievePathNodesFromUnifiedSpi(
-        query: String,
-        topK: Int = 5,
-        maxHops: Int = 2,
-    ): List<String> {
-        ensureUnifiedSpiIndexInitialized()
-        val session = unifiedSpiSession ?: return emptyList()
-        val snapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
-        val (graph, nodeText) = graphFromSnapshot(snapshot)
-        if (nodeText.isEmpty()) return emptyList()
-
-        val queryEmbedding = vectorRetriever.encodeForQuery(query)
-        val rankedNodes =
-            nodeText
-                .entries
-                .map { (nodeId, text) ->
-                    val score =
-                        if (queryEmbedding != null) {
-                            val nodeEmbedding = vectorRetriever.encodeForQuery(text)
-                            if (nodeEmbedding != null && nodeEmbedding.size == queryEmbedding.size) {
-                                cosineSimilarity(queryEmbedding, nodeEmbedding)
-                            } else {
-                                lexicalMatchScore(query, text)
-                            }
+    private fun graphEmbeddings(
+        snapshot: GraphSnapshot,
+        labels: Map<String, String>,
+    ): Map<String, DoubleArray> {
+        val records = snapshot.nodes.associateBy { it.id }
+        val encoder = graphBuilder.getEncoder()
+        return buildMap {
+            for ((id, label) in labels) {
+                val data = records[id]?.data.orEmpty()
+                val embedding =
+                    if ("embedding" in data) {
+                        val values = data["embedding"] as? List<*> ?: continue
+                        if (values.isEmpty() || values.any { it !is Number || !it.toDouble().isFinite() }) continue
+                        val stored = DoubleArray(values.size) { (values[it] as Number).toDouble() }
+                        if (encoder is SimpleHashEmbedding && snapshot.metadata["hashTokenizer"] == null) {
+                            encoder.upgradeLegacyVector(label, stored)
                         } else {
-                            lexicalMatchScore(query, text)
+                            stored
                         }
-                    nodeId to score
-                }.sortedByDescending { it.second }
-
-        val seeds = rankedNodes.take(topK).map { it.first }
-        val pathNodes = mutableSetOf<String>()
-        for (nodeId in seeds) {
-            pathNodes.add(nodeId)
-            pathNodes.addAll(expandDescendants(graph, nodeId, maxHops))
-            pathNodes.addAll(expandAncestors(graph, nodeId, maxHops))
+                    } else {
+                        // Legacy graph snapshots stored only labels.
+                        try {
+                            encoder?.encode(label) ?: continue
+                        } catch (ex: CancellationException) {
+                            throw ex
+                        } catch (ex: RuntimeException) {
+                            logger.warn(ex) { "Could not embed legacy graph node $id" }
+                            continue
+                        }
+                    }
+                put(id, embedding)
+            }
         }
-        return pathNodes.toList()
     }
 
     private fun retrieveCausalPathsFromUnifiedSpi(
         query: String,
         maxPaths: Int,
     ): List<List<String>> {
-        ensureUnifiedSpiIndexInitialized()
         val session = unifiedSpiSession ?: return emptyList()
         val snapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
         val (graph, nodeText) = graphFromSnapshot(snapshot)
-        val relevantNodes = retrievePathNodesFromUnifiedSpi(query, topK = 5, maxHops = 1)
-        if (relevantNodes.size < 2) return emptyList()
-
-        val paths = mutableListOf<Pair<List<String>, List<String>>>()
-        val maxTotal = maxPaths.coerceAtLeast(1) * 3
-        for (i in relevantNodes.indices) {
-            for (j in i + 1 until relevantNodes.size) {
-                if (paths.size >= maxTotal) break
-                val src = relevantNodes[i]
-                val tgt = relevantNodes[j]
-                if (src == tgt) continue
-                for ((start, end) in listOf(src to tgt, tgt to src)) {
-                    if (paths.size >= maxTotal) break
-                    val found = graph.findPaths(start, end, maxDepth = 4, limit = maxTotal - paths.size)
-                    for (path in found) {
-                        if (path.size >= 2) {
-                            val labeledPath = path.map { nodeId -> nodeText[nodeId] ?: nodeId }
-                            paths.add(path to labeledPath)
-                            if (paths.size >= maxTotal) break
-                        }
-                    }
-                }
-            }
-        }
-        return paths.sortedBy { it.first.size }.take(maxPaths.coerceAtLeast(1)).map { it.second }
+        val embeddings = graphEmbeddings(snapshot, nodeText)
+        val seeds = graphRetriever.retrieveNodes(query, 5, 0.5, embeddings).map { it.first }
+        val relevantNodes = expandPathNodes(graph, seeds, 1, embeddings)
+        return graph.shortestRelevantPaths(relevantNodes, maxPaths).map { path -> path.map { nodeText[it] ?: it } }
     }
 
     private fun graphFromSnapshot(snapshot: GraphSnapshot): Pair<DirectedGraph, Map<String, String>> {
         val graph = DirectedGraph()
         val nodeText = mutableMapOf<String, String>()
         snapshot.nodes.forEach { node ->
+            graph.addNode(node.id)
             nodeText[node.id] = node.data["text"]?.toString() ?: node.id
         }
         snapshot.edges.forEach { edge ->
@@ -825,55 +852,4 @@ class CausalRAG(
         }
         return graph to nodeText
     }
-
-    private fun expandDescendants(
-        graph: DirectedGraph,
-        node: String,
-        maxHops: Int,
-    ): Set<String> {
-        val descendants = mutableSetOf<String>()
-        var frontier = setOf(node)
-        repeat(maxHops.coerceAtLeast(0)) {
-            val next = mutableSetOf<String>()
-            for (current in frontier) {
-                next.addAll(graph.successors(current))
-            }
-            descendants.addAll(next)
-            frontier = next
-            if (frontier.isEmpty()) return@repeat
-        }
-        return descendants
-    }
-
-    private fun expandAncestors(
-        graph: DirectedGraph,
-        node: String,
-        maxHops: Int,
-    ): Set<String> {
-        val ancestors = mutableSetOf<String>()
-        var frontier = setOf(node)
-        repeat(maxHops.coerceAtLeast(0)) {
-            val next = mutableSetOf<String>()
-            for (current in frontier) {
-                next.addAll(graph.predecessors(current))
-            }
-            ancestors.addAll(next)
-            frontier = next
-            if (frontier.isEmpty()) return@repeat
-        }
-        return ancestors
-    }
-
-    private fun lexicalMatchScore(
-        query: String,
-        candidate: String,
-    ): Double {
-        val q = tokenizeForMatch(query)
-        if (q.isEmpty()) return 0.0
-        val c = tokenizeForMatch(candidate)
-        if (c.isEmpty()) return 0.0
-        return q.intersect(c).size.toDouble() / q.size.toDouble()
-    }
-
-    private fun tokenizeForMatch(text: String): Set<String> = wordRegex.findAll(text.lowercase()).map { it.value }.toSet()
 }

@@ -27,7 +27,7 @@
 #   bash SWO69/continue_swo69.sh submit   # queue a successor now, exit
 #
 # Environment overrides:
-#   SVO69_TS               run stamp (default: 20260819_043352 — the live dir)
+#   SVO69_TS               run stamp (default: current timestamp; successors inherit it)
 #   SVO69_MODE             all|e0|e1|e2|analyze (default: all)
 #   SVO69_PREDECESSOR      PBS job id of the previous chain job (auto-filled)
 #   SVO69_RESERVE          exit this many seconds before walltime (900)
@@ -57,7 +57,7 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TS="${SVO69_TS:-20260819_043352}"
+TS="${SVO69_TS:-$(date -u +%Y%m%d_%H%M%S)}"
 MODE="${SVO69_MODE:-all}"
 RUN_DIR="$REPO/eval_results/swo69_${TS}"
 LOGS="$RUN_DIR/logs"
@@ -310,7 +310,7 @@ cmd_run() {
   # very next instant. submit_successor is guarded against duplicates.
   submit_successor || log "WARN: successor submission failed — will retry in the watch loop"
 
-  ensure_ollama || { log "FATAL: Ollama unavailable — exiting (successor will retry)"; exit 1; }
+  [[ "$MODE" == analyze ]] || ensure_ollama || { log "FATAL: Ollama unavailable — exiting (successor will retry)"; exit 1; }
 
   if run_alive; then
     log "run script already alive — attaching"

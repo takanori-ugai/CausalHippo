@@ -1,9 +1,11 @@
 package causalrag.retriever
 
+import causalrag.causalgraph.retriever.CausalDiscovery
 import causalrag.causalgraph.retriever.CausalPathRetriever
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.Collections
 import java.util.LinkedHashMap
+import kotlin.math.ceil
 
 private val logger = KotlinLogging.logger {}
 
@@ -14,7 +16,7 @@ private val logger = KotlinLogging.logger {}
  * @param graphRetriever Retriever that provides causal nodes and paths for query-aware reranking.
  * @param semanticWeight Weight assigned to the semantic retrieval score before normalization.
  * @param causalWeight Weight assigned to the causal matching score before normalization.
- * @param bm25Weight Weight assigned to the BM25 keyword score before normalization.
+ * @param bm25Weight Fixed lexical budget in dynamic mode, or a relative weight in static mode.
  * @param bm25Retriever Optional BM25 retriever used when lexical scoring is enabled.
  * @param rerankingFactor Multiplier controlling how many semantic candidates are fetched before reranking.
  * @param minCausalMatches Minimum number of matched causal nodes required for a passage to survive filtering.
@@ -31,6 +33,8 @@ private val logger = KotlinLogging.logger {}
  * @param confidenceBasedSwitchEnabled Enables confidence-based fallback toward semantic weighting.
  * @param confidenceNodeTarget Target node count used to normalize causal node confidence.
  * @param confidencePathTarget Target path count used to normalize causal path confidence.
+ * @param causalDiscovery Optional shared discovery pass for node labels, paths and ranked cosine scores.
+ * @param nodeMentionPattern Optional pattern for matching a lowercase node label in a lowercase passage.
  * @param cacheResults Whether query results should be cached in memory.
  * @param cacheMaxEntries Maximum number of cached query entries when caching is enabled.
  */
@@ -59,6 +63,10 @@ class HybridRetriever(
     private val confidencePathTarget: Double = 3.0,
     private val cacheResults: Boolean = true,
     private val cacheMaxEntries: Int = 1000,
+    private val pathEvidenceMatcher: ((String, String, String) -> Boolean)? = null,
+    private val causalDiscovery: ((String, Int) -> CausalDiscovery)? = null,
+    private val nodeMentionPattern: ((String) -> Regex)? = null,
+    private val predicateEvidenceMatcher: ((String, String, String, Set<String>) -> Boolean)? = null,
 ) {
     private data class QueryWeights(
         val semantic: Double,
@@ -67,11 +75,11 @@ class HybridRetriever(
         val diagnostics: Map<String, Any>,
     )
 
-    private val queryCache: MutableMap<String, List<Map<String, Any>>> =
+    private val queryCache: MutableMap<Pair<String, Int>, List<Map<String, Any>>> =
         if (cacheResults) {
             Collections.synchronizedMap(
-                object : LinkedHashMap<String, List<Map<String, Any>>>(16, 0.75f, true) {
-                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<Map<String, Any>>>?): Boolean =
+                object : LinkedHashMap<Pair<String, Int>, List<Map<String, Any>>>(16, 0.75f, true) {
+                    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<String, Int>, List<Map<String, Any>>>?): Boolean =
                         size > cacheMaxEntries
                 },
             )
@@ -83,15 +91,17 @@ class HybridRetriever(
         if (cacheResults) {
             require(cacheMaxEntries > 0) { "cacheMaxEntries must be positive when cacheResults is enabled." }
         }
-        require(gatingPathScale > 0.0) { "gatingPathScale must be positive." }
+        require(gatingPathScale.isFinite() && gatingPathScale > 0.0) { "gatingPathScale must be positive." }
         require(twoPassSemanticPrior in 0.0..1.0) { "twoPassSemanticPrior must be within [0, 1]." }
         require(twoPassAgreementBlend in 0.0..1.0) { "twoPassAgreementBlend must be within [0, 1]." }
         require(twoPassTopKMultiplier > 0) { "twoPassTopKMultiplier must be positive." }
         require(confidenceNodeTarget > 0.0) { "confidenceNodeTarget must be positive." }
-        require(confidencePathTarget > 0.0) { "confidencePathTarget must be positive." }
+        require(confidencePathTarget.isFinite() && confidencePathTarget > 0.0) { "confidencePathTarget must be finite and positive." }
         val total = semanticWeight + causalWeight + bm25Weight
         require(total > 0.0) { "Sum of semanticWeight, causalWeight, and bm25Weight must be positive." }
-        if (kotlin.math.abs(total - 1.0) > 1e-9) {
+        if (dynamicWeightingEnabled) {
+            require(bm25Weight in 0.0..1.0) { "Dynamic weighting requires bm25Weight in [0, 1]." }
+        } else if (kotlin.math.abs(total - 1.0) > 1e-9) {
             semanticWeight /= total
             causalWeight /= total
             if (bm25Weight > 0.0) {
@@ -102,8 +112,9 @@ class HybridRetriever(
 
     private fun scorePassage(
         passage: String,
-        pathNodes: List<String>,
-        causalPaths: List<List<String>>,
+        matchedNodes: List<String>,
+        nodeCount: Int,
+        causalPairs: Map<Pair<String, String>, Set<String>>,
         semanticScore: Double = 0.0,
         bm25Score: Double = 0.0,
         semanticBlendWeight: Double = semanticWeight,
@@ -111,28 +122,15 @@ class HybridRetriever(
         bm25BlendWeight: Double = bm25Weight,
     ): Pair<Double, Map<String, Any>> {
         val passageLower = passage.lowercase()
-        val matchedNodes = pathNodes.filter { passageLower.contains(it.lowercase()) }
-        val nodeMatchScore = matchedNodes.size.toDouble() / maxOf(pathNodes.size, 1)
+        val nodeMatchScore = matchedNodes.size.toDouble() / maxOf(nodeCount, 1)
 
-        val pathMatches = mutableListOf<Pair<String, String>>()
-        var totalPairs = 0
-        for (path in causalPaths) {
-            if (path.size < 2) continue
-            for (i in 0 until path.size - 1) {
-                val cause = path[i].lowercase()
-                val effect = path[i + 1].lowercase()
-                totalPairs += 1
-                if (passageLower.contains(cause) && passageLower.contains(effect)) {
-                    val causePos = passageLower.indexOf(cause)
-                    val effectPos = passageLower.indexOf(effect)
-                    // Heuristic assumes cause appears before effect; reversed phrasing may be missed.
-                    if (causePos < effectPos) {
-                        pathMatches.add(cause to effect)
-                    }
-                }
+        val pathMatches =
+            causalPairs.keys.filter { (cause, effect) ->
+                predicateEvidenceMatcher?.invoke(passageLower, cause, effect, causalPairs.getValue(cause to effect))
+                    ?: pathEvidenceMatcher?.invoke(passageLower, cause, effect)
+                    ?: (passageLower.indexOf(cause).let { it >= 0 && it < passageLower.indexOf(effect) })
             }
-        }
-        val overallPathScore = if (totalPairs > 0) pathMatches.size.toDouble() / totalPairs else 0.0
+        val overallPathScore = pathMatches.size.toDouble() / maxOf(causalPairs.size, 1)
         val causalScore = 0.7 * nodeMatchScore + 0.3 * overallPathScore
         val combinedScore = semanticBlendWeight * semanticScore + causalBlendWeight * causalScore
         val finalScore = combinedScore + bm25BlendWeight * bm25Score
@@ -188,14 +186,15 @@ class HybridRetriever(
         query: String,
         topK: Int = 5,
     ): List<Map<String, Any>> {
+        if (topK <= 0) return emptyList()
         if (cacheResults) {
-            val cached = queryCache[query]
+            val cached = queryCache[query to topK]
             if (cached != null) {
                 return cached.take(topK)
             }
         }
 
-        val expandedK = topK * rerankingFactor
+        val expandedK = (topK.toLong() * rerankingFactor).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
         val semanticResults =
             try {
                 semanticRetriever.searchWithScores(query, topK = expandedK)
@@ -234,21 +233,41 @@ class HybridRetriever(
             return emptyList()
         }
 
+        val pathLimit =
+            maxOf(
+                3,
+                if (dynamicWeightingEnabled) ceil(gatingPathScale).toInt() else 0,
+                if (confidenceBasedSwitchEnabled) ceil(confidencePathTarget).toInt() else 0,
+            )
+        val discovery = causalDiscovery?.invoke(query, pathLimit)
         val pathNodes =
-            try {
-                graphRetriever.retrievePathNodes(query)
-            } catch (ex: Exception) {
-                logger.error(ex) { "Error retrieving causal nodes" }
-                emptyList()
-            }
+            discovery?.nodeLabels
+                ?: try {
+                    graphRetriever.retrievePathNodeLabels(query)
+                } catch (ex: Exception) {
+                    logger.error(ex) { "Error retrieving causal nodes" }
+                    emptyList()
+                }
         val causalPaths =
-            try {
-                graphRetriever.retrievePaths(query, maxPaths = 3)
-            } catch (ex: Exception) {
-                logger.error(ex) { "Error retrieving causal paths" }
-                emptyList()
+            discovery?.paths
+                ?: try {
+                    graphRetriever.retrievePaths(query, maxPaths = pathLimit)
+                } catch (ex: Exception) {
+                    logger.error(ex) { "Error retrieving causal paths" }
+                    emptyList()
+                }
+        val causalPairs =
+            causalPaths
+                .flatMapTo(linkedSetOf()) { path ->
+                    path.zipWithNext { cause, effect -> cause.lowercase() to effect.lowercase() }
+                }.associateWith { discovery?.predicates?.get(it).orEmpty() }
+        val nodePatterns = pathNodes.associateWith { node -> nodeMentionPattern?.invoke(node.lowercase()) }
+        val matchesByPassage =
+            candidates.keys.associateWith { passage ->
+                val lower = passage.lowercase()
+                pathNodes.filter { node -> nodePatterns[node]?.containsMatchIn(lower) ?: lower.contains(node.lowercase()) }
             }
-        var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, candidates.keys)
+        var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, matchesByPassage, discovery?.closestScores)
         queryWeights = applyConfidenceBasedSwitch(queryWeights, pathNodes, causalPaths)
         queryWeights =
             applyTwoPassAdaptiveWeights(
@@ -256,8 +275,9 @@ class HybridRetriever(
                 topK = topK,
                 candidates = candidates,
                 bm25Scores = bm25Scores,
-                pathNodes = pathNodes,
-                causalPaths = causalPaths,
+                matchesByPassage = matchesByPassage,
+                nodeCount = pathNodes.size,
+                causalPairs = causalPairs,
             )
 
         val scoredResults = mutableListOf<Map<String, Any>>()
@@ -266,8 +286,9 @@ class HybridRetriever(
             val (score, details) =
                 scorePassage(
                     passage = passage,
-                    pathNodes = pathNodes,
-                    causalPaths = causalPaths,
+                    matchedNodes = matchesByPassage.getValue(passage),
+                    nodeCount = pathNodes.size,
+                    causalPairs = causalPairs,
                     semanticScore = semanticScore,
                     bm25Score = keywordScore,
                     semanticBlendWeight = queryWeights.semantic,
@@ -295,7 +316,7 @@ class HybridRetriever(
 
         val sorted = scoredResults.sortedByDescending { it["score"] as Double }
         if (cacheResults) {
-            queryCache[query] = sorted
+            queryCache[query to topK] = sorted
         }
         return sorted.take(topK)
     }
@@ -318,10 +339,12 @@ class HybridRetriever(
         val fallbackMessage =
             "This passage was retrieved as relevant to the query: $query. " +
                 "No detailed scoring information is available."
-        val cached = queryCache[query] ?: return fallbackMessage
         val result =
-            cached.firstOrNull { it["passage"] == passage }
-                ?: return fallbackMessage
+            synchronized(queryCache) {
+                queryCache.entries.toList().asReversed().firstNotNullOfOrNull { (key, results) ->
+                    results.firstOrNull { key.first == query && it["passage"] == passage }
+                }
+            } ?: return fallbackMessage
         val details = result["details"] as Map<*, *>
         val explanation = mutableListOf("Hybrid retrieval explanation for: $query")
         val semanticScore = details["semantic_score"] as? Double ?: 0.0
@@ -361,7 +384,8 @@ class HybridRetriever(
         query: String,
         pathNodes: List<String>,
         causalPaths: List<List<String>>,
-        candidatePassages: Set<String>,
+        matchesByPassage: Map<String, List<String>>,
+        closestScores: List<Double>?,
     ): QueryWeights {
         if (!dynamicWeightingEnabled) {
             return QueryWeights(
@@ -373,8 +397,10 @@ class HybridRetriever(
         }
 
         val pathCountNorm = (causalPaths.size.toDouble() / gatingPathScale).coerceIn(0.0, 1.0)
-        val nodeCoverage = calculateCandidateNodeCoverage(pathNodes, candidatePassages)
-        val ambiguity = estimateQueryAmbiguity(query)
+        val coveredNodes = matchesByPassage.values.flatMapTo(mutableSetOf()) { it }
+        val nodeCoverage = pathNodes.count { it in coveredNodes }.toDouble() / maxOf(pathNodes.size, 1)
+        val ambiguity =
+            estimateQueryAmbiguity(closestScores ?: graphRetriever.retrieveNodes(query, topK = 2, threshold = 0.0).map { it.second })
         val logit =
             (gatingPathCoef * pathCountNorm) +
                 (gatingCoverageCoef * nodeCoverage) -
@@ -433,14 +459,15 @@ class HybridRetriever(
         topK: Int,
         candidates: Map<String, Double>,
         bm25Scores: Map<String, Double>,
-        pathNodes: List<String>,
-        causalPaths: List<List<String>>,
+        matchesByPassage: Map<String, List<String>>,
+        nodeCount: Int,
+        causalPairs: Map<Pair<String, String>, Set<String>>,
     ): QueryWeights {
         if (!twoPassAdaptiveEnabled || candidates.isEmpty()) return current
         val nonBm25Budget = (1.0 - current.bm25).coerceIn(0.0, 1.0)
         val firstPassSemantic = nonBm25Budget * twoPassSemanticPrior
         val firstPassCausal = nonBm25Budget - firstPassSemantic
-        val firstPassTopN = maxOf(1, topK * twoPassTopKMultiplier)
+        val firstPassTopN = (topK.toLong() * twoPassTopKMultiplier).coerceIn(1, candidates.size.toLong()).toInt()
 
         val firstPassRanked =
             candidates
@@ -449,8 +476,9 @@ class HybridRetriever(
                     val (score, details) =
                         scorePassage(
                             passage = passage,
-                            pathNodes = pathNodes,
-                            causalPaths = causalPaths,
+                            matchedNodes = matchesByPassage.getValue(passage),
+                            nodeCount = nodeCount,
+                            causalPairs = causalPairs,
                             semanticScore = semanticScore,
                             bm25Score = bm25Score,
                             semanticBlendWeight = firstPassSemantic,
@@ -498,29 +526,11 @@ class HybridRetriever(
         t: Double,
     ): Double = from + (to - from) * t
 
-    private fun calculateCandidateNodeCoverage(
-        pathNodes: List<String>,
-        candidatePassages: Set<String>,
-    ): Double {
-        if (pathNodes.isEmpty() || candidatePassages.isEmpty()) return 0.0
-        val lowerPassages = candidatePassages.map { it.lowercase() }
-        val coveredNodes =
-            pathNodes.count { node ->
-                val nodeLower = node.lowercase()
-                lowerPassages.any { passage -> passage.contains(nodeLower) }
-            }
-        return coveredNodes.toDouble() / pathNodes.size.toDouble()
-    }
-
-    private fun estimateQueryAmbiguity(query: String): Double {
-        val nodeScores = graphRetriever.retrieveNodes(query, topK = 3, threshold = 0.0)
-        if (nodeScores.isEmpty()) return 1.0
-        val top1 = nodeScores.first().second.coerceAtLeast(0.0)
-        if (nodeScores.size == 1) return (1.0 - top1).coerceIn(0.0, 1.0)
-        val top2 = nodeScores[1].second.coerceAtLeast(0.0)
-        if (top1 <= 1e-9) return 1.0
-        val margin = ((top1 - top2) / top1).coerceIn(0.0, 1.0)
-        return 1.0 - margin
+    private fun estimateQueryAmbiguity(scores: List<Double>): Double {
+        val top1 = scores.firstOrNull() ?: return 1.0
+        if (top1 <= 0.0) return 1.0
+        val top2 = scores.getOrNull(1) ?: return (1.0 - top1).coerceIn(0.0, 1.0)
+        return (top2 / top1).coerceIn(0.0, 1.0)
     }
 
     private fun sigmoid(value: Double): Double {

@@ -2,6 +2,8 @@ package shared.rag.spi.persistence
 
 import com.mongodb.client.model.Filters
 import com.mongodb.client.model.ReplaceOptions
+import com.mongodb.client.model.UpdateOptions
+import com.mongodb.client.model.Updates
 import com.mongodb.kotlin.client.coroutine.MongoClient
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -40,7 +42,7 @@ class MongoDbPersistenceBackend : PersistenceBackendFactory {
             connectionString = connectionString,
             databaseName = database,
             rootDir = rootDir,
-            metadata = config.metadataMap(),
+            checkpointMetadata = config.metadataMap(),
         )
     }
 }
@@ -49,7 +51,7 @@ private class MongoDbPersistenceSession(
     connectionString: String,
     databaseName: String,
     private val rootDir: Path?,
-    private val metadata: Map<String, String>,
+    override val checkpointMetadata: Map<String, String>,
 ) : PersistenceSession {
     private val objectMapper =
         JsonMapper
@@ -105,7 +107,7 @@ private class MongoDbPersistenceSession(
 
     override suspend fun checkpoint(path: String): PersistenceManifest {
         checkOpen()
-        val root = resolvePath(path)
+        val root = resolveCheckpointPath(path)
         resetDirectory(root)
 
         val graphEntries =
@@ -175,7 +177,7 @@ private class MongoDbPersistenceSession(
                 vector = vectorEntries,
                 kv = kvEntries,
                 artifacts = artifactEntries,
-                metadata = metadata,
+                metadata = checkpointMetadata,
             )
         writeJson(root.resolve("manifest.json"), manifest)
         return manifest
@@ -183,7 +185,7 @@ private class MongoDbPersistenceSession(
 
     override suspend fun restore(path: String) {
         checkOpen()
-        val root = resolvePath(path)
+        val root = resolveCheckpointPath(path)
         val manifestPath = root.resolve("manifest.json")
         require(Files.exists(manifestPath)) { "Persistence manifest not found: $manifestPath" }
 
@@ -227,7 +229,7 @@ private class MongoDbPersistenceSession(
         return trimmed
     }
 
-    private fun resolvePath(path: String): Path {
+    override fun resolveCheckpointPath(path: String): Path {
         val raw = Path.of(path)
         return when {
             raw.isAbsolute -> raw.normalize()
@@ -352,8 +354,17 @@ private class MongoGraphStore(
         require(source.isNotBlank()) { "edge source must not be blank" }
         require(target.isNotBlank()) { "edge target must not be blank" }
         runBlocking {
-            upsertNode(source, emptyMap())
-            upsertNode(target, emptyMap())
+            for (id in setOf(source, target)) {
+                nodesCollection.updateOne(
+                    Filters.eq("_id", "$namespace:$id"),
+                    Updates.combine(
+                        Updates.setOnInsert("namespace", namespace),
+                        Updates.setOnInsert("id", id),
+                        Updates.setOnInsert("data_json", "{}"),
+                    ),
+                    UpdateOptions().upsert(true),
+                )
+            }
             val edgeId = "$namespace:$source:$target"
             val document =
                 Document("_id", edgeId)

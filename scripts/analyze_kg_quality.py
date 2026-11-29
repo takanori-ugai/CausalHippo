@@ -243,7 +243,10 @@ def workdir_suffix_from_path(path: Path, system: str, sample_id: str) -> str | N
     if system == "hipporag":
         if "snapshots" in parts:
             i = parts.index("snapshots")
-            return parts[i - 1] if i >= 1 else None
+            suffix = parts[i - 1] if i >= 1 else None
+            if suffix and re.fullmatch(r"(graph|dpr)(_worker\d+)?", suffix):
+                return "hipporag"
+            return suffix
         # Legacy last-sample-wins layout: …/<suffix>/<model>/graph.json
         return parts[-3] if len(parts) >= 3 else None
     if sample_id in parts:

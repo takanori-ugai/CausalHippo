@@ -5,7 +5,7 @@ import hipporag.utils.QuerySolution
 import hipporag.utils.RagQaResult
 
 /**
- * Lightweight DPR-only RAG wrapper over [HippoRag].
+ * Lightweight DPR-only RAG wrapper over [HippoRagEngine].
  *
  * This variant skips graph-based retrieval and relies on dense passage retrieval.
  */
@@ -18,7 +18,7 @@ class StandardRag(
     embeddingBaseUrl: String? = null,
 ) {
     private val hippoRag =
-        HippoRag(
+        HippoRagEngine(
             initialConfig = config,
             saveDir = saveDir,
             llmModelName = llmModelName,
@@ -29,7 +29,7 @@ class StandardRag(
 
     /**
      * Indexes documents for DPR-only retrieval.
-     * Note: this delegates to [HippoRag.index], which runs OpenIE + graph construction even though DPR-only
+     * Note: this delegates to [HippoRagEngine.index], which runs OpenIE + graph construction even though DPR-only
      * retrieval does not use the graph. This keeps the index compatible with graph-based retrieval if needed.
      */
     fun index(docs: List<String>) {
