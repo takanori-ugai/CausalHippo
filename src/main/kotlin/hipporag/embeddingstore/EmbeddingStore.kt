@@ -4,6 +4,7 @@ import hipporag.embeddingmodel.BaseEmbeddingModel
 import hipporag.utils.EmbeddingRow
 import hipporag.utils.computeMdHashId
 import hipporag.utils.jsonWithDefaults
+import hipporag.utils.replaceIndexText
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Serializable
 import java.io.File
@@ -204,15 +205,7 @@ class EmbeddingStore(
             return
         }
 
-        val json = jsonWithDefaults { ignoreUnknownKeys = true }
-        val data =
-            runCatching {
-                json.decodeFromString(EmbeddingStoreData.serializer(), file.readText())
-            }.getOrElse { e ->
-                logger.error(e) { "Failed to load embedding store from $filename; starting fresh." }
-                rebuildIndexes()
-                return
-            }
+        val data = readValidated(file, namespace)
 
         hashIds.clear()
         texts.clear()
@@ -241,30 +234,24 @@ class EmbeddingStore(
                 embeddings = embeddings.map { it.toList() },
             )
         val json = jsonWithDefaults { prettyPrint = false }
-        val target = File(filename)
-        val tmp = File("$filename.tmp")
-        tmp.writeText(json.encodeToString(EmbeddingStoreData.serializer(), data))
-        try {
-            java.nio.file.Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            logger.warn { "Atomic move not supported; falling back to non-atomic replace." }
-            java.nio.file.Files.move(
-                tmp.toPath(),
-                target.toPath(),
-                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
-            )
-        }
+        File(filename).replaceIndexText(json.encodeToString(EmbeddingStoreData.serializer(), data))
         logger.info { "Saved ${hashIds.size} records to $filename" }
     }
 
     companion object {
-        internal fun validateFile(file: File): Pair<Set<String>, Int?> {
+        internal fun validateFile(
+            file: File,
+            namespace: String,
+        ): Pair<Set<String>, Int?> {
             if (!file.exists()) return emptySet<String>() to null
+            val data = readValidated(file, namespace)
+            return data.hashIds.toSet() to data.embeddings.firstOrNull()?.size
+        }
+
+        private fun readValidated(
+            file: File,
+            namespace: String,
+        ): EmbeddingStoreData {
             val data =
                 jsonWithDefaults { ignoreUnknownKeys = true }
                     .decodeFromString(EmbeddingStoreData.serializer(), file.readText())
@@ -273,10 +260,11 @@ class EmbeddingStore(
                 "Misaligned embedding store: $file"
             }
             require(
-                data.hashIds.toSet().size == data.hashIds.size &&
+                data.hashIds.indices.all { data.hashIds[it] == computeMdHashId(data.texts[it], "$namespace-") } &&
+                    data.hashIds.toSet().size == data.hashIds.size &&
                     data.embeddings.all { it.isNotEmpty() && it.size == dimension && it.all(Double::isFinite) },
             ) { "Invalid embedding store: $file" }
-            return data.hashIds.toSet() to dimension
+            return data
         }
     }
 

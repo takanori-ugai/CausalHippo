@@ -395,7 +395,7 @@ object UnifiedRagFactory {
             overrides.string("openAiApiKey")?.let { openAiApiKey = it }
             overrides.string("rerankDspyFilePath")?.let { rerankDspyFilePath = it }
             overrides.int("retrievalTopK")?.let { retrievalTopK = it.coerceAtLeast(1) }
-            overrides.int("qaTopK")?.let { qaTopK = it.coerceAtLeast(1) }
+            overrides.int("qaTopK")?.let { qaTopK = it.coerceAtLeast(0) }
         }
     }
 
