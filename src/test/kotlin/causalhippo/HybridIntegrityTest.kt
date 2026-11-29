@@ -66,6 +66,43 @@ class HybridIntegrityTest {
     }
 
     @Test
+    fun phaseFourCountsSharedDirectedEdgesOnceAndAveragesOnlyFirstPassLeaders() {
+        val semantic = mockk<SemanticRetriever>()
+        val leader = "Rain causes flooding."
+        every { semantic.searchWithScores(any(), any()) } returns listOf(leader to 1.0, "Weather report." to 0.8)
+        val nodes = listOf("rain", "flooding", "erosion")
+        val paths = listOf(nodes.take(2), nodes)
+        for (sampleSize in 1..2) {
+            val retriever =
+                HybridRetriever(
+                    semanticRetriever = semantic,
+                    graphRetriever = mockk(),
+                    semanticWeight = 0.4,
+                    causalWeight = 0.5,
+                    bm25Weight = 0.1,
+                    minCausalMatches = 0,
+                    twoPassAdaptiveEnabled = true,
+                    twoPassTopKMultiplier = sampleSize,
+                    pathEvidenceMatcher = ::supportsDirectedRelation,
+                    causalDiscovery = { _, _ -> CausalDiscovery(nodes, paths, emptyList()) },
+                )
+            val result = retriever.retrieveWithDetails("rain", 1).single()
+            assertEquals(leader, result["passage"])
+            val details = result["details"] as Map<*, *>
+            val diagnostics = details["weight_diagnostics"] as Map<*, *>
+            assertEquals(0.5, details["path_score"])
+            val agreement = (0.7 * 2 / 3 + 0.3 / 2) / sampleSize
+            val target = 0.9 * agreement
+            val adapted = 0.5 + 0.7 * (target - 0.5)
+            assertEquals(agreement, diagnostics["two_pass_causal_agreement"] as Double, 1e-12)
+            assertEquals(target, diagnostics["two_pass_target_causal_weight"] as Double, 1e-12)
+            assertEquals(adapted, details["causal_weight"] as Double, 1e-12)
+            assertEquals(0.9 - adapted, details["semantic_weight"] as Double, 1e-12)
+            assertEquals(0.1, details["bm25_weight"])
+        }
+    }
+
+    @Test
     fun phaseTwoUsesOneDiscoveryAndKeepsTheLexicalBudgetFixed() {
         val graph = DirectedGraph()
         val effects = listOf("flooding", "erosion", "landslide", "runoff")

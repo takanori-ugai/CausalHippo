@@ -110,7 +110,7 @@ class HybridRetriever(
     private fun scorePassage(
         passage: String,
         pathNodes: List<String>,
-        causalPaths: List<List<String>>,
+        causalPairs: Set<Pair<String, String>>,
         semanticScore: Double = 0.0,
         bm25Score: Double = 0.0,
         semanticBlendWeight: Double = semanticWeight,
@@ -121,21 +121,12 @@ class HybridRetriever(
         val matchedNodes = pathNodes.filter { passageLower.contains(it.lowercase()) }
         val nodeMatchScore = matchedNodes.size.toDouble() / maxOf(pathNodes.size, 1)
 
-        val pathMatches = mutableListOf<Pair<String, String>>()
-        var totalPairs = 0
-        for (path in causalPaths) {
-            if (path.size < 2) continue
-            for (i in 0 until path.size - 1) {
-                val cause = path[i].lowercase()
-                val effect = path[i + 1].lowercase()
-                totalPairs += 1
-                val matched =
-                    pathEvidenceMatcher?.invoke(passageLower, cause, effect)
-                        ?: (passageLower.indexOf(cause).let { it >= 0 && it < passageLower.indexOf(effect) })
-                if (matched) pathMatches.add(cause to effect)
+        val pathMatches =
+            causalPairs.filter { (cause, effect) ->
+                pathEvidenceMatcher?.invoke(passageLower, cause, effect)
+                    ?: (passageLower.indexOf(cause).let { it >= 0 && it < passageLower.indexOf(effect) })
             }
-        }
-        val overallPathScore = if (totalPairs > 0) pathMatches.size.toDouble() / totalPairs else 0.0
+        val overallPathScore = pathMatches.size.toDouble() / maxOf(causalPairs.size, 1)
         val causalScore = 0.7 * nodeMatchScore + 0.3 * overallPathScore
         val combinedScore = semanticBlendWeight * semanticScore + causalBlendWeight * causalScore
         val finalScore = combinedScore + bm25BlendWeight * bm25Score
@@ -261,6 +252,10 @@ class HybridRetriever(
                     logger.error(ex) { "Error retrieving causal paths" }
                     emptyList()
                 }
+        val causalPairs =
+            causalPaths.flatMapTo(linkedSetOf()) { path ->
+                path.zipWithNext { cause, effect -> cause.lowercase() to effect.lowercase() }
+            }
         var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, candidates.keys, discovery?.closestScores)
         queryWeights = applyConfidenceBasedSwitch(queryWeights, pathNodes, causalPaths)
         queryWeights =
@@ -270,7 +265,7 @@ class HybridRetriever(
                 candidates = candidates,
                 bm25Scores = bm25Scores,
                 pathNodes = pathNodes,
-                causalPaths = causalPaths,
+                causalPairs = causalPairs,
             )
 
         val scoredResults = mutableListOf<Map<String, Any>>()
@@ -280,7 +275,7 @@ class HybridRetriever(
                 scorePassage(
                     passage = passage,
                     pathNodes = pathNodes,
-                    causalPaths = causalPaths,
+                    causalPairs = causalPairs,
                     semanticScore = semanticScore,
                     bm25Score = keywordScore,
                     semanticBlendWeight = queryWeights.semantic,
@@ -451,7 +446,7 @@ class HybridRetriever(
         candidates: Map<String, Double>,
         bm25Scores: Map<String, Double>,
         pathNodes: List<String>,
-        causalPaths: List<List<String>>,
+        causalPairs: Set<Pair<String, String>>,
     ): QueryWeights {
         if (!twoPassAdaptiveEnabled || candidates.isEmpty()) return current
         val nonBm25Budget = (1.0 - current.bm25).coerceIn(0.0, 1.0)
@@ -467,7 +462,7 @@ class HybridRetriever(
                         scorePassage(
                             passage = passage,
                             pathNodes = pathNodes,
-                            causalPaths = causalPaths,
+                            causalPairs = causalPairs,
                             semanticScore = semanticScore,
                             bm25Score = bm25Score,
                             semanticBlendWeight = firstPassSemantic,
