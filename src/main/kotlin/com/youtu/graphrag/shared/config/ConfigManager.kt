@@ -91,6 +91,16 @@ class ConfigManager private constructor(
         logger.info { "Configuration loaded successfully from $configPath" }
     }
 
+    internal fun configuredSchema(
+        datasetName: String,
+        rootDir: Path,
+    ): Path? =
+        datasets[datasetName]
+            ?.schemaPath
+            ?.takeIf { it.isNotBlank() }
+            ?.let { rootDir.resolve(it) }
+            ?.takeIf(Files::isRegularFile)
+
     fun getDatasetConfig(datasetName: String): DatasetConfig =
         requireNotNull(datasets[datasetName]) {
             "Dataset '$datasetName' not found in configuration"
@@ -108,25 +118,30 @@ class ConfigManager private constructor(
         category: String,
         promptType: String,
         variables: Map<String, Any?>,
-    ): String {
-        val template = getPrompt(category, promptType)
-        val rendered =
-            PLACEHOLDER_REGEX.replace(template) { matchResult ->
-                val key = matchResult.groupValues[1]
-                if (variables.containsKey(key)) {
-                    variables[key]?.toString() ?: ""
-                } else {
-                    matchResult.value
+    ): String = renderPrompt(getPrompt(category, promptType), variables, "$category.$promptType")
+
+    internal fun renderPrompt(
+        template: String,
+        variables: Map<String, Any?>,
+        name: String,
+    ): String =
+        PLACEHOLDER_REGEX.replace(template) { match ->
+            when (match.value) {
+                "{{" -> {
+                    "{"
+                }
+
+                "}}" -> {
+                    "}"
+                }
+
+                else -> {
+                    val key = match.groupValues[1]
+                    require(key in variables) { "Missing variable '$key' for prompt $name" }
+                    variables[key]?.toString().orEmpty()
                 }
             }
-
-        val missing = PLACEHOLDER_REGEX.find(rendered)?.groupValues?.get(1)
-        require(missing == null) {
-            "Missing variable '$missing' for prompt $category.$promptType"
         }
-
-        return rendered
-    }
 
     fun overrideConfig(overrides: Map<String, Any?>) {
         deepMerge(rawConfig, overrides)
@@ -196,6 +211,7 @@ class ConfigManager private constructor(
         val validRetrievalStrategies =
             setOf(
                 "lexical_triple",
+                "semantic_entity",
                 "semantic_triple",
                 "path_expand",
                 "community_triple",
@@ -304,7 +320,7 @@ class ConfigManager private constructor(
 
     companion object {
         private const val DEFAULT_CONFIG_PATH = "config/base_config.json"
-        private val PLACEHOLDER_REGEX = Regex("\\{([a-zA-Z0-9_]+)}")
+        private val PLACEHOLDER_REGEX = Regex("""\{\{|}}|\{([a-zA-Z0-9_]+)}""")
         private val NON_NORMALIZED_MAP_KEYS = setOf("weights", "datasets", "prompts")
         private val RECURSIVELY_PRESERVED_MAP_KEYS = setOf("prompts")
 

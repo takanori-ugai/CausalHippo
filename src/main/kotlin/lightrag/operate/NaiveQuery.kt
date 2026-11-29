@@ -1,18 +1,11 @@
 package lightrag.operate
 
-import dev.langchain4j.data.message.SystemMessage
-import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
-import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.chat.response.StreamingChatResponseHandler // Corrected import
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import lightrag.core.CacheData
 import lightrag.core.QueryParam
 import lightrag.core.QueryParamCache
@@ -77,7 +70,7 @@ private suspend fun getVectorContext(
     // Not used in naive, so omitting for now
 ): List<Map<String, Any?>> {
     try {
-        val searchTopK = queryParam.chunkTopK.coerceAtMost(queryParam.topK)
+        val searchTopK = if (queryParam.chunkTopK == 0) queryParam.topK else queryParam.chunkTopK
         val cosineThreshold = chunksVdb.cosineBetterThanThreshold // Assuming this exists
 
         val results = chunksVdb.query(query, searchTopK)
@@ -98,7 +91,7 @@ private suspend fun getVectorContext(
                         "source_type" to "vector",
                         "chunk_id" to (result["id"] ?: result["chunk_id"]),
                     )
-                validChunks.add(chunkWithMetadata)
+                validChunks.add(chunkWithMetadata + result.filterKeys { it == "content_headings" })
             }
         }
 
@@ -137,9 +130,6 @@ fun generateReferenceListFromChunks(chunks: List<Map<String, Any?>>): Pair<List<
     return references to withReferences
 }
 
-// Simplified version of python's process_chunks_unified, focusing on truncation
-// This will just apply token limit, no reranking for now.
-
 /**
  * Processes a list of chunks to fit within a token limit.
  * @param query The query string.
@@ -154,7 +144,6 @@ fun generateReferenceListFromChunks(chunks: List<Map<String, Any?>>): Pair<List<
  */
 fun processChunksUnified(
     query: String,
-    // Not directly used in this simplified version for reranking, but kept for signature
     uniqueChunks: List<Map<String, Any?>>,
     queryParam: QueryParam,
     globalConfig: Map<String, Any?>,
@@ -163,15 +152,23 @@ fun processChunksUnified(
     chunkTokenLimit: Int,
     tokenizer: ((String) -> List<Int>),
     decoder: ((List<Int>) -> String),
+): List<Map<String, Any?>> = rankAndLimitChunks(query, uniqueChunks, queryParam, globalConfig, chunkTokenLimit)
+
+internal fun rankAndLimitChunks(
+    query: String,
+    uniqueChunks: List<Map<String, Any?>>,
+    queryParam: QueryParam,
+    globalConfig: Map<String, Any?>,
+    chunkTokenLimit: Int,
 ): List<Map<String, Any?>> {
     val resultChunks = mutableListOf<Map<String, Any?>>()
     var currentTokens = 0
     val tokenModel = (globalConfig["tiktoken_model"] as? String)?.ifBlank { DEFAULT_TIKTOKEN_MODEL } ?: DEFAULT_TIKTOKEN_MODEL
 
-    // Ensure chunks are unique by content, preserving order
-    val distinctChunks = uniqueChunks.distinctBy { it["content"] as? String }
+    // Keep distinct sources even when their text is identical.
+    val distinctChunks = uniqueChunks.distinctBy { it["chunk_id"] ?: it["id"] ?: it["content"] }
 
-    for (chunk in distinctChunks) {
+    for (chunk in rankChunks(query, distinctChunks, queryParam, globalConfig)) {
         val content = chunk["content"] as? String ?: ""
         val chunkTokens = countTokensWithJTokKit(content, tokenModel)
 
@@ -345,19 +342,29 @@ fun removeThinkTags(text: String): String {
  * @param params The parameters for the query.
  * @return The query result.
  */
-suspend fun naiveQuery(params: NaiveQueryParams): QueryResult? {
+suspend fun naiveQuery(
+    params: NaiveQueryParams,
+    candidates: List<Map<String, Any?>>? = null,
+): QueryResult? {
     if (params.query.isBlank()) return QueryResult(content = Prompts.FAIL_RESPONSE)
 
-    val model = resolveNaiveModel(params) ?: return QueryResult(content = "Error: No LLM model configured.")
-    val chunks = getVectorContext(params.query, params.chunksVdb, params.queryParam)
+    val chunks = candidates ?: getVectorContext(params.query, params.chunksVdb, params.queryParam)
     if (chunks.isEmpty()) return null
 
     val promptContext = buildNaivePromptContext(params, chunks) ?: return QueryResult(content = Prompts.FAIL_RESPONSE)
-    if (params.queryParam.onlyNeedContext) return QueryResult(content = promptContext.contextContent, rawData = promptContext.rawData)
+    if (params.queryParam.onlyNeedContext &&
+        !params.queryParam.onlyNeedPrompt
+    ) {
+        return QueryResult(content = promptContext.contextContent, rawData = promptContext.rawData)
+    }
     if (params.queryParam.onlyNeedPrompt) return QueryResult(content = promptContext.promptContent, rawData = promptContext.rawData)
 
+    if (promptContext.contextContent.isEmpty()) return QueryResult(content = Prompts.FAIL_RESPONSE, rawData = promptContext.rawData)
+
+    val model =
+        resolveNaiveModel(params) ?: return QueryResult(content = "Error: No LLM model configured.", rawData = promptContext.rawData)
     val cached =
-        if (params.queryParam.stream) {
+        if (params.queryParam.stream || params.queryParam.conversationHistory.isNotEmpty()) {
             null
         } else {
             handleCache(params.hashingKv, promptContext.argsHash, promptContext.userQuery, params.queryParam.mode, "query")
@@ -379,13 +386,6 @@ private fun resolveNaiveModel(params: NaiveQueryParams): ChatModel? {
     return model
 }
 
-private fun buildUserPromptStr(queryParam: QueryParam): String =
-    if (!queryParam.userPrompt.isNullOrBlank()) {
-        "\n\n${queryParam.userPrompt}"
-    } else {
-        "n/a"
-    }
-
 private fun maxTokens(params: NaiveQueryParams): Int =
     params.queryParam.maxTotalTokens.coerceAtMost(
         (params.globalConfig["max_total_tokens"] as? Int) ?: DEFAULT_MAX_TOTAL_TOKENS,
@@ -406,11 +406,11 @@ private fun buildNaivePromptContext(
     chunks: List<Map<String, Any?>>,
 ): PromptContext? {
     val tokenizer = params.tokenizer
-    val decoder = params.decoder
     val maxTotalTokens = maxTokens(params)
-    val userPromptStr = buildUserPromptStr(params.queryParam)
+    val userPromptStr = params.queryParam.userPromptSlot(params.globalConfig)
     val responseType = params.queryParam.responseType ?: "Multiple Paragraphs"
-    val sysPromptTemplate = params.systemPrompt ?: Prompts.NAIVE_RAG_RESPONSE
+    val sysPromptTemplate =
+        (params.systemPrompt ?: params.queryParam.systemPrompt)?.takeIf { it.isNotEmpty() } ?: Prompts.NAIVE_RAG_RESPONSE
 
     val availableChunkTokens =
         calculateAvailableChunkTokens(
@@ -422,28 +422,21 @@ private fun buildNaivePromptContext(
             userQuery = params.query,
         )
 
+    val candidates = chunks.distinctBy { it["chunk_id"] ?: it["id"] ?: it["content"] }
+    val ranked = rankChunks(params.query, candidates, params.queryParam, params.globalConfig)
     val processedChunks =
-        processChunksUnified(
-            query = params.query,
-            uniqueChunks = chunks,
-            queryParam = params.queryParam,
-            globalConfig = params.globalConfig,
-            sourceType = "vector",
-            chunkTokenLimit = availableChunkTokens,
-            tokenizer = tokenizer,
-            decoder = decoder,
-        )
+        fittingPrefix(ranked) { rows ->
+            val (references, cited) = generateReferenceListFromChunks(rows)
+            tokenizer(buildContextContent(cited, references)).size <= availableChunkTokens
+        }
     val (referenceList, processedChunksWithRefIds) = generateReferenceListFromChunks(processedChunks)
     val rawData = buildRawData(chunks, processedChunksWithRefIds, referenceList)
-    val contextContent = buildContextContent(processedChunksWithRefIds, referenceList)
+    val contextContent = if (processedChunks.isEmpty()) "" else buildContextContent(processedChunksWithRefIds, referenceList)
 
     val sysPrompt =
-        sysPromptTemplate
-            .replace("{response_type}", responseType)
-            .replace("{user_prompt}", userPromptStr)
-            .replace("{content_data}", contextContent)
+        renderSlots(sysPromptTemplate, "response_type" to responseType, "user_prompt" to userPromptStr, "content_data" to contextContent)
 
-    val promptContent = listOf(sysPrompt, "---User Query---", params.query).joinToString("\n\n")
+    val promptContent = promptPreview(sysPrompt, params.query)
     val argsHash = computeArgsHash(params, maxTotalTokens, promptContent)
 
     return PromptContext(
@@ -466,10 +459,7 @@ private fun calculateAvailableChunkTokens(
     userQuery: String,
 ): Int {
     val preSysPrompt =
-        sysPromptTemplate
-            .replace("{response_type}", responseType)
-            .replace("{user_prompt}", userPromptStr)
-            .replace("{content_data}", "")
+        renderSlots(sysPromptTemplate, "response_type" to responseType, "user_prompt" to userPromptStr, "content_data" to "")
     val sysPromptTokens = tokenizer(preSysPrompt).size
     val queryTokens = tokenizer(userQuery).size
     val bufferTokens = 200
@@ -509,26 +499,12 @@ private fun buildRawData(
 private fun buildContextContent(
     processedChunksWithRefIds: List<Map<String, Any?>>,
     referenceList: List<Map<String, String>>,
-): String {
-    val chunksContext =
-        processedChunksWithRefIds.map {
-            ChunkContext(
-                referenceId = it["reference_id"] as? String,
-                content = it["content"] as? String,
-            )
-        }
-
-    val textUnitsStr = Json.encodeToString(chunksContext)
-    val referenceListStr =
-        referenceList.joinToString("\n") { ref ->
-            "[${ref["reference_id"]}] ${ref["file_path"]}"
-        }
-
-    val naiveContextTemplate = Prompts.NAIVE_QUERY_CONTEXT
-    return naiveContextTemplate
-        .replace("{text_chunks_str}", textUnitsStr)
-        .replace("{reference_list_str}", referenceListStr)
-}
+): String =
+    renderSlots(
+        Prompts.NAIVE_QUERY_CONTEXT,
+        "text_chunks_str" to chunkLines(processedChunksWithRefIds),
+        "reference_list_str" to referenceLines(referenceList),
+    )
 
 private fun computeArgsHash(
     params: NaiveQueryParams,
@@ -567,31 +543,7 @@ private suspend fun streamNaiveQuery(
     }
     logger.trace { "SysPrompt: ${promptContext.sysPrompt}" }
     logger.trace { "UserPrompt: ${promptContext.userQuery}" }
-    val responseFlow =
-        flow {
-            val channel = Channel<String>(Channel.UNLIMITED)
-
-            streamingModel.chat(
-                listOf(SystemMessage(promptContext.sysPrompt), UserMessage(promptContext.userQuery)),
-                object : StreamingChatResponseHandler {
-                    override fun onPartialResponse(partialResponse: String) {
-                        channel.trySend(partialResponse)
-                    }
-
-                    override fun onCompleteResponse(response: ChatResponse) {
-                        channel.close()
-                    }
-
-                    override fun onError(error: Throwable) {
-                        channel.close(error)
-                    }
-                },
-            )
-
-            for (token in channel) {
-                emit(token)
-            }
-        }
+    val responseFlow = streamMessages(streamingModel, params.queryParam.finalMessages(promptContext.sysPrompt, promptContext.userQuery))
     return QueryResult(responseIterator = responseFlow, rawData = promptContext.rawData, isStreaming = true)
 }
 
@@ -604,7 +556,7 @@ private suspend fun runNaiveQuery(
         try {
             logger.trace { "SysPrompt: ${promptContext.sysPrompt}" }
             logger.trace { "UserPrompt: ${promptContext.userQuery}" }
-            val chatResponse = model.chat(listOf(SystemMessage(promptContext.sysPrompt), UserMessage(promptContext.userQuery)))
+            val chatResponse = model.chat(params.queryParam.finalMessages(promptContext.sysPrompt, promptContext.userQuery))
             chatResponse.aiMessage()?.text() ?: ""
         } catch (e: IllegalStateException) {
             logger.error(e) { "Illegal state generating response in naiveQuery" }
@@ -614,19 +566,14 @@ private suspend fun runNaiveQuery(
             "Error generating response."
         }
 
-    if (responseContent.length > promptContext.sysPrompt.length) {
+    if (responseContent.startsWith(promptContext.sysPrompt)) {
         responseContent =
-            responseContent
-                .replace(promptContext.sysPrompt, "")
-                .replace("user", "")
-                .replace("model", "")
-                .replace(promptContext.userQuery, "")
-                .replace("<system>", "")
-                .replace("</system>", "")
-                .trim()
+            responseContent.removePrefix(promptContext.sysPrompt).trimStart()
     }
 
-    saveQueryCache(params, promptContext.argsHash, responseContent, promptContext.userQuery, promptContext.maxTotalTokens)
+    if (params.queryParam.conversationHistory.isEmpty()) {
+        saveQueryCache(params, promptContext.argsHash, responseContent, promptContext.userQuery, promptContext.maxTotalTokens)
+    }
 
     return QueryResult(content = responseContent, rawData = promptContext.rawData)
 }
