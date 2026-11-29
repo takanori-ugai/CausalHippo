@@ -31,9 +31,22 @@ class DSPyFilter(
     private val factReader =
         JsonMapper
             .builder()
-            .enable(JsonReadFeature.ALLOW_SINGLE_QUOTES, JsonReadFeature.ALLOW_TRAILING_COMMA)
+            .enable(JsonReadFeature.ALLOW_TRAILING_COMMA)
             .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
             .build()
+    private val simpleEscapes =
+        mapOf(
+            '\\' to '\\',
+            '\'' to '\'',
+            '"' to '"',
+            'a' to '\u0007',
+            'b' to '\b',
+            'f' to '\u000c',
+            'n' to '\n',
+            'r' to '\r',
+            't' to '\t',
+            'v' to '\u000b',
+        )
     private val fieldHeader = Regex("""(?m)^[ \t]*\[\[ ## (\w+) ## \]\][ \t]*\r?$""")
 
     private val oneInputTemplate =
@@ -141,7 +154,8 @@ class DSPyFilter(
                     .removePrefix("```")
                     .removeSuffix("```")
                     .trim()
-            val rows = runCatching { factReader.readTree(tupleDelimitersToArrays(text))?.get("fact") }.getOrNull() ?: continue
+            val parsed = runCatching { factReader.readTree(text) }.recoverCatching { factReader.readTree(pythonFactJson(text)) }.getOrNull()
+            val rows = parsed?.get("fact") ?: continue
             if (!rows.isArray) continue
             return rows.mapNotNull { row ->
                 if (!row.isArray || row.size() != 3 || row.any { !it.isString || it.asString().isBlank() }) return@mapNotNull null
@@ -151,30 +165,81 @@ class DSPyFilter(
         return emptyList()
     }
 
-    // Python Fact literals may contain tuples. Convert only delimiters outside quoted field values.
-    private fun tupleDelimitersToArrays(text: String): String {
-        if ('(' !in text) return text
-        var quote: Char? = null
-        var escaped = false
-        return buildString {
-            for (char in text) {
-                if (quote != null) {
-                    append(char)
-                    if (!escaped && char == quote) quote = null
-                    escaped = !escaped && char == '\\'
-                } else {
-                    if (char == '\'' || char == '"') quote = char
-                    val delimiter =
-                        when (char) {
-                            '(' -> '['
-                            ')' -> ']'
-                            else -> char
+    // Translate Python literal syntax into JSON tokens without evaluating model output.
+    private fun pythonFactJson(text: String): String =
+        buildString {
+            var i = 0
+            while (i < text.length) {
+                when (val token = text[i++]) {
+                    '(' -> {
+                        append('[')
+                    }
+
+                    ')' -> {
+                        append(']')
+                    }
+
+                    '\'', '"' -> {
+                        val value = StringBuilder()
+                        while (i < text.length && text[i] != token) {
+                            val c = text[i++]
+                            if (c != '\\') {
+                                value.append(c)
+                                continue
+                            }
+                            val escape = text[i++]
+                            val simple = simpleEscapes[escape]
+                            if (simple != null) {
+                                value.append(simple)
+                                continue
+                            }
+                            when (escape) {
+                                '\n' -> {
+                                    continue
+                                }
+
+                                'x', 'u', 'U' -> {
+                                    val digits =
+                                        when (escape) {
+                                            'x' -> 2
+                                            'u' -> 4
+                                            else -> 8
+                                        }
+                                    val hex = text.substring(i, i + digits)
+                                    require(hex.all { it.digitToIntOrNull(16) != null })
+                                    value.appendCodePoint(hex.toInt(16))
+                                    i += digits
+                                }
+
+                                in '0'..'7' -> {
+                                    val start = i - 1
+                                    while (i < text.length && i - start < 3 && text[i] in '0'..'7') i++
+                                    value.append(text.substring(start, i).toInt(8).toChar())
+                                }
+
+                                'N' -> {
+                                    require(text[i++] == '{')
+                                    val end = text.indexOf('}', i)
+                                    value.appendCodePoint(Character.codePointOf(text.substring(i, end)))
+                                    i = end + 1
+                                }
+
+                                else -> {
+                                    value.append('\\').append(escape)
+                                }
+                            }
                         }
-                    append(delimiter)
+                        require(i < text.length)
+                        i++
+                        append(JsonPrimitive(value.toString()))
+                    }
+
+                    else -> {
+                        append(token)
+                    }
                 }
             }
         }
-    }
 
     private fun fillTemplate(
         template: String,

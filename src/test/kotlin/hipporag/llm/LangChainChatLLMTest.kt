@@ -5,8 +5,8 @@ import dev.langchain4j.data.message.ChatMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
 import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.openai.OpenAiChatRequestParameters
 import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatModel
+import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatRequestParameters
 import hipporag.utils.Message
 import io.mockk.every
 import io.mockk.mockk
@@ -25,7 +25,15 @@ class LangChainChatLLMTest {
             every { model.chat(capture(request)) } returns response
             LangChainChatLLM(model).inferWithMaxTokens(listOf(Message("user", "filter")), 512)
             val parameters = request.captured.parameters()
-            val limit = if (parameters is OpenAiChatRequestParameters) parameters.maxCompletionTokens() else parameters.maxOutputTokens()
+            val limit =
+                if (model is OpenAiOfficialChatModel) {
+                    OpenAiOfficialChatRequestParameters.EMPTY
+                        .overrideWith(
+                            parameters,
+                        ).maxCompletionTokens()
+                } else {
+                    parameters.maxOutputTokens()
+                }
             assertEquals(512, limit)
         }
     }

@@ -205,7 +205,7 @@ class HippoRag(
                 "fact",
             )
 
-        if (!globalConfig.forceIndexFromScratch && File(workingDir, "graph.json").exists()) {
+        if (!globalConfig.forceIndexFromScratch) {
             graph.validateEmbeddingIds(
                 chunkEmbeddingStore.getAllIds(),
                 entityEmbeddingStore.getAllIds(),

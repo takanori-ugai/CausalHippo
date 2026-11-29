@@ -46,30 +46,23 @@ class LangChainEmbeddingFactory : EmbeddingModelFactory {
         } else if (provider != null && provider !in setOf("openai", "ollama", "gemini", "google", "google_gemini")) {
             logger.warn { "Unknown embedding provider '$provider'. Falling back to OpenAI-compatible settings." }
         }
-        return when {
-            provider == "azure" -> {
-                error(
-                    "Azure OpenAI embeddings are not supported by this factory after the SDK switch. " +
-                        "Restore Azure handling or use embeddingProvider=openai/ollama with matching settings.",
-                )
-            }
-
-            provider == "ollama" -> {
+        val (resolvedProvider, modelName) = embeddingIdentity(globalConfig, embeddingModelName)
+        return when (resolvedProvider) {
+            "ollama" -> {
                 val baseUrl =
                     globalConfig.ollamaBaseUrl
                         ?: globalConfig.embeddingBaseUrl
                         ?: "http://localhost:11434"
-                val model = globalConfig.ollamaEmbeddingModelName ?: embeddingModelName
                 val delegate =
                     OllamaEmbeddingModel
                         .builder()
                         .baseUrl(baseUrl)
-                        .modelName(model)
+                        .modelName(modelName)
                         .build()
                 LangChainEmbeddingModel(delegate)
             }
 
-            provider in setOf("gemini", "google", "google_gemini") -> {
+            "gemini" -> {
                 val apiKey =
                     globalConfig.openAiApiKey
                         ?: System.getenv("GEMINI_API_KEY")
@@ -84,25 +77,6 @@ class LangChainEmbeddingFactory : EmbeddingModelFactory {
                 LangChainEmbeddingModel(builder.build())
             }
 
-            isLikelyOllamaBaseUrl(globalConfig.embeddingBaseUrl) -> {
-                logger.warn {
-                    "Ambiguous embedding provider. 'ollama' detected in embeddingBaseUrl, " +
-                        "but embeddingProvider is not explicitly 'ollama'. Defaulting to Ollama."
-                }
-                val baseUrl =
-                    globalConfig.ollamaBaseUrl
-                        ?: globalConfig.embeddingBaseUrl
-                        ?: "http://localhost:11434"
-                val model = globalConfig.ollamaEmbeddingModelName ?: embeddingModelName
-                val delegate =
-                    OllamaEmbeddingModel
-                        .builder()
-                        .baseUrl(baseUrl)
-                        .modelName(model)
-                        .build()
-                LangChainEmbeddingModel(delegate)
-            }
-
             else -> {
                 val apiKey =
                     globalConfig.openAiApiKey ?: System.getenv("OPENAI_API_KEY")
@@ -114,11 +88,15 @@ class LangChainEmbeddingFactory : EmbeddingModelFactory {
         }
     }
 
-    private fun isLikelyOllamaBaseUrl(baseUrl: String?): Boolean {
-        if (baseUrl.isNullOrBlank()) return false
-        return runCatching {
-            val uri = URI(baseUrl)
-            uri.port == 11434
-        }.getOrDefault(false)
+    companion object {
+        internal fun embeddingIdentity(
+            config: BaseConfig,
+            model: String = config.embeddingModelName,
+        ): Pair<String, String> {
+            val provider = config.embeddingProvider?.lowercase()
+            if (provider in setOf("gemini", "google", "google_gemini")) return "gemini" to model
+            val ollama = provider == "ollama" || runCatching { URI(config.embeddingBaseUrl.orEmpty()).port == 11434 }.getOrDefault(false)
+            return if (ollama) "ollama" to (config.ollamaEmbeddingModelName ?: model) else "openai" to model
+        }
     }
 }

@@ -34,6 +34,54 @@ class IndexIntegrityTest {
     private val second = "Alpha connects to Gamma."
 
     @Test
+    fun missingPopulatedGraphFailsBeforeRetrievalCanOverwriteIt() =
+        withRag { config, _ ->
+            HippoRAG(config).upsert(first)
+            val graph = Path.of(config.saveDir, "test_test/graph.json")
+            Files.delete(graph)
+            assertFails { HippoRAG(config) }
+            assertTrue(Files.notExists(graph))
+        }
+
+    @Test
+    fun snapshotRejectsAnotherIndexesExtractionFileOnSaveAndRestore() =
+        withRag { config, _ ->
+            val original = HippoRAG(config)
+            original.upsert(first)
+            val snap = Path.of(config.saveDir, "backup")
+            original.saveGraph(snap.toString())
+            HippoRAG(config.copy(embeddingModelName = "other")).upsert(second)
+            assertFails { original.saveGraph(snap.toString()) }
+            val destination = config.copy(saveDir = Path.of(config.saveDir, "restored").toString())
+            val restored = HippoRAG(destination)
+            restored.loadGraph(snap.toString())
+            val name = "openie_results_ner_test.json"
+            Files.writeString(snap.resolve(name), Files.readString(Path.of(config.saveDir, name)))
+            assertFails { restored.loadGraph(snap.toString()) }
+            HippoRag(destination).delete(listOf(first))
+        }
+
+    @Test
+    fun restoreChecksTheEffectiveOllamaModelEvenForEqualDimensions() =
+        withRag { config, _ ->
+            val source = config.copy(embeddingProvider = "ollama", ollamaEmbeddingModelName = "model-a")
+            val rag = HippoRAG(source)
+            rag.upsert(first)
+            val snap = Path.of(config.saveDir, "backup")
+            rag.saveGraph(snap.toString())
+            val dest = source.copy(saveDir = Path.of(config.saveDir, "restored").toString(), ollamaEmbeddingModelName = "model-b")
+            assertFails { HippoRAG(dest).loadGraph(snap.toString()) }
+            val matching = dest.copy(ollamaEmbeddingModelName = "model-a")
+            assertFails { HippoRAG(matching.copy(embeddingProvider = "openai", embeddingModelName = "model-a")).loadGraph(snap.toString()) }
+            HippoRAG(matching).loadGraph(snap.toString())
+            val metadata = snap.resolve("snapshot.json")
+            val fields = Json.parseToJsonElement(Files.readString(metadata)) as JsonObject
+            val legacy = fields - "embeddingProvider" + ("embeddingModelName" to JsonPrimitive(source.embeddingModelName))
+            Files.writeString(metadata, JsonObject(legacy).toString())
+            HippoRAG(matching).loadGraph(snap.toString())
+        }
+
+    @Test
     fun invalidQueryVectorDoesNotPoisonTheBatchCache() =
         withRag { config, embedding ->
             val rag = HippoRag(config)

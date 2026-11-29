@@ -7,8 +7,8 @@ import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
 import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.openai.OpenAiChatRequestParameters
 import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatModel
+import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatRequestParameters
 import hipporag.utils.LlmResult
 import hipporag.utils.Message
 
@@ -26,7 +26,7 @@ class LangChainChatLLM(
     ): LlmResult {
         val request = ChatRequest.builder().messages(messages.map(::toChatMessage))
         if (model is OpenAiOfficialChatModel) {
-            request.parameters(OpenAiChatRequestParameters.builder().maxCompletionTokens(maxTokens).build())
+            request.parameters(OpenAiOfficialChatRequestParameters.builder().maxCompletionTokens(maxTokens).build())
         } else {
             request.maxOutputTokens(maxTokens)
         }

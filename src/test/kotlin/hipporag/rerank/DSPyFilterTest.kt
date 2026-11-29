@@ -11,6 +11,15 @@ import kotlin.test.assertTrue
 
 class DSPyFilterTest {
     @Test
+    fun matchesEscapedPythonUnicodeAndOctalToTheOriginalFact() {
+        val model = mockk<BaseLLM>()
+        every { model.infer(any()) } returns LlmResult("""{'fact': [('\U0001f600', 'i\163', '\x61')]}""", emptyMap())
+        val candidates = listOf(listOf("😀", "is", "a"), listOf("😁", "is", "b"))
+        val (ids, _) = DSPyFilter(model).rerank("query", candidates, listOf(7, 8), 1)
+        assertEquals(listOf(7), ids)
+    }
+
+    @Test
     fun candidateJsonMatchesPythonFormattingAndPreservesLiteralQuestionText() {
         val model = mockk<BaseLLM>()
         var prompt = ""

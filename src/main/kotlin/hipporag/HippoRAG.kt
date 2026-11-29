@@ -1,10 +1,12 @@
 package hipporag
 
 import hipporag.config.BaseConfig
+import hipporag.embeddingmodel.LangChainEmbeddingFactory
 import hipporag.embeddingstore.EmbeddingStore
 import hipporag.graph.SimpleGraph
 import hipporag.utils.OpenieResults
 import hipporag.utils.QuerySolution
+import hipporag.utils.computeMdHashId
 import hipporag.utils.jsonWithDefaults
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
@@ -24,6 +26,7 @@ private data class SnapshotMetadata(
     val embeddingModelName: String,
     val llmName: String,
     val hasOpenie: Boolean,
+    val embeddingProvider: String? = null,
 )
 
 data class QueryParam(
@@ -109,7 +112,7 @@ class HippoRAG(
                 copyDirectory(working, snapshot.resolve("working_dir"))
                 val stagedGraph = snapshot.resolve("working_dir/graph.json")
                 if (Files.notExists(stagedGraph)) hippoRag.writeCheckpointGraph(stagedGraph.toFile())
-                validateSnapshot(snapshot.resolve("working_dir"))
+                val chunks = validateSnapshot(snapshot.resolve("working_dir"))
                 val provenance = hippoRag.checkpointOpenie()
                 val targetOpenie = snapshot.resolve(openie.fileName)
                 if (provenance != null) {
@@ -118,8 +121,9 @@ class HippoRAG(
                     Files.copy(openie, targetOpenie)
                 }
                 val hasOpenie = Files.isRegularFile(targetOpenie)
-                if (hasOpenie) validateOpenie(targetOpenie)
-                val metadata = SnapshotMetadata(config.embeddingModelName, config.llmName, hasOpenie)
+                if (hasOpenie) validateOpenie(targetOpenie, chunks)
+                val (provider, model) = LangChainEmbeddingFactory.embeddingIdentity(config)
+                val metadata = SnapshotMetadata(model, config.llmName, hasOpenie, provider)
                 Files.writeString(
                     snapshot.resolve("snapshot.json"),
                     jsonWithDefaults {}.encodeToString(SnapshotMetadata.serializer(), metadata),
@@ -160,7 +164,7 @@ class HippoRAG(
                     } else {
                         null
                     }
-                validateSnapshot(stagedWorking, verifyEncoder = true, embeddingModelName = metadata?.embeddingModelName)
+                val chunks = validateSnapshot(stagedWorking, verifyEncoder = true, metadata = metadata)
                 val sourceOpenie =
                     when {
                         metadata?.hasOpenie == true -> {
@@ -183,7 +187,7 @@ class HippoRAG(
                     }
                 val stagedOpenie =
                     sourceOpenie?.let {
-                        validateOpenie(it)
+                        validateOpenie(it, chunks)
                         Files.copy(it, staging.resolve(openie.fileName))
                     }
                 publishSnapshot(staging, mapOf(working to stagedWorking, openie to stagedOpenie)) {
@@ -204,8 +208,13 @@ class HippoRAG(
         }
     }
 
-    private fun validateOpenie(path: Path) {
-        jsonWithDefaults { ignoreUnknownKeys = true }.decodeFromString(OpenieResults.serializer(), Files.readString(path))
+    private fun validateOpenie(
+        path: Path,
+        chunks: Set<String>,
+    ) {
+        val results = jsonWithDefaults { ignoreUnknownKeys = true }.decodeFromString(OpenieResults.serializer(), Files.readString(path))
+        val covered = results.docs.mapTo(mutableSetOf()) { computeMdHashId(it.passage, "chunk-") }
+        require(covered.containsAll(chunks)) { "Incomplete OpenIE provenance for snapshot passages: $path" }
     }
 
     private fun requireDisjoint(
@@ -220,8 +229,8 @@ class HippoRAG(
     private fun validateSnapshot(
         path: Path,
         verifyEncoder: Boolean = false,
-        embeddingModelName: String? = null,
-    ) {
+        metadata: SnapshotMetadata? = null,
+    ): Set<String> {
         val graph = SimpleGraph.load(path.resolve("graph.json").toFile(), strict = true)
         val (chunks, chunkDimension) = EmbeddingStore.validateFile(path.resolve("chunk_embeddings/vdb_chunk.json").toFile(), "chunk")
         val (entities, entityDimension) = EmbeddingStore.validateFile(path.resolve("entity_embeddings/vdb_entity.json").toFile(), "entity")
@@ -229,7 +238,22 @@ class HippoRAG(
         val dimensions = listOfNotNull(chunkDimension, entityDimension, factDimension).toSet()
         require(dimensions.size <= 1) { "HippoRAG snapshot has inconsistent embedding dimensions: $path" }
         if (verifyEncoder && dimensions.isNotEmpty()) {
-            require(embeddingModelName == null || embeddingModelName == config.embeddingModelName) {
+            val compatible =
+                when {
+                    metadata == null -> {
+                        true
+                    }
+
+                    metadata.embeddingProvider == null -> {
+                        metadata.embeddingModelName == config.embeddingModelName
+                    }
+
+                    else -> {
+                        (metadata.embeddingProvider to metadata.embeddingModelName) ==
+                            LangChainEmbeddingFactory.embeddingIdentity(config)
+                    }
+                }
+            require(compatible) {
                 "HippoRAG snapshot embedding model differs from the active model"
             }
             val expected = hippoRag.checkpointEmbeddingDimension()
@@ -238,6 +262,7 @@ class HippoRAG(
             }
         }
         graph.validateEmbeddingIds(chunks, entities, facts.isNotEmpty())
+        return chunks
     }
 
     private fun withSnapshotStaging(

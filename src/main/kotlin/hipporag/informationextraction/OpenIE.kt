@@ -314,10 +314,12 @@ private fun extractionArray(
     val array =
         when (parsed) {
             is JsonArray -> parsed
-            is JsonObject -> parsed[key]
-            else -> extractJsonObjectWithKey(response, key, json)?.get(key)
+            is JsonObject -> parsed[key] as? JsonArray
+            else -> null
         }
-    return checkNotNull(array as? JsonArray) { "Missing OpenIE $key JSON array" }
+    return checkNotNull(
+        array ?: (extractJsonObjectWithKey(response, key, json)?.get(key) as? JsonArray),
+    ) { "Missing OpenIE $key JSON array" }
 }
 
 private inline fun <T> safeExtract(
