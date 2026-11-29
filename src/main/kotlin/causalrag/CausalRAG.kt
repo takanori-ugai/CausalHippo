@@ -11,6 +11,7 @@ import causalrag.retriever.Bm25Retriever
 import causalrag.retriever.HybridRetriever
 import causalrag.retriever.SemanticRetriever
 import causalrag.retriever.VectorStoreRetriever
+import causalrag.utils.SimpleHashEmbedding
 import causalrag.utils.cosineSimilarity
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
@@ -308,7 +309,7 @@ class CausalRAG(
         maxPaths: Int,
         summarize: Boolean,
     ): PromptBuilder.BudgetedPrompt {
-        val safeTopK = topK.coerceAtLeast(1)
+        val safeTopK = topK.coerceAtLeast(0)
         val (passages, paths) =
             synchronized(indexLock) {
                 val candidates = hybridRetriever.retrieve(query, topK = safeTopK)
@@ -617,10 +618,11 @@ class CausalRAG(
                         )
                     },
                 metadata =
-                    mapOf(
-                        "nodeCount" to graph.numberOfNodes(),
-                        "edgeCount" to graph.numberOfEdges(),
-                    ),
+                    buildMap {
+                        put("nodeCount", graph.numberOfNodes())
+                        put("edgeCount", graph.numberOfEdges())
+                        if (graphBuilder.getEncoder() is SimpleHashEmbedding) put("hashTokenizer", SimpleHashEmbedding.PROVIDER)
+                    },
             )
         session.graph(unifiedSpiGraphNamespace).restore(graphSnapshot)
 
@@ -716,7 +718,7 @@ class CausalRAG(
         val ids = records.map { it.id }
 
         val identity = metadataSnapshot.entries["embeddingIdentity"]
-        if (identity == null) {
+        if (identity == null || vectorRetriever.isLegacyHashIdentity(identity)) {
             vectorRetriever.indexCorpus(passages, metadata.mapIndexed { index, row -> row + ("id" to ids[index]) }, ids)
             syncUnifiedSpiFromLocal()
         } else {
@@ -766,7 +768,12 @@ class CausalRAG(
                     if ("embedding" in data) {
                         val values = data["embedding"] as? List<*> ?: continue
                         if (values.isEmpty() || values.any { it !is Number || !it.toDouble().isFinite() }) continue
-                        DoubleArray(values.size) { (values[it] as Number).toDouble() }
+                        val stored = DoubleArray(values.size) { (values[it] as Number).toDouble() }
+                        if (encoder is SimpleHashEmbedding && snapshot.metadata["hashTokenizer"] == null) {
+                            encoder.upgradeLegacyVector(label, stored)
+                        } else {
+                            stored
+                        }
                     } else {
                         // Legacy graph snapshots stored only labels.
                         try {

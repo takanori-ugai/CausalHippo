@@ -1,6 +1,9 @@
 package causalrag
 
+import causalrag.causalgraph.builder.CausalGraphBuilder
+import causalrag.causalgraph.retriever.CausalPathRetriever
 import causalrag.generator.llm.LLMInterface
+import causalrag.retriever.Bm25Retriever
 import causalrag.retriever.VectorStoreRetriever
 import causalrag.utils.EmbeddingModel
 import causalrag.utils.EmbeddingModelFactory
@@ -308,6 +311,72 @@ class TestPipeline {
         }
 
     @Test
+    fun unicodeQueriesRecoverLegacyAsciiHashEvidence() {
+        val encoder = VectorStoreRetriever("text-embedding-3-small", embeddingApiKey = "")
+        val dimension = assertNotNull(encoder.encodeForQuery("洪水")).size
+        val zero = List(dimension) { 0.0 }
+        val bm25 = Bm25Retriever()
+        bm25.indexCorpus(listOf("渇水", "洪水", "café"))
+        assertEquals(listOf("洪水"), bm25.retrieve("  洪水？ ", 3).map { it["passage"] })
+        assertEquals(listOf("café"), bm25.retrieve("CAFÉ", 3).map { it["passage"] })
+
+        InMemoryPersistenceBackend().open(emptyMap()).use { session ->
+            session.kv("causalrag_metadata").put("embeddingIdentity", "hash:text-embedding-3-small")
+            val store = session.vector("causalrag_vector", dimensions = dimension)
+            for ((id, label) in listOf("a" to "渇水", "b" to "洪水")) {
+                store.upsert(VectorRecord(id, zero, mapOf("passage" to label)))
+            }
+            val graph = session.graph("causalrag_graph")
+            graph.restore(
+                GraphSnapshot(
+                    nodes = listOf("洪水", "浸水").map { GraphNodeRecord(it, data = mapOf("embedding" to List(384) { 0.0 })) },
+                    edges = listOf(GraphEdgeRecord("洪水", "浸水")),
+                ),
+            )
+            val rag = CausalRAG(configPath = configPath.toString(), persistenceSession = session, useUnifiedSpiForRetrievalAndIndex = true)
+            assertEquals(listOf("洪水"), rag.retrieveContext("洪水？", 1))
+            assertEquals(listOf(listOf("洪水", "浸水")), rag.retrieveCausalPaths("洪水？"))
+            assertEquals(
+                encoder.encodeForQuery("洪水")!!.toList(),
+                store
+                    .snapshot()
+                    .records
+                    .single { it.id == "b" }
+                    .vector,
+            )
+        }
+    }
+
+    @Test
+    fun loadsUnicodeLabelsAndPassagesFromLegacyLocalHashCaches() {
+        val dim = 384
+        val zero = List(dim) { 0.0 }
+        val graphFile = tempDir.resolve("legacy_graph.json")
+        Files.writeString(graphFile, """{"nodes":{"a":"洪水","b":"浸水"},"edges":[{"from":"a","to":"b"}],"embeddings":{"a":$zero,"b":$zero}}""")
+        val builder = CausalGraphBuilder(extractorMethod = "rule", embeddingApiKey = "")
+        assertTrue(builder.load(graphFile.toString()))
+        assertEquals(listOf(listOf("洪水", "浸水")), CausalPathRetriever(builder).retrievePaths("洪水？"))
+
+        val retriever = VectorStoreRetriever("text-embedding-3-small", embeddingApiKey = "")
+        val blank = List(assertNotNull(retriever.encodeForQuery("")).size) { 0.0 }
+        Files.writeString(tempDir.resolve("vectors.json"), """[$blank,$blank]""")
+        Files.writeString(tempDir.resolve("metadata.json"), """{"passages":["渇水","洪水"],"embedding_provider":"hash"}""")
+        assertTrue(retriever.loadCached(tempDir.toString()))
+        assertEquals("洪水" to 1.0, retriever.searchWithScores("洪水？", 1).single())
+    }
+
+    @Test
+    fun nativeQueryLimitsPreserveIndependentPassageAndPathSelection() {
+        val rag = CausalRAG(configPath = configPath.toString())
+        rag.upsert(testDocs)
+        val query = "coastal flooding"
+        val evidence = rag.query(query, QueryParam(topK = 0, onlyNeedContext = true, onlyNeedCausalPaths = true))
+        assertTrue(evidence.context.isEmpty())
+        assertTrue(evidence.causalPaths.isNotEmpty())
+        assertEquals(testDocs.toSet(), rag.retrieveContext(query, Int.MAX_VALUE).toSet())
+    }
+
+    @Test
     fun vectorMutationsPublishOnlyWhenUnifiedPersistenceIsEnabled() =
         runBlocking {
             InMemoryPersistenceBackend().open(emptyMap()).use { session ->
@@ -530,7 +599,9 @@ class TestPipeline {
             val prompts = mutableListOf<String>()
             every { anyConstructed<LLMInterface>().generate(capture(prompts), any(), any(), any(), true, false) } returns "{}"
             val rag = CausalRAG(configPath = configPath.toString(), templateStyle = "Experiments")
-            assertEquals("{}", rag.run("Which cause?"))
+            val question = "  なぜ洪水？\nWhich cause?  "
+            assertEquals("{}", rag.run(question))
+            assertTrue(prompts.single().contains("Question: $question\n"))
             assertTrue(prompts.single().contains("Return a single JSON object only."))
             assertTrue(prompts.single().trimEnd().endsWith("JSON response:"))
         } finally {

@@ -185,6 +185,7 @@ class HybridRetriever(
         query: String,
         topK: Int = 5,
     ): List<Map<String, Any>> {
+        if (topK <= 0) return emptyList()
         if (cacheResults) {
             val cached = queryCache[query to topK]
             if (cached != null) {
@@ -192,7 +193,7 @@ class HybridRetriever(
             }
         }
 
-        val expandedK = topK * rerankingFactor
+        val expandedK = (topK.toLong() * rerankingFactor).coerceIn(0, Int.MAX_VALUE.toLong()).toInt()
         val semanticResults =
             try {
                 semanticRetriever.searchWithScores(query, topK = expandedK)
@@ -439,7 +440,7 @@ class HybridRetriever(
         val nonBm25Budget = (1.0 - current.bm25).coerceIn(0.0, 1.0)
         val firstPassSemantic = nonBm25Budget * twoPassSemanticPrior
         val firstPassCausal = nonBm25Budget - firstPassSemantic
-        val firstPassTopN = maxOf(1, topK * twoPassTopKMultiplier)
+        val firstPassTopN = (topK.toLong() * twoPassTopKMultiplier).coerceIn(1, candidates.size.toLong()).toInt()
 
         val firstPassRanked =
             candidates

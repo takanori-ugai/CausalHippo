@@ -71,9 +71,13 @@ class VectorStoreRetriever(
         when {
             embeddingModelOverride != null -> embeddingModelOverride.javaClass.name
             !embeddingApiKey.isNullOrBlank() -> "openai"
-            else -> "hash"
+            else -> SimpleHashEmbedding.PROVIDER
         }
     internal val embeddingIdentity = "$embeddingProvider:$resolvedEmbeddingModel"
+
+    internal fun isLegacyHashIdentity(identity: Any?): Boolean =
+        embeddingProvider == SimpleHashEmbedding.PROVIDER && identity == "hash:$resolvedEmbeddingModel"
+
     private val vectors = mutableListOf<DoubleArray>()
     private val passages = mutableListOf<String>()
     private val metadata = mutableListOf<Map<String, Any>>()
@@ -364,7 +368,8 @@ class VectorStoreRetriever(
                 return false
             }
             val cachedProvider = (metaJson["embedding_provider"] as? JsonPrimitive)?.content
-            if (cachedProvider != null && cachedProvider != embeddingProvider) return false
+            val legacyHash = encoder is SimpleHashEmbedding && (cachedProvider == null || cachedProvider == "hash")
+            if (cachedProvider != null && cachedProvider != embeddingProvider && !legacyHash) return false
 
             val loadedVectors =
                 vectorsJson.map { row ->
@@ -390,7 +395,13 @@ class VectorStoreRetriever(
                     val id = (ids?.getOrNull(position) as? JsonPrimitive)?.content ?: position.toString()
                     mapOf("id" to id, "position" to position) + row
                 }
-            restoreState(IndexState(loadedPassages, loadedMetadata, loadedVectors))
+            val compatibleVectors =
+                if (legacyHash) {
+                    loadedVectors.mapIndexed { i, vector -> encoder.upgradeLegacyVector(loadedPassages[i], vector) }
+                } else {
+                    loadedVectors
+                }
+            restoreState(IndexState(loadedPassages, loadedMetadata, compatibleVectors))
             logger.info { "Loaded ${vectors.size} vectors from cache" }
             true
         } catch (ex: IOException) {

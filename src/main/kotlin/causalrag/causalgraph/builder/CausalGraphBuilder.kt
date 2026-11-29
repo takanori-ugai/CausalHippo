@@ -4,6 +4,7 @@ import causalrag.causalgraph.graph.DirectedGraph
 import causalrag.generator.llm.LLMInterface
 import causalrag.utils.EmbeddingModel
 import causalrag.utils.EmbeddingModelFactory
+import causalrag.utils.SimpleHashEmbedding
 import causalrag.utils.cosineSimilarity
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.json.Json
@@ -706,6 +707,7 @@ class CausalGraphBuilder(
                 )
             val root =
                 buildJsonObject {
+                    if (encoder is SimpleHashEmbedding) put("hashTokenizer", SimpleHashEmbedding.PROVIDER)
                     put("nodes", nodeJson)
                     putJsonArray("completedPassages") { completedPassages.sorted().forEach { add(JsonPrimitive(it)) } }
                     put("variants", variantsJson)
@@ -827,7 +829,12 @@ class CausalGraphBuilder(
                             .mapNotNull { (it as? JsonPrimitive)?.content?.toDoubleOrNull() }
                             .toDoubleArray()
                     if (vector.isNotEmpty()) {
-                        _nodeEmbeddings[nodeId] = vector
+                        _nodeEmbeddings[nodeId] =
+                            if (encoder is SimpleHashEmbedding && root["hashTokenizer"] == null) {
+                                encoder.upgradeLegacyVector(_nodeText[nodeId] ?: nodeId, vector)
+                            } else {
+                                vector
+                            }
                     }
                 }
             }
