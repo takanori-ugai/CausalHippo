@@ -101,20 +101,20 @@ class CausalTripleExtractor(
 
     private val causalPatterns =
         listOf(
-            CausalPattern(Regex("([\\w\\s]+?)\\s+causes\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+results in\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("because of\\s+([\\w\\s]+?),\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+causes\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+results in\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)because of\\s+([\\w\\s]+?),\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
             CausalPattern(
-                Regex("([\\w\\s]+?)\\s+is caused by\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE),
+                Regex("(?U)([\\w\\s]+?)\\s+is caused by\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE),
                 reversed = true,
             ),
-            CausalPattern(Regex("if\\s+([\\w\\s]+?),\\s+then\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+contributes to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+influences\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+leads\\s+to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+triggers\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+induces\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
-            CausalPattern(Regex("([\\w\\s]+?)\\s+drives\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)if\\s+([\\w\\s]+?),\\s+then\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+contributes to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+influences\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+leads\\s+to\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+triggers\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+induces\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
+            CausalPattern(Regex("(?U)([\\w\\s]+?)\\s+drives\\s+([\\w\\s]+)", RegexOption.IGNORE_CASE)),
         )
 
     /**
@@ -142,10 +142,10 @@ class CausalTripleExtractor(
                 val ruleTriples = deduplicateTriples(ruleBasedExtraction(text))
                 if (llmInterface != null) {
                     val llmTriples = llmBasedExtraction(text, onFailure)
-                    val existing = ruleTriples.map { it.cause.lowercase() + "|" + it.effect.lowercase() }.toSet()
+                    val existing = ruleTriples.map { it.cause.lowercase() to it.effect.lowercase() }.toSet()
                     val combined = ruleTriples.toMutableList()
                     for (triple in llmTriples) {
-                        val key = triple.cause.lowercase() + "|" + triple.effect.lowercase()
+                        val key = triple.cause.lowercase() to triple.effect.lowercase()
                         if (key !in existing) {
                             combined.add(triple)
                         }
@@ -215,7 +215,7 @@ class CausalTripleExtractor(
                 val response =
                     llmInterface.generate(
                         prompt,
-                        temperature = 1.0,
+                        temperature = 0.1,
                         jsonMode = true,
                         jsonArrayMode = true,
                     )
@@ -273,43 +273,47 @@ Ensure your response contains ONLY the valid JSON array. Do not include any othe
 CAUSAL RELATIONSHIPS:"""
 
     private fun parseLlmResponse(response: String): List<CausalTriple> {
-        val json =
-            Json {
-                ignoreUnknownKeys = true
-                isLenient = true
-            }
-        val jsonStr = response.trim()
-        val startIdx = jsonStr.indexOf('[')
-        val endIdx = jsonStr.lastIndexOf(']')
-        check(startIdx >= 0 && endIdx > startIdx) { "Missing causal extraction JSON array" }
-        val arrayText = jsonStr.substring(startIdx, endIdx + 1)
-        return try {
-            parseJsonTriples(json, arrayText)
-        } catch (ex: RuntimeException) {
-            logger.error(ex) { "Failed to parse LLM response, attempting fix-ups" }
-            val fixed = fixJsonErrors(arrayText)
-            try {
-                parseJsonTriples(json, fixed)
-            } catch (nested: RuntimeException) {
-                throw IllegalStateException("Invalid causal extraction JSON after fix-ups", nested)
-            }
-        }
-    }
+        val json = Json
+        val text =
+            response
+                .trim()
+                .removePrefix("```json")
+                .removePrefix("```")
+                .removeSuffix("```")
+                .trim()
+        val parsed = runCatching { json.parseToJsonElement(text) }.getOrNull()
+        val rows =
+            when (parsed) {
+                is JsonArray -> {
+                    parsed
+                }
 
-    private fun parseJsonTriples(
-        json: Json,
-        arrayText: String,
-    ): List<CausalTriple> {
-        val root = json.parseToJsonElement(arrayText)
-        if (root !is JsonArray) return emptyList()
+                is JsonObject -> {
+                    listOf("triples", "data", "results").firstNotNullOfOrNull { parsed[it] as? JsonArray }
+                        ?: if (safeExtractField(parsed, "cause").isNotBlank() && safeExtractField(parsed, "effect").isNotBlank()) {
+                            JsonArray(listOf(parsed))
+                        } else {
+                            error("Missing causal extraction JSON relationships")
+                        }
+                }
+
+                else -> {
+                    val start = text.indexOf('[')
+                    val end = text.lastIndexOf(']')
+                    check(start >= 0 && end > start) { "Missing causal extraction JSON array" }
+                    val candidate = text.substring(start, end + 1)
+                    runCatching { json.parseToJsonElement(candidate) }.getOrElse {
+                        Json { isLenient = true }.parseToJsonElement(fixJsonErrors(candidate))
+                    } as JsonArray
+                }
+            }
         val triples = mutableListOf<CausalTriple>()
-        for (element in root) {
+        for (element in rows) {
             if (element !is JsonObject) continue
-            val cause = safeExtractField(element, "cause")
-            val effect = safeExtractField(element, "effect")
-            if (cause.isBlank() || effect.isBlank()) continue
-            val confidence = safeExtractConfidence(element)
-            triples.add(CausalTriple(normalizeText(cause), normalizeText(effect), confidence))
+            val cause = normalizeText(safeExtractField(element, "cause"))
+            val effect = normalizeText(safeExtractField(element, "effect"))
+            if (cause.codePointCount(0, cause.length) <= 2 || effect.codePointCount(0, effect.length) <= 2) continue
+            triples.add(CausalTriple(cause, effect, safeExtractConfidence(element)))
         }
         return triples
     }
@@ -332,20 +336,16 @@ CAUSAL RELATIONSHIPS:"""
         item: JsonObject,
         field: String,
     ): String {
-        item[field]?.let { return (it as? JsonPrimitive)?.content?.trim().orEmpty() }
         val alternatives =
-            mapOf(
-                "cause" to listOf("source", "from", "antecedent", "reason", "origin"),
-                "effect" to listOf("target", "to", "consequent", "result", "destination", "outcome"),
-            )
-        val altList = alternatives[field] ?: emptyList()
-        for (alt in altList) {
-            item[alt]?.let { return (it as? JsonPrimitive)?.content?.trim().orEmpty() }
-        }
-        for ((key, value) in item) {
-            if (key.equals(field, ignoreCase = true)) {
-                return (value as? JsonPrimitive)?.content?.trim().orEmpty()
+            if (field == "cause") {
+                listOf("source", "from", "antecedent", "reason", "origin")
+            } else {
+                listOf("target", "to", "consequent", "result", "destination", "outcome")
             }
+        val keys = listOf(field) + alternatives + item.keys.filter { it.equals(field, ignoreCase = true) }
+        for (key in keys) {
+            val value = item[key] as? JsonPrimitive ?: continue
+            if (value.isString && value.content.isNotBlank()) return value.content.trim()
         }
         return ""
     }
@@ -355,12 +355,12 @@ CAUSAL RELATIONSHIPS:"""
         for (field in fields) {
             val value = item[field]
             val number = (value as? JsonPrimitive)?.content?.toDoubleOrNull()
-            if (number != null) return number.coerceIn(0.0, 1.0)
+            if (number != null && number.isFinite()) return number.coerceIn(0.0, 1.0)
         }
         for ((key, value) in item) {
             if (key.equals("confidence", ignoreCase = true)) {
                 val number = (value as? JsonPrimitive)?.content?.toDoubleOrNull()
-                if (number != null) return number.coerceIn(0.0, 1.0)
+                if (number != null && number.isFinite()) return number.coerceIn(0.0, 1.0)
             }
         }
         return 0.7
@@ -389,9 +389,9 @@ CAUSAL RELATIONSHIPS:"""
     }
 
     private fun deduplicateTriples(triples: List<CausalTriple>): List<CausalTriple> {
-        val unique = mutableMapOf<String, CausalTriple>()
+        val unique = mutableMapOf<Pair<String, String>, CausalTriple>()
         for (triple in triples) {
-            val key = triple.cause.lowercase() + "|" + triple.effect.lowercase()
+            val key = triple.cause.lowercase() to triple.effect.lowercase()
             val existing = unique[key]
             if (existing == null || (triple.confidence ?: 0.0) > (existing.confidence ?: 0.0)) {
                 unique[key] = triple
@@ -469,7 +469,7 @@ class CausalGraphBuilder(
     fun addTriples(triples: List<CausalTriple>) {
         for (triple in triples) {
             val confidence = triple.confidence ?: 1.0
-            if (confidence < confidenceThreshold) continue
+            if (!confidence.isFinite() || confidence < confidenceThreshold) continue
             val causeId: String
             val effectId: String
             if (normalizeNodes) {
