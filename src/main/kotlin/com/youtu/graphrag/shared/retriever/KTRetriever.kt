@@ -17,10 +17,18 @@ import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.HexFormat
 import java.util.Locale
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.io.path.readLines
+
+private data class NodeKey(
+    val label: String,
+    val name: String,
+    val communityId: String = "",
+)
 
 private data class TripleRecord(
     val source: String,
@@ -31,6 +39,9 @@ private data class TripleRecord(
     val sourceProperties: Map<String, String>,
     val targetProperties: Map<String, String>,
 ) {
+    val sourceKey = NodeKey(sourceLabel, source, sourceProperties["community_id"].orEmpty())
+    val targetKey = NodeKey(targetLabel, target, targetProperties["community_id"].orEmpty())
+
     val serialized: String
         get() = "[\"${escape(source)}\", \"${escape(relation)}\", \"${escape(target)}\"]"
 
@@ -107,6 +118,7 @@ private data class EmbeddingCacheFile(
     val modelTag: String,
     val dimensions: Int,
     val vectors: Map<String, List<Float>> = emptyMap(),
+    val inputHashes: Map<String, String> = emptyMap(),
 )
 
 class KTRetriever private constructor(
@@ -119,7 +131,9 @@ class KTRetriever private constructor(
     private val config: ConfigManager,
     private val rootDir: Path,
     private val tripleRecords: List<TripleRecord>,
-    private val adjacencyByNode: Map<String, List<TripleRecord>>,
+    private val adjacencyByNode: Map<NodeKey, List<TripleRecord>>,
+    private val nodeIndex: Lazy<SemanticVectorIndex<NodeKey>>,
+    private val nodeOrdinals: Map<NodeKey, Int>,
     private val tripleVectorIndex: SemanticVectorIndex<TripleRecord>?,
     private val tripleOrdinalByRecord: Map<TripleRecord, Int>,
     private val chunkRecords: List<RetrievalChunk>,
@@ -165,6 +179,15 @@ class KTRetriever private constructor(
                         builder.loadChunks(builder.resolvePath("${config.output.chunksDir}/$datasetName.txt"))
                 }
             val adjacency = builder.buildAdjacency(triples)
+            val nodeOrdinals = adjacency.keys.withIndex().associate { it.value to it.index }
+            val nodeIndex =
+                lazy {
+                    builder.buildSemanticIndex(adjacency.keys.toList(), textSelector = { node ->
+                        val first = adjacency.getValue(node).first()
+                        val props = if (first.sourceKey == node) first.sourceProperties else first.targetProperties
+                        listOf(node.name, props["description"].orEmpty()).joinToString(" ").trim()
+                    }, embedder = embedder)
+                }
             val tripleOrdinal = triples.withIndex().associate { (index, record) -> record to index }
             val chunkRecords = chunks.entries.map { (chunkId, text) -> RetrievalChunk(id = chunkId, text = text) }
 
@@ -202,6 +225,8 @@ class KTRetriever private constructor(
                 rootDir = rootDir,
                 tripleRecords = triples,
                 adjacencyByNode = adjacency,
+                nodeIndex = nodeIndex,
+                nodeOrdinals = nodeOrdinals,
                 tripleVectorIndex = tripleIndex,
                 tripleOrdinalByRecord = tripleOrdinal,
                 chunkRecords = chunkRecords,
@@ -218,7 +243,7 @@ class KTRetriever private constructor(
         involvedTypes: Map<String, List<String>> = emptyMap(),
     ): Pair<Map<String, Any>, Double> {
         val startNs = System.nanoTime()
-        val normalizedTopK = topK.coerceAtLeast(1)
+        val normalizedTopK = topK
         val vectorSearchK =
             config.retrieval.faiss.searchK
                 .coerceAtLeast(normalizedTopK)
@@ -239,14 +264,7 @@ class KTRetriever private constructor(
         val typeFilteredTriples = filterTriplesByInvolvedTypes(tripleRecords, involvedTypes)
         val retrievalPool = typeFilteredTriples.ifEmpty { tripleRecords }
 
-        val seedTriples =
-            rankedItems(
-                items = retrievalPool,
-                questionKeywords = normalizedQuestionKeywords,
-                topLimit = minOf(vectorSearchK, retrievalPool.size.coerceAtLeast(1)),
-                textSelector = { record -> record.searchableText },
-            )
-        val expandedTriples = expandTriplesFromSeeds(seedTriples, retrievalPool).ifEmpty { seedTriples }
+        val entityRoute = "semantic_entity" in enabledStrategies
         val tripleStrategies =
             executeStrategies(
                 strategyDefinitions =
@@ -257,33 +275,30 @@ class KTRetriever private constructor(
                             }
                         },
                         "semantic_triple" to {
-                            if (!vectorEnabled) {
+                            if (!vectorEnabled || (entityRoute && recallPaths == 1)) {
                                 emptyMap()
                             } else {
                                 vectorSearchScoresForTriples(
                                     question = enhancedQuestion,
                                     searchLimit = vectorSearchK,
-                                    allowedTriples = retrievalPool,
+                                    allowedTriples = if (entityRoute && recallPaths > 1) tripleRecords else retrievalPool,
                                 )
                             }
+                        },
+                        "semantic_entity" to {
+                            entityScores(enhancedQuestion, normalizedTopK, retrievalPool, normalizeFilters(involvedTypes["nodes"]))
                         },
                         "path_expand" to {
                             if (!config.retrieval.enableHighRecall) {
                                 emptyMap()
                             } else {
-                                val seedSet = seedTriples.toSet()
-                                expandedTriples.associateWith { triple ->
-                                    if (triple in seedSet) 1.0 else 0.6
-                                }
+                                val seeds = rankedItems(retrievalPool, normalizedQuestionKeywords, vectorSearchK) { it.searchableText }
+                                val seedSet = seeds.toSet()
+                                expandTriplesFromSeeds(seeds, retrievalPool).associateWith { if (it in seedSet) 1.0 else 0.6 }
                             }
                         },
                         "community_triple" to {
-                            retrievalPool
-                                .filter { record ->
-                                    record.relation.lowercase(Locale.ROOT) in COMMUNITY_RELATIONS
-                                }.associateWith { record ->
-                                    0.4 + keywordMatchCount(record.searchableText, normalizedQuestionKeywords).toDouble()
-                                }
+                            communityScores(enhancedQuestion, normalizedQuestionKeywords, retrievalPool, normalizedTopK)
                         },
                     ),
                 enabledStrategies = enabledStrategies,
@@ -305,7 +320,7 @@ class KTRetriever private constructor(
                         .thenBy { value -> value.ordinal },
                 ).filterNot { it.record.relation.lowercase(Locale.ROOT) in EXCLUDED_OUTPUT_RELATIONS }
                 .take(normalizedTopK)
-        val selectedTripleRaw = selectedTripleRankings.map { it.record }
+
         val selectedTripleFormatted = selectedTripleRankings.map { formatTripleWithScore(it.record, it.score) }
 
         val chunkIdsFromTriples =
@@ -358,27 +373,13 @@ class KTRetriever private constructor(
                     )
 
                 val fusedChunkScores = fuseScores(chunkStrategies, strategyConfig.weights)
-                if (fusedChunkScores.isEmpty()) {
-                    rankedItems(
-                        items = chunkRecords,
-                        questionKeywords = normalizedQuestionKeywords,
-                        topLimit = normalizedTopK,
-                        textSelector = { chunk -> chunk.text },
-                    ).map { chunk ->
-                        ChunkRanking(
-                            chunkId = chunk.id,
-                            score = keywordMatchCount(chunk.text, normalizedQuestionKeywords).toDouble(),
-                        )
-                    }
-                } else {
-                    fusedChunkScores.entries
-                        .filter { (chunkId, _) -> chunkId in chunkById }
-                        .sortedWith(
-                            compareByDescending<Map.Entry<String, FusedScore>> { entry -> entry.value.score }
-                                .thenBy { entry -> entry.key },
-                        ).take(normalizedTopK)
-                        .map { entry -> ChunkRanking(chunkId = entry.key, score = entry.value.score) }
-                }
+                fusedChunkScores.entries
+                    .filter { (chunkId, _) -> chunkId in chunkById }
+                    .sortedWith(
+                        compareByDescending<Map.Entry<String, FusedScore>> { entry -> entry.value.score }
+                            .thenBy { entry -> entry.key },
+                    ).take(normalizedTopK)
+                    .map { entry -> ChunkRanking(chunkId = entry.key, score = entry.value.score) }
             }
 
         val chunkRetrievalIds =
@@ -728,7 +729,7 @@ class KTRetriever private constructor(
                 nodeFilters.isNotEmpty() && matchesNodeFilter(record, nodeFilters)
             val relationMatch =
                 relationFilters.isNotEmpty() &&
-                    relationFilters.any { filter -> record.relation.lowercase().contains(filter) }
+                    record.relation.trim().lowercase(Locale.ROOT) in relationFilters
             val attributeMatch =
                 attributeFilters.isNotEmpty() && matchesAttributeFilter(record, attributeFilters)
 
@@ -739,35 +740,103 @@ class KTRetriever private constructor(
     private fun matchesNodeFilter(
         record: TripleRecord,
         nodeFilters: Set<String>,
-    ): Boolean {
-        fun matches(
-            label: String,
-            properties: Map<String, String>,
-        ): Boolean {
-            val type = properties["schema_type"].orEmpty().trim().lowercase(Locale.ROOT)
-            if (type.isNotEmpty()) return type in nodeFilters
-            val legacyLabel = label.lowercase(Locale.ROOT)
-            return legacyLabel == "entity" || legacyLabel in nodeFilters
-        }
+    ): Boolean =
+        matchesNode(record.sourceLabel, record.sourceProperties, nodeFilters) ||
+            matchesNode(record.targetLabel, record.targetProperties, nodeFilters)
 
-        return matches(record.sourceLabel, record.sourceProperties) || matches(record.targetLabel, record.targetProperties)
+    private fun matchesNode(
+        label: String,
+        properties: Map<String, String>,
+        filters: Set<String>,
+    ): Boolean {
+        val type = properties["schema_type"].orEmpty().trim().lowercase(Locale.ROOT)
+        if (type.isNotEmpty()) return type in filters
+        return label.equals("entity", ignoreCase = true) || label.lowercase(Locale.ROOT) in filters
+    }
+
+    private fun isEntity(node: NodeKey): Boolean = node.label.lowercase(Locale.ROOT) !in setOf("attribute", "keyword", "community")
+
+    private fun entityScores(
+        query: String,
+        limit: Int,
+        pool: List<TripleRecord>,
+        types: Set<String>,
+    ): Map<TripleRecord, Double> {
+        if (!config.retrieval.enableReranking) return emptyMap()
+        val all = linkedSetOf<NodeKey>()
+        val typed = linkedSetOf<NodeKey>()
+
+        fun collect(
+            node: NodeKey,
+            props: Map<String, String>,
+        ) {
+            if (!isEntity(node)) return
+            all.add(node)
+            if (types.isNotEmpty() && matchesNode(node.label, props, types)) typed.add(node)
+        }
+        for (edge in pool) {
+            if (edge.relation in EXCLUDED_OUTPUT_RELATIONS) continue
+            collect(edge.sourceKey, edge.sourceProperties)
+            collect(edge.targetKey, edge.targetProperties)
+        }
+        val hits = nodeHits(query, limit, typed.ifEmpty { all })
+        return pool.associateWith { maxOf(hits[it.sourceKey] ?: 0.0, hits[it.targetKey] ?: 0.0) }
+    }
+
+    private fun nodeHits(
+        query: String,
+        limit: Int,
+        nodes: Set<NodeKey>,
+    ): Map<NodeKey, Double> {
+        if (!config.retrieval.enableReranking || nodes.isEmpty() || limit <= 0) return emptyMap()
+        return nodeIndex.value.search(query, limit, nodes.mapTo(mutableSetOf()) { nodeOrdinals.getValue(it) }).associate {
+            it.item to
+                it.score
+        }
+    }
+
+    private fun communityScores(
+        query: String,
+        keywords: Set<String>,
+        pool: List<TripleRecord>,
+        limit: Int,
+    ): Map<TripleRecord, Double> {
+        val memberships = tripleRecords.filter { it.relation == "member_of" && it.targetLabel == "community" }
+        val communities = memberships.mapTo(linkedSetOf()) { it.targetKey }
+        val semantic = nodeHits(query, limit, communities)
+        val scores =
+            communities
+                .associateWith { node ->
+                    val edge = adjacencyByNode.getValue(node).first { it.targetKey == node }
+                    keywordMatchCount(node.name + " " + edge.targetProperties["description"].orEmpty(), keywords) + (semantic[node] ?: 0.0)
+                }.entries
+                .filter { it.value > 0 }
+                .sortedByDescending { it.value }
+                .take(limit)
+                .associate { it.key to it.value }
+        val memberScores = mutableMapOf<NodeKey, Double>()
+        for (edge in memberships) {
+            val score = scores[edge.targetKey] ?: continue
+            memberScores.merge(edge.sourceKey, score, ::maxOf)
+        }
+        return pool.associateWith { edge ->
+            if (edge.relation in COMMUNITY_RELATIONS) {
+                scores[edge.targetKey] ?: 0.0
+            } else {
+                maxOf(memberScores[edge.sourceKey] ?: 0.0, memberScores[edge.targetKey] ?: 0.0)
+            }
+        }
     }
 
     private fun matchesAttributeFilter(
         record: TripleRecord,
         attributeFilters: Set<String>,
     ): Boolean {
-        val candidates =
-            buildList {
-                addAll(record.sourceProperties.keys)
-                addAll(record.sourceProperties.values)
-                addAll(record.targetProperties.keys)
-                addAll(record.targetProperties.values)
-            }.map { value -> value.lowercase() }
-
-        return attributeFilters.any { filter ->
-            candidates.any { candidate -> candidate.contains(filter) }
-        }
+        if (record.relation != "has_attribute") return false
+        return record.target
+            .substringBefore(':')
+            .trim()
+            .lowercase(Locale.ROOT) in attributeFilters
     }
 
     private fun expandTriplesFromSeeds(
@@ -780,10 +849,10 @@ class KTRetriever private constructor(
 
         val pooledSet = retrievalPool.toSet()
         val collected = linkedSetOf<TripleRecord>()
-        val visitedNodes = mutableSetOf<String>()
+        val visitedNodes = mutableSetOf<NodeKey>()
         var frontier =
             seedTriples
-                .flatMap { seed -> listOf(seed.source, seed.target) }
+                .map { seed -> seed.targetKey }
                 .toMutableSet()
 
         seedTriples.forEach { seed -> collected.add(seed) }
@@ -795,18 +864,15 @@ class KTRetriever private constructor(
                 return@repeat
             }
 
-            val nextFrontier = mutableSetOf<String>()
+            val nextFrontier = mutableSetOf<NodeKey>()
             frontier.forEach { node ->
                 adjacencyByNode[node].orEmpty().forEach { candidate ->
-                    if (candidate !in pooledSet) {
+                    if (candidate.sourceKey != node || candidate !in pooledSet) {
                         return@forEach
                     }
                     collected.add(candidate)
-                    if (candidate.source !in visitedNodes) {
-                        nextFrontier.add(candidate.source)
-                    }
-                    if (candidate.target !in visitedNodes) {
-                        nextFrontier.add(candidate.target)
+                    if (candidate.targetKey !in visitedNodes) {
+                        nextFrontier.add(candidate.targetKey)
                     }
                 }
             }
@@ -890,14 +956,12 @@ class KTRetriever private constructor(
                     .thenBy { it.third },
             )
 
-        val selected =
-            if (sorted.any { it.second > 0 }) {
-                sorted.take(topLimit)
-            } else {
-                sorted.take(minOf(topLimit, sorted.size))
-            }
-
-        return selected.map { it.first }
+        return sorted
+            .asSequence()
+            .takeWhile { it.second > 0 }
+            .take(topLimit)
+            .map { it.first }
+            .toList()
     }
 
     private fun resolvePath(path: String): Path {
@@ -985,116 +1049,67 @@ private class IndexBuilder(
         return map
     }
 
-    fun buildAdjacency(records: List<TripleRecord>): Map<String, List<TripleRecord>> {
+    fun buildAdjacency(records: List<TripleRecord>): Map<NodeKey, List<TripleRecord>> {
         if (records.isEmpty()) {
             return emptyMap()
         }
 
-        val adjacency = linkedMapOf<String, MutableList<TripleRecord>>()
+        val adjacency = linkedMapOf<NodeKey, MutableList<TripleRecord>>()
         records.forEach { record ->
-            adjacency.getOrPut(record.source) { mutableListOf() }.add(record)
-            adjacency.getOrPut(record.target) { mutableListOf() }.add(record)
+            adjacency.getOrPut(record.sourceKey) { mutableListOf() }.add(record)
+            adjacency.getOrPut(record.targetKey) { mutableListOf() }.add(record)
         }
         return adjacency.mapValues { (_, value) -> value.toList() }
     }
 
     fun prepareTripleVectors(
-        tripleRecords: List<TripleRecord>,
+        records: List<TripleRecord>,
         embedder: TextEmbedder,
     ): Map<TripleRecord, FloatArray> {
-        if (tripleRecords.isEmpty()) {
-            return emptyMap()
+        val counts = records.groupingBy { it.serialized }.eachCount()
+        return prepareVectors(records, tripleCacheFileName, tripleCacheNpzFileName, embedder, { it.searchableText }) { record, hash ->
+            if (counts[record.serialized] == 1) record.serialized else "${record.serialized}#$hash"
         }
-
-        val expectedKeys = tripleRecords.map { record -> record.serialized }.toSet()
-        val cachePath = resolveCacheFile(tripleCacheFileName)
-        val cacheNpzPath = resolveCacheFile(tripleCacheNpzFileName)
-        val cachedByKey =
-            if (config.retrieval.enableCaching) {
-                loadEmbeddingCache(cachePath)
-            } else {
-                mutableMapOf()
-            }
-
-        val vectorsByRecord = linkedMapOf<TripleRecord, FloatArray>()
-        var changed = false
-
-        tripleRecords.forEach { record ->
-            val key = record.serialized
-            val vector =
-                cachedByKey[key] ?: embedder.embed(record.searchableText).also {
-                    if (config.retrieval.enableCaching) {
-                        cachedByKey[key] = it
-                        changed = true
-                    }
-                }
-            vectorsByRecord[record] = vector
-        }
-
-        if (config.retrieval.enableCaching) {
-            val staleKeys = cachedByKey.keys - expectedKeys
-            if (staleKeys.isNotEmpty()) {
-                staleKeys.forEach { staleKey -> cachedByKey.remove(staleKey) }
-                changed = true
-            }
-
-            if (changed || !cachePath.exists() || !cacheNpzPath.exists()) {
-                saveEmbeddingCache(cachePath, cacheNpzPath, cachedByKey)
-            }
-        }
-
-        return vectorsByRecord
     }
 
     fun prepareChunkVectors(
-        chunkRecords: List<RetrievalChunk>,
+        records: List<RetrievalChunk>,
         embedder: TextEmbedder,
-    ): Map<RetrievalChunk, FloatArray> {
-        if (chunkRecords.isEmpty()) {
-            return emptyMap()
-        }
+    ): Map<RetrievalChunk, FloatArray> =
+        prepareVectors(records, chunkCacheFileName, chunkCacheNpzFileName, embedder, { it.text }) { chunk, _ -> chunk.id }
 
-        val expectedKeys = chunkRecords.map { chunk -> chunk.id }.toSet()
-        val cachePath = resolveCacheFile(chunkCacheFileName)
-        val cacheNpzPath = resolveCacheFile(chunkCacheNpzFileName)
-        val cachedByKey =
-            if (config.retrieval.enableCaching) {
-                loadEmbeddingCache(cachePath)
-            } else {
-                mutableMapOf()
+    private fun <T> prepareVectors(
+        records: List<T>,
+        jsonFile: String,
+        npzFile: String,
+        embedder: TextEmbedder,
+        textOf: (T) -> String,
+        keyOf: (T, String) -> String,
+    ): Map<T, FloatArray> {
+        if (records.isEmpty()) return emptyMap()
+        if (!config.retrieval.enableCaching) return records.associateWith { embedder.embed(textOf(it)) }
+        val digest = MessageDigest.getInstance("SHA-256")
+        val hashes = linkedMapOf<String, String>()
+        val keys =
+            records.associateWith { record ->
+                val hash = HexFormat.of().formatHex(digest.digest(textOf(record).toByteArray(Charsets.UTF_8)))
+                keyOf(record, hash).also { hashes[it] = hash }
             }
-
-        val vectorsByChunk = linkedMapOf<RetrievalChunk, FloatArray>()
-        var changed = false
-
-        chunkRecords.forEach { chunk ->
-            val key = chunk.id
-            val vector =
-                cachedByKey[key] ?: embedder.embed(chunk.text).also {
-                    if (config.retrieval.enableCaching) {
-                        cachedByKey[key] = it
-                        changed = true
-                    }
-                }
-            vectorsByChunk[chunk] = vector
-        }
-
-        if (config.retrieval.enableCaching) {
-            val staleKeys = cachedByKey.keys - expectedKeys
-            if (staleKeys.isNotEmpty()) {
-                staleKeys.forEach { staleKey -> cachedByKey.remove(staleKey) }
-                changed = true
-            }
-
-            if (changed || !cachePath.exists() || !cacheNpzPath.exists()) {
-                saveEmbeddingCache(cachePath, cacheNpzPath, cachedByKey)
-            }
-        }
-
-        return vectorsByChunk
+        val cachePath = resolveCacheFile(jsonFile)
+        val npzPath = resolveCacheFile(npzFile)
+        val cached = loadEmbeddingCache(cachePath, hashes)
+        val stale = cached.keys - hashes.keys
+        val changed = stale.isNotEmpty() || cached.keys != hashes.keys
+        stale.forEach(cached::remove)
+        val result = keys.mapValues { (record, key) -> cached.getOrPut(key) { embedder.embed(textOf(record)) } }
+        if (changed || !npzPath.exists()) saveEmbeddingCache(cachePath, npzPath, cached, hashes)
+        return result
     }
 
-    fun loadEmbeddingCache(cachePath: Path): MutableMap<String, FloatArray> {
+    private fun loadEmbeddingCache(
+        cachePath: Path,
+        hashes: Map<String, String>,
+    ): MutableMap<String, FloatArray> {
         // NPZ exports have no model metadata. Only the tagged JSON is reusable as a cache.
         if (!cachePath.exists()) {
             return linkedMapOf()
@@ -1117,7 +1132,7 @@ private class IndexBuilder(
 
         return cacheFile.vectors.entries
             .mapNotNull { (key, values) ->
-                if (values.size != embedder.dimensions) {
+                if (values.size != embedder.dimensions || (key in hashes && hashes[key] != cacheFile.inputHashes[key])) {
                     null
                 } else {
                     key to values.toFloatArray()
@@ -1129,6 +1144,7 @@ private class IndexBuilder(
         cachePath: Path,
         cacheNpzPath: Path,
         vectorsByKey: Map<String, FloatArray>,
+        hashes: Map<String, String>,
     ) {
         runCatching {
             cachePath.parent?.createDirectories()
@@ -1136,6 +1152,7 @@ private class IndexBuilder(
                 EmbeddingCacheFile(
                     modelTag = cacheModelTag,
                     dimensions = embedder.dimensions,
+                    inputHashes = hashes,
                     vectors = vectorsByKey.mapValues { (_, vector) -> vector.toList() },
                 )
             mapper.writerWithDefaultPrettyPrinter().writeValue(cachePath.toFile(), cacheFile)

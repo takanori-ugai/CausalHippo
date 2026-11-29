@@ -59,6 +59,7 @@ data class RetrievalStrategyConfig(
     val enabled: List<String> =
         listOf(
             "lexical_triple",
+            "semantic_entity",
             "semantic_triple",
             "path_expand",
             "community_triple",
@@ -69,6 +70,7 @@ data class RetrievalStrategyConfig(
     val weights: Map<String, Double> =
         mapOf(
             "lexical_triple" to 1.0,
+            "semantic_entity" to 1.2,
             "semantic_triple" to 1.2,
             "path_expand" to 0.8,
             "community_triple" to 0.6,

@@ -420,7 +420,7 @@ class KTRetrieverTest {
                 recallPaths = 1,
             )
 
-        val (results, retrievalTime) = retriever.processRetrievalResults(question = "Give Beta details")
+        val (results, retrievalTime) = retriever.processRetrievalResults(question = "Give Delta and Beta details")
         val chunkIds =
             (results["chunk_ids"] as? List<*>)?.map { value -> value.toString() }
                 ?: error("Expected 'chunk_ids' list")
@@ -1240,6 +1240,86 @@ class KTRetrieverTest {
         val retriever = createRetriever("sample", config, graph.toString(), root, topK = 1)
         val (result, _) = retriever.processRetrievalResults("Person hires Staff personnel team", mapOf("nodes" to listOf("person")))
         assertTrue((result["triples"] as List<*>).single().toString().contains("studies"))
+    }
+
+    @Test
+    fun `entity search ranks eligible nodes then returns incident evidence including incoming edges`() {
+        val root = Files.createTempDirectory("youtu-entity-search")
+        val graph = root.resolve("graph.json")
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("retrieval" to mapOf("strategy" to mapOf("enabled" to listOf("semantic_entity")))))
+        val scientist =
+            GraphNode(
+                "entity",
+                mapOf(
+                    "name" to "Ada",
+                    "description" to "mathematician",
+                    "schema_type" to "person",
+                    "chunk id" to "c1",
+                ),
+            )
+        writeGraph(
+            graph,
+            listOf(
+                relationship("mathematician", "book", "mentions", "Library", "building", "unrelated"),
+                GraphRelationship(GraphNode("entity", mapOf("name" to "Club", "schema_type" to "organization")), "honors", scientist),
+            ),
+        )
+        writeChunks(root.resolve("output/chunks/sample.txt"), listOf("unrelated" to "wrong document", "c1" to "Ada received the award"))
+        val result =
+            createRetriever("sample", config, graph.toString(), root, topK = 1)
+                .processRetrievalResults(
+                    "mathematician",
+                    mapOf("nodes" to listOf("person")),
+                ).first
+        assertTrue((result["triples"] as List<*>).single().toString().contains("honors"))
+        assertEquals(listOf("c1"), result["chunk_ids"])
+        assertEquals(emptyList<String>(), result["chunk_retrieval_results"])
+    }
+
+    @Test
+    fun `community description routes to member facts and path expansion excludes disconnected seeds`() {
+        val root = Files.createTempDirectory("youtu-community-route")
+        val graph = root.resolve("graph.json")
+        val config = createTestConfig(root)
+        val community = GraphNode("community", mapOf("name" to "Group", "description" to "astronomy"))
+        val fact = relationship("Ada", "person", "studies", "Stars", "topic", "c1")
+        writeGraph(
+            graph,
+            listOf(
+                relationship("Noise", "person", "visits", "City", "place", "noise"),
+                fact,
+                GraphRelationship(fact.startNode, "member_of", community),
+                relationship("Stars", "topic", "emit", "Light", "topic", "c2"),
+            ),
+        )
+        config.overrideConfig(
+            mapOf("retrieval" to mapOf("enable_reranking" to false, "strategy" to mapOf("enabled" to listOf("community_triple")))),
+        )
+        val retriever = createRetriever("sample", config, graph.toString(), root)
+        val byCommunity = (retriever.processRetrievalResults("astronomy").first["triples"] as List<*>).joinToString()
+        assertTrue("studies" in byCommunity && "visits" !in byCommunity)
+        config.overrideConfig(mapOf("retrieval" to mapOf("strategy" to mapOf("enabled" to listOf("path_expand")))))
+        val paths = (retriever.processRetrievalResults("Ada").first["triples"] as List<*>).joinToString()
+        assertTrue("studies" in paths && "emit" in paths && "visits" !in paths)
+        assertEquals(emptyList<String>(), retriever.processRetrievalResults("unmatchedword").first["triples"])
+    }
+
+    @Test
+    fun `rebuilding the semantic chunk index with reused ids ranks the current texts`() {
+        val root = Files.createTempDirectory("youtu-retrieval-cache-edit")
+        val config = createTestConfig(root)
+        config.overrideConfig(
+            mapOf("retrieval" to mapOf("enable_query_enhancement" to false, "strategy" to mapOf("enabled" to listOf("semantic_chunk")))),
+        )
+        val chunks = root.resolve("output/chunks/sample.txt")
+
+        fun winner(): Any? =
+            createRetriever("sample", config, rootDir = root, topK = 1).processRetrievalResults("astronomy").first["chunk_ids"]
+        writeChunks(chunks, listOf("a" to "astronomy", "b" to "ballet"))
+        assertEquals(listOf("a"), winner())
+        writeChunks(chunks, listOf("a" to "ballet", "b" to "astronomy"))
+        assertEquals(listOf("b"), winner())
     }
 
     private fun createRetriever(

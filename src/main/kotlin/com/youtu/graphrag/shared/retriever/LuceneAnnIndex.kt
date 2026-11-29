@@ -46,7 +46,8 @@ class LuceneAnnIndex<T> private constructor(
             val item = items.getOrNull(ordinal) ?: return@mapNotNull null
             VectorSearchHit(
                 item = item,
-                score = scoreDoc.score.toDouble(),
+                // Lucene maps unit-vector dot products to (1 + cosine) / 2.
+                score = 2.0 * scoreDoc.score - 1.0,
             )
         }
     }

@@ -47,7 +47,9 @@ class LuceneAnnIndexTest {
             )
         for (index in indexes) {
             assertEquals(listOf("aligned", "angled"), index.search("query", 2, setOf(0, 1)).map { it.item })
-            assertEquals("angled", index.search("query", 1, setOf(1)).single().item)
+            val angled = index.search("query", 1, setOf(1)).single()
+            assertEquals("angled", angled.item)
+            assertEquals(2.0 / kotlin.math.sqrt(5.0), angled.score, 1e-6)
         }
     }
 

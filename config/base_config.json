@@ -141,6 +141,7 @@
       "enable_parallel": true,
       "enabled": [
         "lexical_triple",
+        "semantic_entity",
         "semantic_triple",
         "path_expand",
         "community_triple",
@@ -150,6 +151,7 @@
       ],
       "weights": {
         "lexical_triple": 1.0,
+        "semantic_entity": 1.2,
         "semantic_triple": 1.2,
         "path_expand": 0.8,
         "community_triple": 0.6,

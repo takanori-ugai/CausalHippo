@@ -196,6 +196,7 @@ class ConfigManager private constructor(
         val validRetrievalStrategies =
             setOf(
                 "lexical_triple",
+                "semantic_entity",
                 "semantic_triple",
                 "path_expand",
                 "community_triple",
