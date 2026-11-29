@@ -4,6 +4,7 @@ import hipporag.config.BaseConfig
 import hipporag.embeddingmodel.BaseEmbeddingModel
 import hipporag.embeddingmodel.EmbeddingModelFactory
 import hipporag.embeddingmodel.getEmbeddingModel
+import hipporag.embeddingstore.EmbeddingStore
 import hipporag.llm.BaseLLM
 import hipporag.llm.getLlm
 import hipporag.utils.LlmResult
@@ -380,7 +381,7 @@ class IndexIntegrityTest {
         withRag { config, embedding ->
             val rag = HippoRAG(config)
             rag.upsert(first)
-            every { embedding.batchEncode(match { it.any { text -> text.startsWith("[") } }, any(), any()) } throws
+            every { embedding.batchEncode(match { it.any { text -> text.startsWith("('") } }, any(), any()) } throws
                 IllegalStateException("fact encoder down")
             assertFails { rag.upsert(second) }
             assertEquals(listOf(first), rag.query("query", QueryParam("dpr", includeAnswer = false)).docs)
@@ -399,7 +400,7 @@ class IndexIntegrityTest {
             val root = Path.of(config.saveDir)
             val graph = root.resolve("test_test/graph.json")
             val original = Files.readString(graph)
-            every { embedding.batchEncode(match { it.any { text -> text.startsWith("[") } }, any(), any()) } answers {
+            every { embedding.batchEncode(match { it.any { text -> text.startsWith("('") } }, any(), any()) } answers {
                 Files.delete(graph)
                 Files.createDirectory(graph)
                 Files.writeString(graph.resolve("blocking-file"), "simulated storage error")
@@ -497,6 +498,59 @@ class IndexIntegrityTest {
                     edge["source"] in entityIndices && edge["target"] in entityIndices && (edge["weight"] as Number).toDouble() == 2.0
                 },
             )
+        }
+
+    @Test
+    fun reindexingLegacyFactTextReplacesItsEmbeddingWithoutDuplicatingTheGraph() =
+        withRag { config, embedding ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val graph = HippoRAG(rag).inspectGraph()
+            val directory = Path.of(config.saveDir, "test_test", "fact_embeddings").toString()
+            val legacy = EmbeddingStore(embedding, directory, "fact")
+            legacy.delete(legacy.getAllIds().toSet())
+            legacy.insertStrings(listOf("[alpha, connects, beta]"))
+            val reopened = HippoRag(config)
+            reopened.index(listOf(first))
+            assertEquals(setOf("('alpha', 'connects', 'beta')"), EmbeddingStore(embedding, directory, "fact").getAllTexts())
+            assertEquals(graph["edges"], HippoRAG(reopened).inspectGraph()["edges"])
+        }
+
+    @Test
+    fun mixedOpenIeRowsIndexOnlyCompleteFactsAndKeepPassagesWithoutFacts() =
+        withRag { config, embedding ->
+            val encoded = mutableListOf<String>()
+            every { embedding.batchEncode(any(), any(), any()) } answers {
+                val texts = firstArg<List<String>>()
+                encoded += texts
+                vectors(texts)
+            }
+            val llm = getLlm(config)
+            every { llm.infer(any()) } answers {
+                val prompt = firstArg<List<hipporag.utils.Message>>().last().content
+                when {
+                    "<named_entities>" !in prompt -> {
+                        LlmResult("""["Alpha","Beta","Unused"]""", emptyMap())
+                    }
+
+                    "Gamma" in prompt -> {
+                        LlmResult("[]", emptyMap())
+                    }
+
+                    else -> {
+                        LlmResult(
+                            """{"triples":[["Alpha","connects","Beta"],["bad",{}, "row"],["X","","Y","Z"],["!","r","X"]""",
+                            mapOf("finish_reason" to "length"),
+                        )
+                    }
+                }
+            }
+            val rag = HippoRag(config)
+            rag.index(listOf(first, second))
+            val nodes = HippoRAG(rag).inspectGraph()["nodes"] as List<*>
+            assertEquals(setOf("alpha", "beta", first, second), nodes.map { (it as Map<*, *>)["content"] }.toSet())
+            assertEquals(listOf("('alpha', 'connects', 'beta')"), encoded.filter { it.startsWith("(") })
+            assertEquals(0, rag.lastIndexingReport.failedChunkCount)
         }
 
     @Test

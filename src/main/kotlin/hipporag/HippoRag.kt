@@ -327,11 +327,11 @@ class HippoRag(
         val chunkIds = chunkToRows.keys.toList()
         val chunkTriples =
             chunkIds.map { chunkId ->
-                tripleResults.getValue(chunkId).triples.map { t -> textProcessing(t) }
+                normalizedTriples(tripleResults.getValue(chunkId).triples)
             }
 
         val (entityNodes, chunkTripleEntities) = extractEntityNodes(chunkTriples)
-        val facts = flattenFacts(chunkTriples).map { it.toString() }
+        val facts = factTexts(chunkTriples)
 
         logger.info { "Encoding Entities" }
         entityEmbeddingStore.insertStrings(entityNodes)
@@ -352,11 +352,9 @@ class HippoRag(
                     }
             }
         val refreshing = missingPassageEdges || chunkKeysToProcess.any { it in existingPassages }
-        if (refreshing) {
-            removeSupersededEmbeddings(entityEmbeddingStore, entityNodes.toSet())
-            removeSupersededEmbeddings(factEmbeddingStore, facts.toSet())
-        }
-        if (refreshing || chunkIds.any { it !in existingPassages }) {
+        val staleEntities = removeSupersededEmbeddings(entityEmbeddingStore, entityNodes.toSet())
+        val staleFacts = removeSupersededEmbeddings(factEmbeddingStore, facts.toSet())
+        if (refreshing || staleEntities || staleFacts || chunkIds.any { it !in existingPassages }) {
             rebuildGraph(chunkIds, chunkTriples, chunkTripleEntities)
         }
         if (globalConfig.saveOpenie) {
@@ -407,7 +405,7 @@ class HippoRag(
         val remainingDocs = allOpenieInfo.filterNot { it.idx in chunkIdsToDelete }
         val (_, tripleResults) = reformatOpenieResults(remainingDocs)
         val remainingIds = remainingDocs.map { it.idx }
-        val remainingTriples = remainingIds.map { id -> tripleResults.getValue(id).triples.map(::textProcessing) }
+        val remainingTriples = remainingIds.map { id -> normalizedTriples(tripleResults.getValue(id).triples) }
         val (entities, chunkEntities) = extractEntityNodes(remainingTriples)
 
         if (globalConfig.saveOpenie) {
@@ -421,7 +419,10 @@ class HippoRag(
         }
 
         removeSupersededEmbeddings(entityEmbeddingStore, entities.toSet())
-        removeSupersededEmbeddings(factEmbeddingStore, flattenFacts(remainingTriples).map { it.toString() }.toSet())
+        val retainedTriples = flattenFacts(remainingTriples).toSet()
+        // Deletion also works on legacy list-formatted facts without re-encoding surviving rows.
+        val obsoleteFacts = factEmbeddingStore.getAllIdToRows().filterValues { parseTripleString(it.content) !in retainedTriples }.keys
+        if (obsoleteFacts.isNotEmpty()) factEmbeddingStore.delete(obsoleteFacts)
         chunkEmbeddingStore.delete(chunkIdsToDelete)
         rebuildGraph(remainingIds, remainingTriples, chunkEntities)
     }
@@ -684,6 +685,13 @@ class HippoRag(
         return Triple(querySolutions, allResponseMessage, allMetadata)
     }
 
+    private fun normalizedTriples(raw: List<List<String>>): List<List<String>> =
+        raw.map(::textProcessing).filter { it.size == 3 && it.all(String::isNotBlank) }
+
+    // Fields have already been normalized to ASCII letters, digits and spaces.
+    private fun factTexts(chunkTriples: List<List<List<String>>>): List<String> =
+        flattenFacts(chunkTriples).map { triple -> triple.joinToString(prefix = "(", postfix = ")") { "'$it'" } }
+
     private fun addFactEdges(
         chunkIds: List<String>,
         chunkTriples: List<List<List<String>>>,
@@ -759,9 +767,10 @@ class HippoRag(
     private fun removeSupersededEmbeddings(
         store: EmbeddingStore,
         retained: Set<String>,
-    ) {
+    ): Boolean {
         val obsolete = store.getAllIdToRows().filterValues { it.content !in retained }.keys
         if (obsolete.isNotEmpty()) store.delete(obsolete)
+        return obsolete.isNotEmpty()
     }
 
     private fun addPassageEdges(
@@ -1214,7 +1223,7 @@ class HippoRag(
 
             val chunkTriples =
                 passageNodeKeys.map { chunkId ->
-                    tripleResults.getValue(chunkId).triples.map { textProcessing(it) }
+                    normalizedTriples(tripleResults.getValue(chunkId).triples)
                 }
 
             nodeToNodeStats = mutableMapOf()

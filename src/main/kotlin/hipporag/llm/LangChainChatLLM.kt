@@ -24,6 +24,7 @@ class LangChainChatLLM(
         val responseText = aiMessage.text()
 
         val metadata = mutableMapOf<String, Any>()
+        response.finishReason()?.let { metadata["finish_reason"] = it.name.lowercase() }
         val tokenUsage = response.tokenUsage()
         if (tokenUsage != null) {
             metadata["prompt_tokens"] = tokenUsage.inputTokenCount()
