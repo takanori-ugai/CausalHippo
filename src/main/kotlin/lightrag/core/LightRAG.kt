@@ -123,7 +123,6 @@ class LightRAG(
     )
 
     private var publishedReadView: Pair<PublishedIndex, StorageManager>? = null
-    private var importedGraphWithoutChunkProvenance = false
 
     init {
         if (unifiedSpiEnabled) {
@@ -274,7 +273,7 @@ class LightRAG(
     internal suspend fun dropStorage(): Map<String, Map<String, String>> =
         indexMutex.withLock {
             storageManager.drop().also {
-                importedGraphWithoutChunkProvenance = false
+                storageManager.graphOnlyImport = false
                 if (unifiedSpiEnabled) {
                     clearUnifiedSpiState()
                     unifiedSpiInitialized = true
@@ -330,14 +329,14 @@ class LightRAG(
      */
     suspend fun deleteByDocId(docId: String): Map<String, String> =
         indexMutex.withLock {
-            check(!importedGraphWithoutChunkProvenance) { "Cannot delete documents from an imported graph without chunk provenance" }
+            check(!storageManager.graphOnlyImport) { "Cannot delete documents from an imported graph without chunk provenance" }
             ingestionService.deleteByDocId(docId).also { result ->
                 if (result["status"] == "success" || unifiedSpiPublicationPending) publishUnifiedIndex()
             }
         }
 
     private suspend fun saveLocalSnapshot(path: String) {
-        val snapshot = LightIndexCheckpoint.capture(storageManager, importedGraphWithoutChunkProvenance)
+        val snapshot = LightIndexCheckpoint.capture(storageManager)
         writeStorageFileAtomically(File(path), objectMapper.writerWithDefaultPrettyPrinter().writeValueAsString(snapshot))
     }
 
@@ -364,11 +363,10 @@ class LightRAG(
                 null
             }
         require(payload["nodes"] is List<*> && payload["edges"] is List<*>) { "Expected nodes and edges in LightRAG snapshot" }
-        val previous = LightIndexCheckpoint.capture(storageManager, importedGraphWithoutChunkProvenance)
+        val previous = LightIndexCheckpoint.capture(storageManager)
         try {
             if (checkpoint != null) {
                 checkpoint.restore(storageManager)
-                importedGraphWithoutChunkProvenance = checkpoint.graphOnly
             } else {
                 restoreLegacyGraph(payload["nodes"] as List<*>, payload["edges"] as List<*>)
                 replaceRows(storageManager.fullDocs, emptyMap())
@@ -378,7 +376,7 @@ class LightRAG(
         } catch (ex: Exception) {
             withContext(NonCancellable) {
                 runCatching { previous.restore(storageManager) }.exceptionOrNull()?.let(ex::addSuppressed)
-                importedGraphWithoutChunkProvenance = previous.graphOnly
+                storageManager.graphOnlyImport = previous.graphOnly
             }
             throw ex
         }
@@ -389,7 +387,7 @@ class LightRAG(
         edgesRaw: List<*>,
     ) {
         resetLocalDerivedState()
-        importedGraphWithoutChunkProvenance = nodesRaw.isNotEmpty() || edgesRaw.isNotEmpty()
+        storageManager.graphOnlyImport = nodesRaw.isNotEmpty() || edgesRaw.isNotEmpty()
 
         nodesRaw.forEach { rawNode ->
             val nodeMap = asStringMap(rawNode)
@@ -445,7 +443,7 @@ class LightRAG(
 
     private suspend fun loadUnifiedSpiCheckpoint(path: String) {
         val session = unifiedSpiSession ?: return
-        val previous = LightIndexCheckpoint.capture(storageManager, importedGraphWithoutChunkProvenance)
+        val previous = LightIndexCheckpoint.capture(storageManager)
         val backup = Files.createTempDirectory("lightrag-restore-")
         try {
             session.checkpoint(backup.toString())
@@ -459,7 +457,7 @@ class LightRAG(
                 withContext(NonCancellable) {
                     runCatching { session.restore(backup.toString()) }.exceptionOrNull()?.let(ex::addSuppressed)
                     runCatching { previous.restore(storageManager) }.exceptionOrNull()?.let(ex::addSuppressed)
-                    importedGraphWithoutChunkProvenance = previous.graphOnly
+                    storageManager.graphOnlyImport = previous.graphOnly
                 }
                 throw ex
             }
@@ -580,7 +578,7 @@ class LightRAG(
         session.kv(unifiedSpiMetadataNamespace).putAll(
             mapOf(
                 "updatedAt" to Instant.now().toString(),
-                "graphOnly" to importedGraphWithoutChunkProvenance,
+                "graphOnly" to storageManager.graphOnlyImport,
                 "recordCount" to vectorRecords.size,
                 "chunkCount" to chunkEntries.size,
                 "nodeCount" to graphNodes.size,
@@ -621,7 +619,7 @@ class LightRAG(
                 }
             }
         resetLocalDerivedState()
-        importedGraphWithoutChunkProvenance =
+        storageManager.graphOnlyImport =
             session.kv(unifiedSpiMetadataNamespace).get("graphOnly") == true ||
             (
                 (documents.isEmpty() || !documents.keys.containsAll(documentIds)) &&

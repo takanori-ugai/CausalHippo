@@ -39,14 +39,12 @@ internal data class LightIndexCheckpoint(
         DerivedIndex(nodeMap, edgeMap, chunks, entities, relations, chunkVectors, entityVectors, relationVectors).restore(stores)
         replaceRows(stores.fullDocs, documents)
         replaceRows(stores.docStatusStorage, statuses)
+        stores.graphOnlyImport = graphOnly
         stores.persist()
     }
 
     companion object {
-        suspend fun capture(
-            stores: StorageManager,
-            graphOnly: Boolean,
-        ): LightIndexCheckpoint {
+        suspend fun capture(stores: StorageManager): LightIndexCheckpoint {
             val index = DerivedIndex.capture(stores, emptySet())
             return LightIndexCheckpoint(
                 2,
@@ -61,7 +59,7 @@ internal data class LightIndexCheckpoint(
                 index.relationVectors,
                 snapshotRows(stores.fullDocs),
                 snapshotRows(stores.docStatusStorage),
-                graphOnly,
+                stores.graphOnlyImport,
             )
         }
     }

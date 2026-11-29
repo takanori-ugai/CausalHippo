@@ -361,6 +361,9 @@ class LightRAGInsertTest {
 
                 assertFailsWith<IllegalStateException> { rag.deleteByDocId(computeMd5(document)) }
                 assertNotNull(rag.storageManager.chunkEntityRelationGraph.getNode("Imported entity"))
+                val reopened = buildMockedRag(dir).first
+                reopened.storageManager.initialize()
+                assertFailsWith<IllegalStateException> { reopened.deleteByDocId(computeMd5(document)) }
             }
         }
     }

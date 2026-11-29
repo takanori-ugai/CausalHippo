@@ -104,10 +104,10 @@ class JsonDocStatusStorage(
                             "file_path" to it.filePath,
                         ),
                     )
-                    it.trackId?.let { value -> put("track_id", value) }
-                    it.chunksCount?.let { value -> put("chunks_count", value) }
+                    put("track_id", it.trackId.orEmpty())
+                    put("chunks_count", it.chunksCount ?: 0)
                     it.chunksList?.let { value -> put("chunks_list", value) }
-                    it.errorMsg?.let { value -> put("error_msg", value) }
+                    put("error_msg", it.errorMsg.orEmpty())
                     put("metadata", it.metadata)
                     it.multimodalProcessed?.let { value -> put("multimodal_processed", value) }
                 }
