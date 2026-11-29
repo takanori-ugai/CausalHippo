@@ -109,10 +109,25 @@ class LightRAGQueryTest {
                 val updated = rag.aquery("question", param)?.content.orEmpty()
                 assertTrue(updated.contains("updated"))
                 assertFalse(updated.contains("linked evidence"))
-                session.graph("lightrag_graph").restore(shared.rag.spi.persistence.GraphSnapshot())
+                session.graph("lightrag_graph").restore(
+                    shared.rag.spi.persistence
+                        .GraphSnapshot(),
+                )
                 session.kv("lightrag_metadata").put("nodeCount", 0)
-                assertTrue(rag.aquery("question", param)?.content.orEmpty().isEmpty())
-                assertTrue(rag.aquery("question", param.copy(mode = "mix"))?.content.orEmpty().contains("linked evidence"))
+                assertTrue(
+                    rag
+                        .aquery("question", param)
+                        ?.content
+                        .orEmpty()
+                        .isEmpty(),
+                )
+                assertTrue(
+                    rag
+                        .aquery("question", param.copy(mode = "mix"))
+                        ?.content
+                        .orEmpty()
+                        .contains("linked evidence"),
+                )
             }
         }
 
