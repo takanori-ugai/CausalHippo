@@ -97,6 +97,8 @@ class LightRagUnifiedAdapter(
             llKeywords = query.listStringExtra("llKeywords"),
             conversationHistory = defaultHistory,
             userPrompt = query.stringExtra("userPrompt"),
+            systemPrompt = query.stringExtra("systemPrompt"),
+            disableUserPromptPrefix = query.extras["disableUserPromptPrefix"] == true,
             enableRerank = (query.extras["enableRerank"] as? Boolean) ?: true,
             includeReferences = query.includeReferences,
         )

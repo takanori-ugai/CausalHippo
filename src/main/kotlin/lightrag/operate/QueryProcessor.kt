@@ -1,18 +1,13 @@
 package lightrag.operate
 
-import dev.langchain4j.data.message.SystemMessage
-import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
-import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.chat.response.StreamingChatResponseHandler
 import dev.langchain4j.service.AiServices
 import dev.langchain4j.service.output.OutputParsingException
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -164,13 +159,17 @@ class QueryProcessor(
 
         val contextResult = getContextStrForQuery(query, effectiveParam, chunksVdb, systemPrompt)
         val sysPrompt = buildSystemPrompt(systemPrompt, effectiveParam, contextResult.contextStr)
-        if (effectiveParam.onlyNeedContext) return QueryResult(content = contextResult.contextStr, rawData = contextResult.rawData)
-        if (effectiveParam.onlyNeedPrompt) return QueryResult(content = "$sysPrompt\n\n---\n\n$query", rawData = contextResult.rawData)
+        if (effectiveParam.onlyNeedContext &&
+            !effectiveParam.onlyNeedPrompt
+        ) {
+            return QueryResult(content = contextResult.contextStr, rawData = contextResult.rawData)
+        }
+        if (effectiveParam.onlyNeedPrompt) return QueryResult(content = promptPreview(sysPrompt, query), rawData = contextResult.rawData)
 
         if (contextResult.contextStr.isEmpty()) return QueryResult(content = Prompts.FAIL_RESPONSE, rawData = contextResult.rawData)
         val cacheKeys = buildCacheKeys(effectiveParam, query, sysPrompt)
         val cached =
-            if (effectiveParam.stream) {
+            if (effectiveParam.stream || effectiveParam.conversationHistory.isNotEmpty()) {
                 null
             } else {
                 readCachedResponse(cacheKeys.argsHash, contextResult.rawData)
@@ -179,7 +178,7 @@ class QueryProcessor(
 
         val response =
             if (effectiveParam.stream) {
-                handleStreamingResponse(query, sysPrompt)
+                handleStreamingResponse(effectiveParam, query, sysPrompt)
             } else {
                 handleNonStreamingResponse(query, effectiveParam, sysPrompt, cacheKeys)
             }
@@ -213,11 +212,11 @@ class QueryProcessor(
         queryParam: QueryParam,
         contextStr: String,
     ): String {
-        val sysPromptTemplate = systemPrompt ?: Prompts.RAG_RESPONSE
-        val userPromptStr = queryParam.userPrompt?.let { "\n\n$it" } ?: "n/a"
+        val sysPromptTemplate = (systemPrompt ?: queryParam.systemPrompt)?.takeIf { it.isNotEmpty() } ?: Prompts.RAG_RESPONSE
+        val userPromptStr = queryParam.userPromptSlot(globalConfig)
         return renderSlots(
             sysPromptTemplate,
-            "response_type" to (queryParam.responseType ?: "Multiple Paragraphs"),
+            "response_type" to (queryParam.responseType?.takeIf { it.isNotEmpty() } ?: "Multiple Paragraphs"),
             "user_prompt" to userPromptStr,
             "context_data" to contextStr,
         )
@@ -240,7 +239,7 @@ class QueryProcessor(
             listOf(
                 queryParam.mode,
                 query,
-                queryParam.responseType ?: "",
+                queryParam.responseType?.takeIf { it.isNotEmpty() } ?: "",
                 queryParam.topK.toString(),
                 queryParam.chunkTopK.toString(),
                 queryParam.maxEntityTokens.toString(),
@@ -270,6 +269,7 @@ class QueryProcessor(
 
     /** Streams a generated response without reading or writing the non-streaming cache. */
     private suspend fun handleStreamingResponse(
+        queryParam: QueryParam,
         query: String,
         sysPrompt: String,
     ): QueryResult? {
@@ -281,37 +281,7 @@ class QueryProcessor(
 
         logger.trace { "SysPrompt :$sysPrompt" }
         logger.trace { "UserQuery :$query" }
-        val responseIterator =
-            flow {
-                val blockingQueue = java.util.concurrent.LinkedBlockingQueue<String>()
-                val finalResponse = java.util.concurrent.CompletableFuture<ChatResponse>()
-
-                streamingModel.chat(
-                    listOf(SystemMessage(sysPrompt), UserMessage(query)),
-                    object : StreamingChatResponseHandler {
-                        override fun onPartialResponse(partialResponse: String) {
-                            blockingQueue.put(partialResponse)
-                        }
-
-                        override fun onCompleteResponse(response: ChatResponse) {
-                            blockingQueue.put("___END___")
-                            finalResponse.complete(response)
-                        }
-
-                        override fun onError(error: Throwable) {
-                            blockingQueue.put("___END___")
-                            finalResponse.completeExceptionally(error)
-                        }
-                    },
-                )
-
-                while (true) {
-                    val token = blockingQueue.take()
-                    if (token == "___END___") break
-                    emit(token)
-                }
-                finalResponse.get()
-            }
+        val responseIterator = streamMessages(streamingModel, queryParam.finalMessages(sysPrompt, query))
         return QueryResult(responseIterator = responseIterator, isStreaming = true)
     }
 
@@ -325,7 +295,7 @@ class QueryProcessor(
             try {
                 logger.trace { "SysPrompt :$sysPrompt" }
                 logger.trace { "UserQuery :$query" }
-                val chatResponse = chatModel.chat(listOf(SystemMessage(sysPrompt), UserMessage(query)))
+                val chatResponse = chatModel.chat(queryParam.finalMessages(sysPrompt, query))
                 chatResponse.aiMessage()?.text() ?: ""
             } catch (e: IllegalStateException) {
                 logger.error(e) { "Illegal state generating response in kgQuery" }
@@ -335,25 +305,9 @@ class QueryProcessor(
                 "Error generating response."
             }
 
-        saveQueryCache(cacheKeys, responseText, query, queryParam)
-        val trimmed = trimResponse(sysPrompt, query, responseText)
-        return QueryResult(content = trimmed)
-    }
-
-    private fun trimResponse(
-        sysPrompt: String,
-        query: String,
-        responseText: String,
-    ): String {
-        if (responseText.length <= sysPrompt.length) return responseText
-        return responseText
-            .replace(sysPrompt, "")
-            .replace("user", "")
-            .replace("model", "")
-            .replace(query, "")
-            .replace("<system>", "")
-            .replace("</system>", "")
-            .trim()
+        val answer = if (responseText.startsWith(sysPrompt)) responseText.removePrefix(sysPrompt).trimStart() else responseText
+        if (queryParam.conversationHistory.isEmpty()) saveQueryCache(cacheKeys, answer, query, queryParam)
+        return QueryResult(content = answer)
     }
 
     private suspend fun saveQueryCache(

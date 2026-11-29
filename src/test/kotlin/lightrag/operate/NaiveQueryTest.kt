@@ -2,6 +2,8 @@ package lightrag.operate
 
 import dev.langchain4j.data.message.AiMessage
 import dev.langchain4j.data.message.ChatMessage
+import dev.langchain4j.data.message.SystemMessage
+import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
 import dev.langchain4j.model.chat.response.ChatResponse
@@ -13,6 +15,7 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import lightrag.core.QueryParam
 import lightrag.core.types.BaseKVStorage
@@ -183,6 +186,22 @@ class NaiveQueryTest {
             val result = naiveQuery(params)
             assertNotNull(result)
             assertEquals("Cached response", result.content)
+            val model = mockk<ChatModel>()
+            val contextual =
+                params.copy(
+                    chatModel = model,
+                    queryParam =
+                        params.queryParam.copy(
+                            conversationHistory =
+                                listOf(
+                                    mapOf("role" to "user", "content" to "previous"),
+                                ),
+                        ),
+                )
+            every { model.chat(any<List<ChatMessage>>()) } returns ChatResponse.builder().aiMessage(AiMessage("contextual answer")).build()
+            assertEquals("contextual answer", naiveQuery(contextual)?.content)
+            coVerify(exactly = 1) { mockKv.getById(any()) }
+            coVerify(exactly = 0) { mockKv.upsert(any()) }
         }
 
     /** Confirms the LLM is invoked and its response is surfaced when no cache exists. */
@@ -207,13 +226,37 @@ class NaiveQueryTest {
 
             val handlerSlot = slot<StreamingChatResponseHandler>()
             every { streamingModelCast.chat(any<List<ChatMessage>>(), capture(handlerSlot)) } answers {
+                assertEquals(
+                    listOf(SystemMessage("\n\nprefix instructions"), AiMessage("history"), UserMessage("What is AI?")),
+                    firstArg<List<ChatMessage>>(),
+                )
                 handlerSlot.captured.onPartialResponse("token1")
                 handlerSlot.captured.onCompleteResponse(ChatResponse.builder().aiMessage(AiMessage("streamed")).build())
             }
 
-            val params = defaultParams(chatModel = streamingModel, stream = true)
+            val base = defaultParams(chatModel = streamingModel, stream = true, globalConfig = mapOf("user_prompt_prefix" to "prefix "))
+            val params =
+                base.copy(
+                    queryParam =
+                        base.queryParam.copy(
+                            systemPrompt = "{user_prompt}",
+                            userPrompt = "instructions",
+                            conversationHistory =
+                                listOf(
+                                    mapOf("role" to "assistant", "content" to "history"),
+                                ),
+                        ),
+                )
             val result = naiveQuery(params)
             assertNotNull(result)
             assertTrue(result.isStreaming)
+            assertEquals(listOf("token1"), result.responseIterator?.toList())
+            val preview =
+                naiveQuery(
+                    params.copy(
+                        queryParam = params.queryParam.copy(onlyNeedContext = true, onlyNeedPrompt = true, disableUserPromptPrefix = true),
+                    ),
+                )
+            assertEquals("\n\ninstructions\n\n---User Query---\n\nWhat is AI?", preview?.content)
         }
 }

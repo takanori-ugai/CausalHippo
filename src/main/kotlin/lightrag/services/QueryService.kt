@@ -8,7 +8,10 @@ import lightrag.core.QueryResult
 import lightrag.core.types.BaseKVStorage
 import lightrag.operate.NaiveQueryParams
 import lightrag.operate.QueryProcessor
+import lightrag.operate.finalMessages
 import lightrag.operate.naiveQuery
+import lightrag.operate.promptPreview
+import lightrag.operate.streamMessages
 
 private val logger = KotlinLogging.logger {}
 
@@ -92,17 +95,31 @@ class QueryService(
             }
 
             "bypass" -> {
-                val content =
-                    when {
-                        param.onlyNeedContext -> ""
-                        param.onlyNeedPrompt -> query
-                        else -> chatModel.chat(query)
+                val rawData = mapOf("data" to mapOf("context" to emptyList<String>(), "references" to emptyList<String>()))
+                val messages = param.finalMessages(param.systemPrompt, query)
+                when {
+                    param.onlyNeedPrompt -> {
+                        QueryResult(content = promptPreview(param.systemPrompt, query), rawData = rawData)
                     }
-                QueryResult(
-                    content = content,
-                    rawData =
-                        mapOf("data" to mapOf("context" to emptyList<String>(), "references" to emptyList<String>())),
-                )
+
+                    param.onlyNeedContext -> {
+                        QueryResult(content = "", rawData = rawData)
+                    }
+
+                    param.stream -> {
+                        val model = streamingChatModel ?: (chatModel as? StreamingChatModel)
+                        if (model == null) {
+                            QueryResult(content = "Error: Streaming not supported by model.", rawData = rawData)
+                        } else {
+                            QueryResult(responseIterator = streamMessages(model, messages), isStreaming = true, rawData = rawData)
+                        }
+                    }
+
+                    else -> {
+                        val answer = if (messages.size == 1) chatModel.chat(query) else chatModel.chat(messages).aiMessage().text()
+                        QueryResult(content = answer, rawData = rawData)
+                    }
+                }
             }
 
             else -> {

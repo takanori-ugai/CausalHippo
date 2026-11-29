@@ -1,6 +1,10 @@
 package lightrag.core
 
+import dev.langchain4j.data.message.AiMessage
+import dev.langchain4j.data.message.SystemMessage
+import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
+import dev.langchain4j.model.chat.response.ChatResponse
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
@@ -37,7 +41,25 @@ class LightRAGQueryTest {
             val param = QueryParam(mode = "bypass")
             assertEquals("", service.query("question", param.copy(onlyNeedContext = true))?.content)
             assertEquals("question", service.query("question", param.copy(onlyNeedPrompt = true))?.content)
+            val followup =
+                param.copy(
+                    systemPrompt = "literal {context_data}",
+                    conversationHistory =
+                        listOf(
+                            mapOf(
+                                "role" to "assistant",
+                                "content" to "prior answer",
+                            ),
+                        ),
+                )
+            assertEquals(
+                "literal {context_data}\n\n---User Query---\n\nquestion",
+                service.query("question", followup.copy(onlyNeedContext = true, onlyNeedPrompt = true))?.content,
+            )
             verify(exactly = 0) { chat.chat(any<String>()) }
+            every { chat.chat(listOf(SystemMessage("literal {context_data}"), AiMessage("prior answer"), UserMessage("question"))) } returns
+                ChatResponse.builder().aiMessage(AiMessage("follow-up")).build()
+            assertEquals("follow-up", service.query("question", followup)?.content)
             every { chat.chat("question") } returns "answer"
             val result = service.query("question", param)
             assertEquals("answer", result?.content)

@@ -88,6 +88,10 @@ data class QueryParam(
     val enableRerank: Boolean = true,
     @SerialName("include_references")
     val includeReferences: Boolean = false,
+    @SerialName("system_prompt")
+    val systemPrompt: String? = null,
+    @SerialName("disable_user_prompt_prefix")
+    val disableUserPromptPrefix: Boolean = false,
 )
 
 class LightRAG(

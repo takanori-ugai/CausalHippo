@@ -1,14 +1,8 @@
 package lightrag.operate
 
-import dev.langchain4j.data.message.SystemMessage
-import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.StreamingChatModel
-import dev.langchain4j.model.chat.response.ChatResponse
-import dev.langchain4j.model.chat.response.StreamingChatResponseHandler // Corrected import
 import io.github.oshai.kotlinlogging.KotlinLogging
-import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -358,7 +352,11 @@ suspend fun naiveQuery(
     if (chunks.isEmpty()) return null
 
     val promptContext = buildNaivePromptContext(params, chunks) ?: return QueryResult(content = Prompts.FAIL_RESPONSE)
-    if (params.queryParam.onlyNeedContext) return QueryResult(content = promptContext.contextContent, rawData = promptContext.rawData)
+    if (params.queryParam.onlyNeedContext &&
+        !params.queryParam.onlyNeedPrompt
+    ) {
+        return QueryResult(content = promptContext.contextContent, rawData = promptContext.rawData)
+    }
     if (params.queryParam.onlyNeedPrompt) return QueryResult(content = promptContext.promptContent, rawData = promptContext.rawData)
 
     if (promptContext.contextContent.isEmpty()) return QueryResult(content = Prompts.FAIL_RESPONSE, rawData = promptContext.rawData)
@@ -366,7 +364,7 @@ suspend fun naiveQuery(
     val model =
         resolveNaiveModel(params) ?: return QueryResult(content = "Error: No LLM model configured.", rawData = promptContext.rawData)
     val cached =
-        if (params.queryParam.stream) {
+        if (params.queryParam.stream || params.queryParam.conversationHistory.isNotEmpty()) {
             null
         } else {
             handleCache(params.hashingKv, promptContext.argsHash, promptContext.userQuery, params.queryParam.mode, "query")
@@ -387,13 +385,6 @@ private fun resolveNaiveModel(params: NaiveQueryParams): ChatModel? {
     }
     return model
 }
-
-private fun buildUserPromptStr(queryParam: QueryParam): String =
-    if (!queryParam.userPrompt.isNullOrBlank()) {
-        "\n\n${queryParam.userPrompt}"
-    } else {
-        "n/a"
-    }
 
 private fun maxTokens(params: NaiveQueryParams): Int =
     params.queryParam.maxTotalTokens.coerceAtMost(
@@ -416,9 +407,10 @@ private fun buildNaivePromptContext(
 ): PromptContext? {
     val tokenizer = params.tokenizer
     val maxTotalTokens = maxTokens(params)
-    val userPromptStr = buildUserPromptStr(params.queryParam)
+    val userPromptStr = params.queryParam.userPromptSlot(params.globalConfig)
     val responseType = params.queryParam.responseType ?: "Multiple Paragraphs"
-    val sysPromptTemplate = params.systemPrompt ?: Prompts.NAIVE_RAG_RESPONSE
+    val sysPromptTemplate =
+        (params.systemPrompt ?: params.queryParam.systemPrompt)?.takeIf { it.isNotEmpty() } ?: Prompts.NAIVE_RAG_RESPONSE
 
     val availableChunkTokens =
         calculateAvailableChunkTokens(
@@ -444,7 +436,7 @@ private fun buildNaivePromptContext(
     val sysPrompt =
         renderSlots(sysPromptTemplate, "response_type" to responseType, "user_prompt" to userPromptStr, "content_data" to contextContent)
 
-    val promptContent = listOf(sysPrompt, "---User Query---", params.query).joinToString("\n\n")
+    val promptContent = promptPreview(sysPrompt, params.query)
     val argsHash = computeArgsHash(params, maxTotalTokens, promptContent)
 
     return PromptContext(
@@ -551,31 +543,7 @@ private suspend fun streamNaiveQuery(
     }
     logger.trace { "SysPrompt: ${promptContext.sysPrompt}" }
     logger.trace { "UserPrompt: ${promptContext.userQuery}" }
-    val responseFlow =
-        flow {
-            val channel = Channel<String>(Channel.UNLIMITED)
-
-            streamingModel.chat(
-                listOf(SystemMessage(promptContext.sysPrompt), UserMessage(promptContext.userQuery)),
-                object : StreamingChatResponseHandler {
-                    override fun onPartialResponse(partialResponse: String) {
-                        channel.trySend(partialResponse)
-                    }
-
-                    override fun onCompleteResponse(response: ChatResponse) {
-                        channel.close()
-                    }
-
-                    override fun onError(error: Throwable) {
-                        channel.close(error)
-                    }
-                },
-            )
-
-            for (token in channel) {
-                emit(token)
-            }
-        }
+    val responseFlow = streamMessages(streamingModel, params.queryParam.finalMessages(promptContext.sysPrompt, promptContext.userQuery))
     return QueryResult(responseIterator = responseFlow, rawData = promptContext.rawData, isStreaming = true)
 }
 
@@ -588,7 +556,7 @@ private suspend fun runNaiveQuery(
         try {
             logger.trace { "SysPrompt: ${promptContext.sysPrompt}" }
             logger.trace { "UserPrompt: ${promptContext.userQuery}" }
-            val chatResponse = model.chat(listOf(SystemMessage(promptContext.sysPrompt), UserMessage(promptContext.userQuery)))
+            val chatResponse = model.chat(params.queryParam.finalMessages(promptContext.sysPrompt, promptContext.userQuery))
             chatResponse.aiMessage()?.text() ?: ""
         } catch (e: IllegalStateException) {
             logger.error(e) { "Illegal state generating response in naiveQuery" }
@@ -598,19 +566,14 @@ private suspend fun runNaiveQuery(
             "Error generating response."
         }
 
-    if (responseContent.length > promptContext.sysPrompt.length) {
+    if (responseContent.startsWith(promptContext.sysPrompt)) {
         responseContent =
-            responseContent
-                .replace(promptContext.sysPrompt, "")
-                .replace("user", "")
-                .replace("model", "")
-                .replace(promptContext.userQuery, "")
-                .replace("<system>", "")
-                .replace("</system>", "")
-                .trim()
+            responseContent.removePrefix(promptContext.sysPrompt).trimStart()
     }
 
-    saveQueryCache(params, promptContext.argsHash, responseContent, promptContext.userQuery, promptContext.maxTotalTokens)
+    if (params.queryParam.conversationHistory.isEmpty()) {
+        saveQueryCache(params, promptContext.argsHash, responseContent, promptContext.userQuery, promptContext.maxTotalTokens)
+    }
 
     return QueryResult(content = responseContent, rawData = promptContext.rawData)
 }

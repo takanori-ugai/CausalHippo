@@ -1,14 +1,19 @@
 package lightrag.operate
 
+import dev.langchain4j.data.message.AiMessage
 import dev.langchain4j.data.message.ChatMessage
+import dev.langchain4j.data.message.SystemMessage
+import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.request.ChatRequest
+import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.model.output.Response
 import dev.langchain4j.model.scoring.ScoringModel
 import io.mockk.coEvery
 import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
+import io.mockk.slot
 import kotlinx.coroutines.runBlocking
 import lightrag.TestEmbeddings
 import lightrag.core.Constants
@@ -64,11 +69,38 @@ class QueryProcessorTest {
                     "hybrid" to listOf("local", "global"),
                     "mix" to listOf("direct", "local", "global"),
                 )
-            val kg = QueryProcessor(graph, entities, relations, textChunks, chat, null, mapOf("kg_chunk_pick_method" to "WEIGHT"))
+            val cache = mockk<BaseKVStorage>()
+            val kg =
+                QueryProcessor(
+                    graph,
+                    entities,
+                    relations,
+                    textChunks,
+                    chat,
+                    cache,
+                    mapOf(
+                        "kg_chunk_pick_method" to "WEIGHT",
+                        "enable_llm_cache" to true,
+                    ),
+                )
+            val sent = slot<List<ChatMessage>>()
+            val answer = "The user asked a question about the model. ".repeat(100)
+            every { chat.chat(capture(sent)) } returns ChatResponse.builder().aiMessage(AiMessage(answer)).build()
             for ((mode, expected) in modes) {
                 val param =
                     QueryParam(
                         mode = mode,
+                        systemPrompt = "{response_type}{user_prompt}\n{context_data}",
+                        responseType = "brief",
+                        userPrompt = "cite {context_data}",
+                        conversationHistory =
+                            listOf(
+                                mapOf("role" to "user", "content" to "earlier"),
+                                mapOf(
+                                    "role" to "assistant",
+                                    "content" to "reply",
+                                ),
+                            ),
                         llKeywords = listOf("name"),
                         hlKeywords = listOf("theme"),
                         topK = 4,
@@ -77,13 +109,23 @@ class QueryProcessorTest {
                     )
                 val context = assertNotNull(kg.kgQuery("question", param, chunksVdb = vector))
                 val prompt =
-                    assertNotNull(kg.kgQuery("question", param.copy(onlyNeedContext = false, onlyNeedPrompt = true), chunksVdb = vector))
+                    assertNotNull(kg.kgQuery("question", param.copy(onlyNeedPrompt = true), chunksVdb = vector))
+                val system = "brief\n\ncite {context_data}\n${context.content}"
+                assertEquals("$system\n\n---User Query---\n\nquestion", prompt.content, mode)
+                assertEquals(answer, kg.kgQuery("question", param.copy(onlyNeedContext = false), chunksVdb = vector)?.content, mode)
+                assertEquals(
+                    listOf(SystemMessage(system), UserMessage("earlier"), AiMessage("reply"), UserMessage("question")),
+                    sent.captured,
+                    mode,
+                )
                 assertEquals(expected, context.referenceList.map { it["file_path"] }, mode)
                 assertEquals(context.rawData, prompt.rawData, mode)
                 assertTrue(assertNotNull(prompt.content).contains(assertNotNull(context.content)), mode)
                 for (id in listOf("local", "global", "direct")) assertEquals(id in expected, "chunk-$id" in context.content.orEmpty(), mode)
             }
-            coVerify(exactly = 2) { vector.query(any(), any()) }
+            coVerify(exactly = 3) { vector.query(any(), any()) }
+            coVerify(exactly = 0) { cache.getById(any()) }
+            coVerify(exactly = 0) { cache.upsert(any()) }
         }
 
     @Test
