@@ -32,7 +32,7 @@ import java.nio.file.Path
  *
  * @property shared defaults shared across all modules.
  * @property unified overrides/defaults for unified API + persistence SPI wiring.
- * @property causalrag overrides for CausalRAG [CaualRagConfig] resolution.
+ * @property causalrag overrides for CausalRAG [CausalRagConfig] resolution.
  * @property hipporag overrides for HippoRAG [BaseConfig] resolution.
  * @property pathrag overrides for PathRAG runtime/config resolution.
  * @property lightrag overrides for LightRAG runtime/config resolution.
@@ -61,13 +61,13 @@ data class CommonRagConfig(
         )
 
     /**
-     * Resolves CausalRAG [CaualRagConfig] from this common config.
+     * Resolves CausalRAG [CausalRagConfig] from this common config.
      *
      * Values from [causalrag] override [shared], including alias forms.
      *
-     * @return merged [CaualRagConfig] for CausalRAG.
+     * @return merged [CausalRagConfig] for CausalRAG.
      */
-    fun toCaualRagConfig(): CaualRagConfig {
+    fun toCausalRagConfig(): CausalRagConfig {
         val merged = mutableMapOf<String, JsonElement>()
         merged.setFromFirst("modelName", shared, "modelName", "llmModel", "llmName")
         merged.setFromFirst("embeddingModel", shared, "embeddingModel", "embeddingModelName")
@@ -129,20 +129,20 @@ data class CommonRagConfig(
             "context_token_budget",
             "prompt_context_token_budget",
         )
-        return JSON.decodeFromJsonElement(CaualRagConfig.serializer(), JsonObject(merged))
+        return JSON.decodeFromJsonElement(CausalRagConfig.serializer(), JsonObject(merged))
     }
 
     @Deprecated(
-        message = "Use toCaualRagConfig()",
-        replaceWith = ReplaceWith("toCaualRagConfig()"),
+        message = "Use toCausalRagConfig()",
+        replaceWith = ReplaceWith("toCausalRagConfig()"),
     )
-    fun toCausalRagSettings(): CaualRagConfig = toCaualRagConfig()
+    fun toCausalRagSettings(): CausalRagConfig = toCausalRagConfig()
 
     @Deprecated(
-        message = "Use toCaualRagConfig()",
-        replaceWith = ReplaceWith("toCaualRagConfig()"),
+        message = "Use toCausalRagConfig()",
+        replaceWith = ReplaceWith("toCausalRagConfig()"),
     )
-    fun toPipelineConfig(): CaualRagConfig = toCaualRagConfig()
+    fun toPipelineConfig(): CausalRagConfig = toCausalRagConfig()
 
     /**
      * Resolves HippoRAG [BaseConfig] from this common config.
@@ -343,7 +343,7 @@ data class SharedModelSettings(
  * This shared DTO intentionally avoids any dependency on `causalrag` module types.
  */
 @Serializable
-data class CaualRagConfig(
+data class CausalRagConfig(
     val modelName: String? = null,
     val embeddingModel: String? = null,
     val graphPath: String? = null,

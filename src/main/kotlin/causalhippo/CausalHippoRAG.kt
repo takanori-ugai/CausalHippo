@@ -75,7 +75,7 @@ class CausalHippoRAG(
     companion object {
         fun fromCommonConfig(configPath: String): CausalHippoRAG {
             val commonConfig = CommonRagConfigLoader.load(configPath)
-            val causalConfig = commonConfig.toCaualRagConfig()
+            val causalConfig = commonConfig.toCausalRagConfig()
             val hippoConfig = commonConfig.toHippoBaseConfig()
             return CausalHippoRAG(
                 modelName = causalConfig.modelName ?: "gpt-4o-mini",

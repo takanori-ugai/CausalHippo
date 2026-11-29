@@ -20,7 +20,7 @@ import shared.chunking.DEFAULT_INGEST_CHUNK_TOKEN_SIZE
 import shared.chunking.DEFAULT_PROMPT_CONTEXT_TOKEN_BUDGET
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
 import shared.chunking.chunkByTokenSizeWithOverlap
-import shared.config.CaualRagConfig
+import shared.config.CausalRagConfig
 import shared.config.CommonRagConfigLoader
 import shared.rag.IndexingReport
 import java.nio.file.Files
@@ -32,7 +32,7 @@ private const val ANSWER_INSTRUCTIONS =
         "For causal questions, correlation alone is insufficient. For factual questions, a passage can support the answer on its own. " +
         "If the evidence is insufficient, give unknown as the answer in the requested format."
 
-private val hippoCaualRagConfigJson = Json { ignoreUnknownKeys = true }
+private val hippoCausalRagConfigJson = Json { ignoreUnknownKeys = true }
 
 internal fun PromptBuilder.buildCausalHippoPrompt(
     query: String,
@@ -78,7 +78,7 @@ class CausalHippoPipeline(
     private val twoPassAdaptiveEnabled: Boolean = true,
     private val confidenceBasedSwitchEnabled: Boolean = true,
 ) {
-    private val config: CaualRagConfig? = configPath?.let { loadConfig(it) }
+    private val config: CausalRagConfig? = configPath?.let { loadConfig(it) }
     private val effectiveModelName = config?.modelName ?: modelName
     private val effectiveEmbeddingModel = config?.embeddingModel ?: embeddingModel
     private val effectiveGraphPath = config?.graphPath
@@ -307,12 +307,12 @@ class CausalHippoPipeline(
         topK: Int = 5,
     ): String = runWithContext(query, topK).answer
 
-    private fun loadConfig(configPath: String): CaualRagConfig {
+    private fun loadConfig(configPath: String): CausalRagConfig {
         val path = Path.of(configPath)
         require(Files.exists(path)) { "Config file not found: $configPath" }
         val content = Files.readString(path)
-        return CommonRagConfigLoader.parseOrNull(content)?.toCaualRagConfig()
-            ?: hippoCaualRagConfigJson.decodeFromString(CaualRagConfig.serializer(), content)
+        return CommonRagConfigLoader.parseOrNull(content)?.toCausalRagConfig()
+            ?: hippoCausalRagConfigJson.decodeFromString(CausalRagConfig.serializer(), content)
     }
 
     private fun resolveHippoConfig(initial: BaseConfig?): BaseConfig =
