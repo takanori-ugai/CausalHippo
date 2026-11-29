@@ -359,6 +359,7 @@ class QuestionAnsweringServiceTest {
 
         var retrievalPromptCalls = 0
         var ircotCalls = 0
+        var synthesis = ""
         val qaService =
             QuestionAnsweringService(
                 config = config,
@@ -394,6 +395,7 @@ class QuestionAnsweringServiceTest {
                                     if (retrievalPromptCalls == 1) {
                                         "Initial fallback answer"
                                     } else {
+                                        synthesis = prompt
                                         ""
                                     }
                                 }
@@ -409,6 +411,7 @@ class QuestionAnsweringServiceTest {
                 )
             }
 
+        assertTrue("Question: Who leads Project Alpha?" in synthesis && "=== Final Chunks ===" in synthesis, synthesis)
         assertEquals("Tokyo", response.answer)
         assertTrue(ircotCalls >= 2)
         assertEquals(2, response.reasoningSteps.count { it.type == "ircot_step" })

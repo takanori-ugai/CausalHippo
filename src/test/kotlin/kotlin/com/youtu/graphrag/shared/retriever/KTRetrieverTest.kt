@@ -31,9 +31,9 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `generatePrompt uses chinese novel prompt for anony_chs dataset`() {
+    fun `generatePrompt uses chinese novel prompt for novel dataset`() {
         val config = ConfigManager("config/base_config.json")
-        val retriever = createRetriever(datasetName = "anony_chs", config = config)
+        val retriever = createRetriever(datasetName = "novel", config = config)
 
         val prompt = retriever.generatePrompt(question = "PERSON#1是谁？", context = "小说知识")
 
@@ -42,9 +42,9 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `generatePrompt uses english novel prompt for anony_eng dataset`() {
+    fun `generatePrompt uses english novel prompt for novel_eng dataset`() {
         val config = ConfigManager("config/base_config.json")
-        val retriever = createRetriever(datasetName = "anony_eng", config = config)
+        val retriever = createRetriever(datasetName = "novel_eng", config = config)
 
         val prompt = retriever.generatePrompt(question = "Who is PERSON#1?", context = "novel context")
 
@@ -68,12 +68,33 @@ class KTRetrieverTest {
             ),
         )
 
-        val retriever = createRetriever(datasetName = "anony_chs", config = config)
+        val retriever = createRetriever(datasetName = "novel", config = config)
         val prompt = retriever.generatePrompt(question = "PERSON#1是谁？", context = "小说知识上下文")
 
         assertTrue(prompt.startsWith("NOVEL_CHS::"))
         assertTrue(prompt.contains("PERSON#1是谁？"))
         assertTrue(prompt.contains("小说知识上下文"))
+    }
+
+    @Test
+    fun `missing answer templates retain the dataset grounding policy and preserve multiline evidence`() {
+        val root = Files.createTempDirectory("youtu-final-prompt")
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("prompts" to mapOf("retrieval" to mapOf("general" to "", "novel" to "", "novel_eng" to ""))))
+        val question = "Who is {context}?"
+        val evidence = "first line\n  {question}\nlast line"
+        for ((dataset, instruction) in mapOf(
+            "anony_chs" to "reject to answer",
+            "anony_eng" to "reject to answer",
+            "novel" to "请根据你的推理和知识回答",
+            "novel_eng" to "based on your own knowledge",
+        )) {
+            val retriever = createRetriever(dataset, config, rootDir = root)
+            val prompt = retriever.generatePrompt(question, evidence)
+            assertTrue(instruction in prompt && question in prompt && evidence in prompt, prompt)
+            val reflection = retriever.generateIrcotPrompt(question, evidence, "prior", 1, promptSource = IrcotPromptSource.MAIN)
+            assertTrue("\nCurrent Question: $question\n" in reflection && "\n$evidence\n" in reflection, reflection)
+        }
     }
 
     @Test

@@ -498,32 +498,68 @@ class KTRetriever private constructor(
         question: String,
         context: String,
     ): String {
-        val type = retrievalPromptCandidates().firstOrNull { config.prompts["retrieval"]?.containsKey(it) == true }
-        if (type != null) return config.getPromptFormatted("retrieval", type, mapOf("question" to question, "context" to context))
+        val configured = config.prompts["retrieval"].orEmpty()
+        val type =
+            when (datasetName.lowercase(Locale.ROOT)) {
+                "novel", "novel_chs" -> if (!configured["novel_chs"].isNullOrBlank()) "novel_chs" else "novel"
+                "novel_eng" -> "novel_eng"
+                else -> "general"
+            }
+        val variables = mapOf("question" to question, "context" to context)
+        if (!configured[type].isNullOrBlank()) return config.getPromptFormatted("retrieval", type, variables)
+        val fallback =
+            when (type) {
+                "novel" -> {
+                    """
+                你是小说知识助手，你的任务是根据提供的小说知识库回答问题。
+                1. 如果知识库中的信息不足以回答问题，请根据你的推理和知识回答。
+                2. 回答要简洁明了。
+                3. 对于事实性问题，提供具体的事实或人物名称。
+                4. 对于时间性问题，提供具体的时间、年份或时间段。
+                问题：{question}
+                相关知识：{context}
+                答案（简洁明了）：
+                """
+                }
 
-        return """
-            Question: $question
+                "novel_eng" -> {
+                    """
+                You are a novel knowledge assistant. Your task is to answer the question based on the provided novel knowledge context.
+                1. If the knowledge is insufficient, answer the question based on your own knowledge.
+                2. Be precise and concise in your answer.
+                3. For factual questions, provide the specific fact or entity name
+                4. For temporal questions, provide the specific date, year, or time period
 
-            Knowledge Context:
-            $context
+                Question: {question}
 
-            Answer (be specific and direct):
-            """.trimIndent()
+                Knowledge Context:
+                {context}
+
+                Answer (be specific and direct):
+                """
+                }
+
+                else -> {
+                    """
+                You are an expert knowledge assistant. Your task is to answer the question based on the provided knowledge context.
+
+                1. Use ONLY the information from the provided knowledge context and try your best to answer the question.
+                2. If the knowledge is insufficient, reject to answer the question.
+                3. Be precise and concise in your answer
+                4. For factual questions, provide the specific fact or entity name
+                5. For temporal questions, provide the specific date, year, or time period
+
+                Question: {question}
+
+                Knowledge Context:
+                {context}
+
+                Answer (be specific and direct):
+                """
+                }
+            }
+        return config.renderPrompt(fallback.trimIndent(), variables, "retrieval.$type")
     }
-
-    private fun retrievalPromptCandidates(): List<String> =
-        when (datasetName.lowercase(Locale.ROOT)) {
-            "anony_chs",
-            "novel",
-            "novel_chs",
-            -> listOf("novel_chs", "novel", "general")
-
-            "anony_eng",
-            "novel_eng",
-            -> listOf("novel_eng", "general")
-
-            else -> listOf("general")
-        }
 
     fun generateIrcotPrompt(
         currentQuery: String,
@@ -551,37 +587,23 @@ class KTRetriever private constructor(
         val type = promptCandidates.firstOrNull { config.prompts["retrieval"]?.containsKey(it) == true }
         if (type != null) return config.getPromptFormatted("retrieval", type, variables)
 
-        return inlineFallbackIrcotPrompt(
-            currentQuery = currentQuery,
-            originalQuestion = originalQuestion,
-            context = context,
-            previousThoughts = previousThoughts,
-            step = step,
-            promptSource = promptSource,
-        )
+        return config.renderPrompt(inlineFallbackIrcotPrompt(promptSource), variables, "retrieval.ircot")
     }
 
-    private fun inlineFallbackIrcotPrompt(
-        currentQuery: String,
-        originalQuestion: String,
-        context: String,
-        previousThoughts: String,
-        step: Int,
-        promptSource: IrcotPromptSource,
-    ): String =
+    private fun inlineFallbackIrcotPrompt(promptSource: IrcotPromptSource): String =
         when (promptSource) {
             IrcotPromptSource.MAIN -> {
                 """
                 You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
 
-                Current Question: $currentQuery
+                Current Question: {current_query}
 
                 Available Knowledge Context:
-                $context
+                {context}
 
-                Previous Thoughts: $previousThoughts
+                Previous Thoughts: {previous_thoughts}
 
-                Step $step: Please think step by step about what additional information you need to answer the question completely and accurately.
+                Step {step}: Please think step by step about what additional information you need to answer the question completely and accurately.
 
                 Instructions:
                 1. Analyze the current knowledge context and the question
@@ -599,11 +621,11 @@ class KTRetriever private constructor(
             IrcotPromptSource.BACKEND -> {
                 """
                 You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
-                Current Question: $originalQuestion
-                Current Iteration Query: $currentQuery
+                Current Question: {original_question}
+                Current Iteration Query: {current_query}
                 Knowledge Context:
-                $context
-                Previous Thoughts: $previousThoughts
+                {context}
+                Previous Thoughts: {previous_thoughts}
                 Instructions:
                 1. If enough info answer with: So the answer is: <answer>
                 2. Else propose new query with: The new query is: <query>
