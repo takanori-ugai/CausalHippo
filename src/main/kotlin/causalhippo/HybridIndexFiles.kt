@@ -9,11 +9,12 @@ import kotlinx.serialization.json.double
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import shared.rag.replaceSnapshotFiles
+import shared.rag.withSnapshotStaging
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
-import java.util.Comparator
 import java.util.HexFormat
 
 internal class HybridIndexFiles(
@@ -26,7 +27,7 @@ internal class HybridIndexFiles(
     val causalGraph: Path = workingDir.resolve("causal_graph.json")
 
     fun <T> withStaging(action: (HybridIndexFiles) -> T): T =
-        withTemporaryDirectory(root) { temp ->
+        withSnapshotStaging(root) { temp ->
             action(HybridIndexFiles(config.copy(saveDir = temp.toString(), forceIndexFromScratch = false)))
         }
 
@@ -39,7 +40,7 @@ internal class HybridIndexFiles(
         staged: HybridIndexFiles,
         initialize: () -> Unit,
     ) {
-        replaceFiles(staged.root, mapOf(workingDir to staged.workingDir, openie to staged.openie), initialize)
+        replaceSnapshotFiles(staged.root, mapOf(workingDir to staged.workingDir, openie to staged.openie), initialize)
     }
 
     fun saveSnapshot(
@@ -47,7 +48,7 @@ internal class HybridIndexFiles(
         graph: CausalGraphBuilder,
     ) {
         val target = checkedPath(rawTarget)
-        withTemporaryDirectory(target.parent) { temp ->
+        withSnapshotStaging(target.parent) { temp ->
             val snapshot = Files.createDirectory(temp.resolve("snapshot"))
             val hippo = snapshot.resolve("hippo_working_dir")
             copyTree(workingDir, hippo)
@@ -58,7 +59,7 @@ internal class HybridIndexFiles(
             copyOptional(openie, snapshot.resolve(openie.fileName))
             check(graph.save(snapshot.resolve("causal_graph.json").toString())) { "Could not save causal graph" }
             Files.writeString(snapshot.resolve("manifest.json"), Json.encodeToString(snapshotDigests(snapshot)))
-            replaceFiles(temp, mapOf(target to snapshot))
+            replaceSnapshotFiles(temp, mapOf(target to snapshot))
         }
     }
 
@@ -146,58 +147,6 @@ internal class HybridIndexFiles(
         return ids.toSet()
     }
 
-    private fun <T> withTemporaryDirectory(
-        parent: Path,
-        action: (Path) -> T,
-    ): T {
-        Files.createDirectories(parent)
-        val directory = Files.createTempDirectory(parent, ".causalhippo-")
-        try {
-            return action(directory)
-        } finally {
-            // Retain previous files if rollback itself could not restore them.
-            val hasBackups =
-                Files.list(directory).use { entries ->
-                    entries.anyMatch { it.fileName.toString().startsWith(".previous-") }
-                }
-            if (!hasBackups) deleteTree(directory)
-        }
-    }
-
-    private fun replaceFiles(
-        staging: Path,
-        replacements: Map<Path, Path>,
-        initialize: () -> Unit = {},
-    ) {
-        val backups = mutableMapOf<Path, Path>()
-        val published = mutableListOf<Path>()
-        try {
-            replacements.entries.forEachIndexed { index, (target, staged) ->
-                if (Files.exists(target)) {
-                    val backup = staging.resolve(".previous-$index")
-                    Files.move(target, backup)
-                    backups[target] = backup
-                }
-                if (Files.exists(staged)) {
-                    Files.move(staged, target)
-                    published.add(target)
-                }
-            }
-            initialize()
-        } catch (failure: Exception) {
-            replacements.keys.reversed().forEach { target ->
-                try {
-                    if (target in published) deleteTree(target)
-                    backups[target]?.let { Files.move(it, target) }
-                } catch (rollback: Exception) {
-                    failure.addSuppressed(rollback)
-                }
-            }
-            throw failure
-        }
-        backups.values.forEach { runCatching { deleteTree(it) } }
-    }
-
     private fun copyTree(
         source: Path,
         target: Path,
@@ -221,10 +170,5 @@ internal class HybridIndexFiles(
         target: Path,
     ) {
         if (Files.isRegularFile(source)) Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING)
-    }
-
-    private fun deleteTree(path: Path) {
-        if (!Files.exists(path)) return
-        Files.walk(path).use { files -> files.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) } }
     }
 }

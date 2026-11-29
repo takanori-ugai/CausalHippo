@@ -7,8 +7,8 @@ import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.chat.response.ChatResponse
 import dev.langchain4j.model.googleai.GoogleAiGeminiChatModel
 import dev.langchain4j.model.ollama.OllamaChatModel
-import dev.langchain4j.model.openai.OpenAiChatRequestParameters
 import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatModel
+import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatRequestParameters
 import io.github.oshai.kotlinlogging.KotlinLogging
 import shared.llm.supportsTemperature
 
@@ -184,7 +184,7 @@ class LLMInterface(
                     .apiKey(apiKeyValue)
                     .modelName(modelName)
                     .defaultRequestParameters(
-                        OpenAiChatRequestParameters
+                        OpenAiOfficialChatRequestParameters
                             .builder()
                             .modelName(modelName)
                             .also { builder ->

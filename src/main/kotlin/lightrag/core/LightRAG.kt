@@ -14,7 +14,6 @@ import lightrag.services.LightIndexCheckpoint
 import lightrag.services.QueryService
 import lightrag.services.StorageManager
 import lightrag.services.replaceRows
-import lightrag.services.saveSpiCheckpoint
 import lightrag.services.snapshotRows
 import lightrag.utils.computeMd5
 import lightrag.utils.writeStorageFileAtomically
@@ -26,6 +25,7 @@ import shared.rag.spi.persistence.KvSnapshot
 import shared.rag.spi.persistence.PersistenceSession
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
+import shared.rag.spi.persistence.saveSpiCheckpoint
 import tools.jackson.core.type.TypeReference
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.io.File
@@ -441,7 +441,7 @@ class LightRAG(
     private suspend fun saveUnifiedSpiCheckpoint(path: String) {
         val session = unifiedSpiSession ?: return
         ensureUnifiedSpiIndexInitializedInternal()
-        saveSpiCheckpoint(session, path)
+        saveSpiCheckpoint(session, path, "lightrag-objects")
         session.kv(unifiedSpiMetadataNamespace).put("lastCheckpointPath", path)
     }
 

@@ -1,6 +1,7 @@
 package shared.rag.unified
 
 import causalrag.CausalRAG
+import kotlinx.coroutines.runBlocking
 import causalrag.QueryParam as CausalQueryParam
 
 /**
@@ -38,18 +39,13 @@ class CausalRagUnifiedAdapter(
     override fun query(
         query: String,
         param: UnifiedQuery,
-    ): UnifiedResponse =
-        delegate
-            .query(
-                query,
-                buildParam(param),
-            ).toUnifiedResponse(param, collectUnsupported(param, capabilities))
+    ): UnifiedResponse = runBlocking { aquery(query, param) }
 
     override suspend fun aquery(
         query: String,
         param: UnifiedQuery,
     ): UnifiedResponse {
-        if (!param.includeAnswer && !param.includeContext && !param.includeGraphPaths) {
+        if (!param.includeAnswer && !param.includeContext && !param.includeReferences && !param.includeGraphPaths) {
             return UnifiedResponse(
                 metadata =
                     buildMetadata(
@@ -67,8 +63,8 @@ class CausalRagUnifiedAdapter(
     private fun buildParam(query: UnifiedQuery): CausalQueryParam =
         CausalQueryParam(
             topK = query.coercedTopK(),
-            maxPaths = query.intExtra("maxPaths", 3).coerceAtLeast(1),
-            onlyNeedContext = !query.includeAnswer && query.includeContext,
+            maxPaths = query.intExtra("maxPaths", 3).coerceAtLeast(0),
+            onlyNeedContext = !query.includeAnswer && (query.includeContext || query.includeReferences),
             onlyNeedCausalPaths = !query.includeAnswer && query.includeGraphPaths,
         )
 
@@ -81,7 +77,7 @@ class CausalRagUnifiedAdapter(
         return UnifiedResponse(
             answer = answer.takeIf { query.includeAnswer && it.isNotBlank() },
             context = textContextItems(selectedContext),
-            references = if (query.includeReferences) textReferences(selectedContext) else emptyList(),
+            references = if (query.includeReferences) textReferences(context) else emptyList(),
             graphPaths = selectedPaths,
             metadata =
                 buildMetadata(
@@ -91,7 +87,7 @@ class CausalRagUnifiedAdapter(
                     extra =
                         mapOf(
                             "topK" to query.coercedTopK(),
-                            "maxPaths" to query.intExtra("maxPaths", 3).coerceAtLeast(1),
+                            "maxPaths" to query.intExtra("maxPaths", 3).coerceAtLeast(0),
                         ),
                 ),
             raw = this,

@@ -136,6 +136,17 @@ class TestVectorStoreRetriever {
     }
 
     @Test
+    fun explicitIdsSurviveLocalCheckpointAndOverridePositionalDefaults() {
+        val writer = VectorStoreRetriever(dimension = 16)
+        writer.indexCorpus(listOf("first", "second"), ids = listOf("doc-a", "doc-b"))
+        assertTrue(writer.saveIndex(tempDir.toString()))
+        val reader = VectorStoreRetriever(dimension = 16)
+        assertTrue(reader.loadIndex(tempDir.toString()))
+        assertEquals(listOf("doc-a", "doc-b"), reader.getMetadata().map { it["id"] })
+        assertEquals(listOf("first", "second"), reader.getPassages())
+    }
+
+    @Test
     fun corruptAndForeignProviderCachesPreserveTheLiveIndex() {
         val cache = Files.createDirectory(tempDir.resolve("corrupt-cache"))
         val metadata = cache.resolve("metadata.json")
@@ -224,5 +235,19 @@ class TestVectorStoreRetriever {
         assertFailsWith<IllegalStateException> { retriever.indexCorpus(listOf("new", "failure")) }
         assertEquals(listOf("existing"), retriever.getPassages())
         assertEquals(listOf("existing"), retriever.search("query"))
+    }
+
+    @Test
+    fun automaticCacheRetainsRowIdsWhenExplicitIdsHaveTheWrongLength() {
+        val writer = VectorStoreRetriever(cacheDir = tempDir.toString(), embeddingApiKey = "")
+        writer.indexCorpus(
+            listOf("first passage", "second passage"),
+            metadata = listOf(mapOf("id" to 42), mapOf("source" to "archive")),
+            ids = listOf("incomplete"),
+        )
+        val reader = VectorStoreRetriever(indexPath = tempDir.toString(), embeddingApiKey = "")
+        assertEquals(listOf("first passage", "second passage"), reader.getPassages())
+        assertEquals(listOf("42", "1"), reader.getMetadata().map { it["id"] })
+        assertEquals("archive", reader.getMetadata().last()["source"])
     }
 }

@@ -1,5 +1,6 @@
 package causalrag.retriever
 
+import causalrag.utils.WORD_TOKENS
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlin.math.ln
 
@@ -30,11 +31,7 @@ class Bm25Retriever(
      * @param text Input text.
      * @return Token list.
      */
-    override fun tokenize(text: String): List<String> = WORD_REGEX.findAll(text.lowercase()).map { it.value }.toList()
-
-    companion object {
-        private val WORD_REGEX = Regex("\\w+")
-    }
+    override fun tokenize(text: String): List<String> = WORD_TOKENS.findAll(text.lowercase()).map { it.value }.toList()
 
     internal fun indexDocuments(texts: List<String>) {
         passages = texts
