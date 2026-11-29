@@ -170,11 +170,12 @@ class PathRAG(
     }
 
     private val embeddingFunc = defaultEmbeddingFunc(runtimeSettings)
-    private val llmModelFunc: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
+    private val llmModelFunc = modelFunction(llmModelName)
+    private fun modelFunction(modelName: String): suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
         when (llmProvider) {
             "ollama" -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
                 ollamaComplete(
-                    llmModelName,
+                    modelName,
                     prompt,
                     systemPrompt = system,
                     historyMessages = history,
@@ -188,7 +189,7 @@ class PathRAG(
 
             else -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
                 openAiComplete(
-                    llmModelName,
+                    modelName,
                     prompt,
                     systemPrompt = system,
                     historyMessages = history,
@@ -439,7 +440,7 @@ class PathRAG(
                         chunkEntityRelationGraph,
                         entitiesVdb,
                         relationshipsVdb,
-                        globalConfig(),
+                        shared.eval.Swo69Protocol.extractionModel?.let { globalConfig() + ("llm_model_func" to modelFunction(it)) } ?: globalConfig(),
                         repairExistingVectors = missingAttempts.size < attempts.size,
                         beforeGraphWrite = {
                             chunksVdb.upsert(newChunks)

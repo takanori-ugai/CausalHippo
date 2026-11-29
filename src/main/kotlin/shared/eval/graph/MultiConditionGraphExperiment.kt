@@ -43,6 +43,8 @@ import pathrag.eval.RagasContextExtractor
 import ragas.metrics.collections.ResponseGroundednessMetric
 import ragas.metrics.defaults.FaithfulnessMetric
 import ragas.model.SingleTurnSample
+import shared.eval.RetrievalAndAnswer
+import shared.eval.Swo69Protocol
 import shared.config.CommonRagConfig
 import shared.config.CommonRagConfigLoader
 import shared.rag.unified.RagId
@@ -132,6 +134,9 @@ private data class PerQuestionResult(
     val queryLatencyMs: Double,
     val totalLatencyMs: Double,
     val prediction: String,
+    val directedRelations: List<List<String>>? = null,
+    val processedChunks: Int? = null,
+    val malformedChunks: Int? = null,
     val retrievedContexts: List<String> = emptyList(),
     val error: String? = null,
 )
@@ -208,14 +213,6 @@ private data class RunConfig(
     val e2SnapshotRoot: Path?,
 )
 
-private data class RetrievalAndAnswer(
-    val context: List<String>,
-    val prediction: String,
-    val indexLatencyMs: Double,
-    val queryLatencyMs: Double,
-    val totalLatencyMs: Double,
-)
-
 private data class BertScoreMetrics(
     val precision: Double,
     val recall: Double,
@@ -235,6 +232,7 @@ private data class E2ChunkRow(
 
 fun main(args: Array<String>) {
     val config = parseArgs(args)
+    require(!Swo69Protocol.enabled || config.parallelism == 1) { "SWO69 chunk accounting requires --parallelism 1" }
     if (!config.useUnifiedApi) {
         printLegacyModeDeprecationWarning("shared.eval.graph.MultiConditionGraphExperimentKt")
     }
@@ -406,7 +404,8 @@ private fun runConditionForSample(
 ): PerQuestionResult {
     val docs = sample.paragraphs.map { it.paragraphText }
     val supportDocs = sample.paragraphs.filter { it.isSupporting }.map { it.paragraphText }
-    val retrieval = runner.run(sample = sample, docs = docs)
+    if (Swo69Protocol.enabled) Swo69Protocol.beginSample()
+    val retrieval = Swo69Protocol.generate(sample.question, runner.run(sample = sample, docs = docs))
     val scoredPrediction = predictionForQaScoring(retrieval.prediction)
 
     val golds = listOf(sample.answer) + sample.answerAliases
@@ -454,6 +453,9 @@ private fun runConditionForSample(
         queryLatencyMs = retrieval.queryLatencyMs,
         totalLatencyMs = retrieval.totalLatencyMs,
         prediction = retrieval.prediction,
+        directedRelations = if (Swo69Protocol.enabled && sampleLabelTrue(sample) != null && runner.id in setOf("lightrag", "pathrag", "hipporag_graph")) Swo69Protocol.directions() else null,
+        processedChunks = Swo69Protocol.processedChunks,
+        malformedChunks = Swo69Protocol.malformedChunks,
         retrievedContexts = retrieval.context,
         error = null,
     )
@@ -710,10 +712,10 @@ private fun buildUnifiedQuery(
             UnifiedQuery(
                 mode = UnifiedMode.HYBRID,
                 topK = config.topK,
-                includeAnswer = true,
+                includeAnswer = !Swo69Protocol.enabled,
                 includeContext = true,
                 includeReferences = true,
-                includeFollowUps = true,
+                includeFollowUps = !Swo69Protocol.enabled,
                 extras =
                     mapOf(
                         "datasetName" to "demo",
@@ -904,6 +906,7 @@ private fun createLightRagRunner(
                             includeReferences = true,
                             topK = config.topK,
                             chunkTopK = config.topK,
+                            onlyNeedContext = Swo69Protocol.enabled,
                         ),
                     )
                 }
@@ -1037,14 +1040,14 @@ private fun createPathRagRunner(
 
                 val questionPrompt = "Answer in one or few words, no extra information: ${sample.question}"
                 val queryStart = System.nanoTime()
-                val prediction = rag.query(questionPrompt, param = PathRagQueryParam(mode = "hybrid", topK = config.topK))
+                val prediction = if (Swo69Protocol.enabled) "" else rag.query(questionPrompt, param = PathRagQueryParam(mode = "hybrid", topK = config.topK))
                 val contextRaw =
                     rag.query(
                         questionPrompt,
                         param = PathRagQueryParam(mode = "hybrid", topK = config.topK, onlyNeedContext = true),
                     )
                 val queryMs = elapsedMs(queryStart)
-                val contexts = RagasContextExtractor.extractContexts(contextRaw).take(config.topK)
+                val contexts = RagasContextExtractor.extractContexts(contextRaw, passagesOnly = Swo69Protocol.enabled).take(config.topK)
 
                 RetrievalAndAnswer(
                     context = contexts,
@@ -1132,7 +1135,15 @@ private fun createGraphRagRunner(
             val index = QueryIndexLoader(outputDir).load()
             val queryResult =
                 runBlocking {
-                    BasicQueryEngine(
+                    if (Swo69Protocol.enabled) {
+                        com.microsoft.graphrag.query.LocalQueryEngine(
+                            streamingModel = queryModel, embeddingModel = embeddingModel, vectorStore = index.vectorStore,
+                            textUnits = index.textUnits, textEmbeddings = index.textEmbeddings, entities = index.entities,
+                            entitySummaries = index.entitySummaries, relationships = index.relationships, claims = index.claims,
+                            covariates = index.covariates, communities = index.communities, communityReports = index.communityReports,
+                            topKEntities = config.topK, topKRelationships = config.topK,
+                        ).answer(sample.question, "Short answer", includeAnswer = false)
+                    } else BasicQueryEngine(
                         streamingModel = queryModel,
                         embeddingModel = embeddingModel,
                         vectorStore = index.vectorStore,
@@ -1147,7 +1158,11 @@ private fun createGraphRagRunner(
             val queryMs = elapsedMs(queryStart)
 
             return RetrievalAndAnswer(
-                context = queryResult.context.map { it.text }.take(config.topK),
+                context = if (Swo69Protocol.enabled) {
+                    val passageIds = index.textUnits.mapTo(mutableSetOf()) { it.id }
+                    queryResult.context.filter { it.id in passageIds }.distinctBy { it.id }
+                        .take(config.topK).map { it.text }
+                } else queryResult.context.map { it.text }.take(config.topK),
                 prediction = queryResult.answer,
                 indexLatencyMs = indexMs,
                 queryLatencyMs = queryMs,
@@ -1392,7 +1407,7 @@ private fun computeGroundingMetrics(
         )
     val faithfulness =
         runBlocking {
-            scoreOrZero(faithfulnessMetric.singleTurnAscore(evalSample))
+            if (Swo69Protocol.enabled) Swo69Protocol.faithfulness(evalSample) else scoreOrZero(faithfulnessMetric.singleTurnAscore(evalSample))
         }
     val responseGroundedness =
         runBlocking {

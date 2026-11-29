@@ -1,5 +1,6 @@
 package hipporag.informationextraction
 
+import shared.eval.Swo69Protocol
 import hipporag.llm.BaseLLM
 import hipporag.prompts.PromptTemplateManager
 import hipporag.utils.EmbeddingRow
@@ -75,7 +76,7 @@ class OpenIE(
             if (logger.isDebugEnabled()) {
                 logger.debug { "OpenIE NER response for chunk $chunkKey:\n${result.response}" }
             }
-            val entities = extractNamedEntitiesFromResponse(result, json)
+            val entities = extractNamedEntitiesFromResponse(result, json, chunkKey)
             NerRawOutput(
                 chunkId = chunkKey,
                 response = result.response,
@@ -116,7 +117,7 @@ class OpenIE(
             if (logger.isDebugEnabled()) {
                 logger.debug { "OpenIE triple extraction response for chunk $chunkKey:\n${result.response}" }
             }
-            val triples = extractTriplesFromResponse(result, json)
+            val triples = extractTriplesFromResponse(result, json, chunkKey)
             TripleRawOutput(
                 chunkId = chunkKey,
                 response = result.response,
@@ -134,6 +135,7 @@ class OpenIE(
         val tripleResults = mutableMapOf<String, TripleRawOutput>()
 
         for ((chunkKey, row) in rows) {
+            Swo69Protocol.extracting(chunkKey)
             val nerOutput = ner(chunkKey, row.content)
             nerResults[chunkKey] = nerOutput
             val tripleOutput = tripleExtraction(chunkKey, row.content, nerOutput.uniqueEntities)
@@ -272,8 +274,13 @@ private fun buildNamedEntityJson(
 private fun extractNamedEntitiesFromResponse(
     result: LlmResult,
     json: Json,
+    chunkKey: String? = null,
 ): List<String> {
-    val entities = extractionArray(result, "named_entities", json)
+    val entities = extractionArray(result, "named_entities", json, chunkKey)
+    if (Swo69Protocol.enabled && chunkKey != null && entities.any { it !is JsonPrimitive || !it.isString }) {
+        Swo69Protocol.malformed(chunkKey)
+        return emptyList()
+    }
     return entities
         .mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.trim() }
         .filter { it.isNotEmpty() }
@@ -282,8 +289,16 @@ private fun extractNamedEntitiesFromResponse(
 private fun extractTriplesFromResponse(
     result: LlmResult,
     json: Json,
+    chunkKey: String? = null,
 ): List<List<String>> {
-    return extractionArray(result, "triples", json).mapNotNull { row ->
+    val rows = extractionArray(result, "triples", json, chunkKey)
+    if (Swo69Protocol.enabled && chunkKey != null && rows.any { row ->
+            row !is JsonArray || row.size != 3 || row.any { it !is JsonPrimitive || !it.isString }
+        }) {
+        Swo69Protocol.malformed(chunkKey)
+        return emptyList()
+    }
+    return rows.mapNotNull { row ->
         val fields = row as? JsonArray ?: return@mapNotNull null
         if (fields.size != 3) return@mapNotNull null
         val triple = fields.map { (it as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
@@ -295,6 +310,7 @@ private fun extractionArray(
     result: LlmResult,
     key: String,
     json: Json,
+    chunkKey: String?,
 ): JsonArray {
     val response =
         result.response
@@ -317,9 +333,10 @@ private fun extractionArray(
             is JsonObject -> parsed[key] as? JsonArray
             else -> null
         }
-    return checkNotNull(
-        array ?: (extractJsonObjectWithKey(response, key, json)?.get(key) as? JsonArray),
-    ) { "Missing OpenIE $key JSON array" }
+    return array ?: (extractJsonObjectWithKey(response, key, json)?.get(key) as? JsonArray) ?: run {
+        if (chunkKey != null && Swo69Protocol.malformed(chunkKey)) return JsonArray(emptyList())
+        error("Missing OpenIE $key JSON array")
+    }
 }
 
 private inline fun <T> safeExtract(
@@ -336,6 +353,7 @@ private inline fun <T> safeExtract(
             }
 
             is Exception -> {
+                if (Swo69Protocol.enabled) throw e
                 logger.warn(e) { "$operation failed for chunk $chunkKey" }
                 fallback(e)
             }

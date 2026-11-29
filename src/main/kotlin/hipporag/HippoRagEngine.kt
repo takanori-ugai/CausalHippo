@@ -164,7 +164,7 @@ class HippoRagEngine(
         openie =
             when (openieMode) {
                 "online" -> {
-                    OpenIE(llmModel)
+                    OpenIE(shared.eval.Swo69Protocol.extractionModel?.let { getLlm(globalConfig.copy(llmName = it, ollamaModelName = it)) } ?: llmModel)
                 }
 
                 "offline" -> {
@@ -726,6 +726,7 @@ class HippoRagEngine(
                 val source = computeMdHashId(triple[0], prefix = "entity-")
                 val target = computeMdHashId(triple[2], prefix = "entity-")
 
+                shared.eval.Swo69Protocol.relation(source, target)
                 chunksByEntity.getOrPut(source) { mutableSetOf() }.add(chunkKey)
                 chunksByEntity.getOrPut(target) { mutableSetOf() }.add(chunkKey)
                 if (chunkKey !in currentGraphNodes) {

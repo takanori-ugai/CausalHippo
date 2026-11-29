@@ -186,7 +186,8 @@ def load_youtu(snapshot_dir: Path):
             continue
         start = t.get("start_node") or {}
         end = t.get("end_node") or {}
-        sl, el = start.get("label"), end.get("label")
+        sl = (start.get("properties") or {}).get("name") or start.get("label")
+        el = (end.get("properties") or {}).get("name") or end.get("label")
         if not sl or not el:
             continue
         nodes.setdefault(sl, {"id": sl, "surface": sl})
@@ -349,6 +350,16 @@ def structural_metrics(nodes: list[dict], edges: list[tuple[str, str]]) -> dict[
     }
 
 
+def load_entity_matches(run_dir):
+    path = run_dir / "entity_matches.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def attach_entity_matches(nodes, matches):
+    for node in nodes:
+        node["semantic_scores"] = matches.get(node["id"], {})
+
+
 def match_gold_to_node(
     gold_entity: str,
     aliases: list[str] | None,
@@ -357,7 +368,15 @@ def match_gold_to_node(
     for node in nodes:
         if match_entity(gold_entity, aliases, node["surface"]):
             return node["id"]
-    return None
+    from kg_common import entity_variants
+
+    variants = entity_variants(gold_entity, aliases)
+    best_score, best_id = 0.0, None
+    for node in nodes:
+        score = max((node.get("semantic_scores", {}).get(v, 0.0) for v in variants), default=0.0)
+        if score >= 0.85 and score > best_score:
+            best_score, best_id = score, node["id"]
+    return best_id
 
 
 def path_exists_within(g: nx.Graph, a: str, b: str, max_len: int) -> bool:
@@ -461,28 +480,22 @@ def gold_metrics(
         gold_edges = gold.get("gold_edges") or []
         out["n_gold_edges"] = float(len(gold_edges))
         if gold_edges:
-            hits = 0
-            true_total = true_hits = false_total = false_hits = 0
-            for ge in gold_edges:
-                s = ge.get("source") or ""
-                t = ge.get("target") or ""
-                sn = match_gold_to_node(s, aliases_map.get(s), nodes)
-                tn = match_gold_to_node(t, aliases_map.get(t), nodes)
-                present = bool(sn and tn and (sn == tn or frozenset((sn, tn)) in pair_seen))
-                label_true = bool(ge.get("label_true", gold.get("label_true", True)))
-                if label_true:
-                    true_total += 1
-                    true_hits += int(present)
+            ge = gold_edges[0]
+            sn = match_gold_to_node(ge["source"], aliases_map.get(ge["source"]), nodes)
+            tn = match_gold_to_node(ge["target"], aliases_map.get(ge["target"]), nodes)
+            directed = extras.get("directed_edges")
+            if directed is None and system in ("graphrag", "youturag"):
+                directed = edges
+            positive = ge.get("label_true", True)
+            out["n_gold_edges"] = int(positive)
+            if directed is not None:
+                hit = float(sn != tn and (sn, tn) in directed and frozenset((sn, tn)) in pair_seen)
+                if positive:
+                    out["rr"] = out["rr_true"] = hit
                 else:
-                    false_total += 1
-                    false_hits += int(present)
-                hits += int(present)
-            out["rr"] = hits / len(gold_edges)
-            out["rr_true"] = true_hits / true_total if true_total else None
-            out["rr_false"] = false_hits / false_total if false_total else None
+                    out["rr_false"] = hit  # false-positive diagnostic only
     else:
-        chain = gold.get("gold_chain") or []
-        pairs = list(zip(chain, chain[1:]))
+        pairs = [(edge["source"], edge["target"]) for edge in gold.get("gold_edges", [])]
         out["n_gold_edges"] = float(len(pairs))
         if pairs:
             hits = 0
@@ -585,6 +598,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: unknown system(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
 
+    matches = load_entity_matches(run_dir)
+    direction_by_sample = {}
+    for file in (run_dir / "per_question").glob("*.jsonl"):
+        for row in load_jsonl(file):
+            if row.get("directedRelations") is not None:
+                direction_by_sample[(file.stem, row["sampleId"])] = {tuple(pair) for pair in row["directedRelations"]}
     rows = []
     skipped = []
     for system in wanted:
@@ -619,6 +638,10 @@ def main(argv: list[str] | None = None) -> int:
                 "sample_id": sample_id,
                 "snapshot_path": str(snap_path),
             }
+            key = ("hipporag_graph" if system == "hipporag" else system, sample_id)
+            if key in direction_by_sample:
+                extras["directed_edges"] = direction_by_sample[key]
+            attach_entity_matches(nodes, matches.get(sample_id, {}))
             row.update(structural_metrics(nodes, edges))
             row.update(gold_metrics(system, dataset, nodes, edges, extras, gold, corpus_text))
             rows.append(row)

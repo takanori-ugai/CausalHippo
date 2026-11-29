@@ -1,5 +1,6 @@
 package pathrag.operate
 
+import shared.eval.Swo69Protocol
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -173,6 +174,7 @@ suspend fun extractEntities(
                                     emptyMap<Pair<String, String>, List<Map<String, Any?>>>(),
                                 )
                             }
+                            Swo69Protocol.extracting(chunkId)
                             val prompt =
                                 Prompts.render(
                                     Prompts.ENTITY_REL_JSON,
@@ -188,15 +190,32 @@ suspend fun extractEntities(
                                 prompt: String,
                                 history: List<Map<String, String>>,
                             ): Pair<String, ExtractionPayload> {
+                                fun decode(text: String): ExtractionPayload {
+                                    check(!Swo69Protocol.enabled || text != Prompts.FAIL_RESPONSE) { "PathRAG extraction request failed" }
+                                    val json = extractJsonPayload(text)
+                                    if (Swo69Protocol.enabled) {
+                                        val objectValue = Json.parseToJsonElement(json) as? JsonObject
+                                        require(objectValue?.get("entities") is JsonArray && objectValue["relationships"] is JsonArray) {
+                                            "Expected entities and relationships arrays"
+                                        }
+                                    }
+                                    val payload = Json.decodeFromString<ExtractionPayload>(json)
+                                    if (Swo69Protocol.enabled) {
+                                        require(payload.entities.all { it.entityName.isNotBlank() })
+                                        require(payload.relationships.all { it.srcId.isNotBlank() && it.tgtId.isNotBlank() })
+                                    }
+                                    return payload
+                                }
                                 val response = llm(prompt, null, history, false, false, maxTokensForExtraction, null)
                                 return try {
-                                    response to Json.decodeFromString<ExtractionPayload>(extractJsonPayload(response))
+                                    response to decode(response)
                                 } catch (first: IllegalArgumentException) {
                                     logger.warn(first) { "Retrying malformed extraction for chunk $chunkId" }
                                     val retry = llm(prompt, null, history, false, false, maxTokensForExtraction, null)
                                     try {
-                                        retry to Json.decodeFromString<ExtractionPayload>(extractJsonPayload(retry))
+                                        retry to decode(retry)
                                     } catch (second: IllegalArgumentException) {
+                                        if (Swo69Protocol.malformed(chunkId)) return retry to ExtractionPayload()
                                         throw IllegalStateException("Invalid PathRAG extraction JSON for chunk $chunkId", second)
                                     }
                                 }
@@ -267,6 +286,7 @@ suspend fun extractEntities(
                                         val src = normalizeId(rel.srcId)
                                         val tgt = normalizeId(rel.tgtId)
                                         if (src.isBlank() || tgt.isBlank()) return@mapNotNull null
+                                        Swo69Protocol.relation(src, tgt)
                                         mapOf(
                                             "src_id" to src,
                                             "tgt_id" to tgt,

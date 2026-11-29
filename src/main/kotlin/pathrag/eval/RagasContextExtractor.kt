@@ -5,7 +5,7 @@ import org.apache.commons.csv.CSVParser
 import java.io.StringReader
 
 object RagasContextExtractor {
-    fun extractContexts(context: String): List<String> {
+    fun extractContexts(context: String, passagesOnly: Boolean = false): List<String> {
         val csvBlocks = extractCsvBlocks(context)
         if (csvBlocks.isEmpty()) return emptyList()
         val collected = mutableListOf<String>()
@@ -35,6 +35,7 @@ object RagasContextExtractor {
                 }
 
                 else -> {
+                    if (passagesOnly) continue
                     rows
                         .drop(1)
                         .map { row -> row.joinToString(" | ") { it.trim() } }

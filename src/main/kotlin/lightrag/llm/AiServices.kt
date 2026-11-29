@@ -55,22 +55,7 @@ You are a Knowledge Graph Specialist responsible for extracting entities and rel
 ```
 """
 
-/**
- * An AI service for extracting entities and relationships from text.
- */
-@SystemMessage(ENTITY_EXTRACTION_INSTRUCTIONS)
-interface EntityExtractor {
-    /**
-     * Extracts entities and relationships from the given text.
-     * @param text The text to extract from.
-     * @param entityTypes The types of entities to extract.
-     * @param language The language of the text.
-     * @return An [ExtractionResult] containing the extracted entities and relationships.
-     */
-    fun extract(
-        @V("input_text")
-        @UserMessage(
-            """---Task---
+internal const val ENTITY_EXTRACTION_TASK = """---Task---
 Extract entities and relationships from the input text in Data to be Processed below.
 
 ---Instructions---
@@ -88,7 +73,24 @@ Extract entities and relationships from the input text in Data to be Processed b
 ```
 
 <Output>
-""",
+"""
+
+/**
+ * An AI service for extracting entities and relationships from text.
+ */
+@SystemMessage(ENTITY_EXTRACTION_INSTRUCTIONS)
+interface EntityExtractor {
+    /**
+     * Extracts entities and relationships from the given text.
+     * @param text The text to extract from.
+     * @param entityTypes The types of entities to extract.
+     * @param language The language of the text.
+     * @return An [ExtractionResult] containing the extracted entities and relationships.
+     */
+    fun extract(
+        @V("input_text")
+        @UserMessage(
+            ENTITY_EXTRACTION_TASK,
         )
         text: String,
         @V("entity_types") entityTypes: String,

@@ -11,12 +11,10 @@ Joins three sources per (condition, sample):
 Metrics:
   kgc     — KG-Coverage: share of gold entities present as KG nodes (= T1 ER)
   rh_at_K — Retrieval-Hit@K: share of gold entities appearing in the top-K
-            retrieved contexts (K in {1, 3, 5}; null when the run produced
-            fewer than K contexts)
+            retrieved contexts (K in {1, 3, 5}; when the run produced
+            fewer than K contexts, use all retrieved contexts)
   dcr_at_K— Discovery Conversion Rate = RH@K / KGC (KGC > 0)
-  cig     — Chain-In-Graph (0/1): every consecutive gold-chain pair has a KG
-            path of <= 3 edges AND start–end are connected; causal rows use
-            gold-edge presence instead
+  cig     — Chain-In-Graph (0/1): every annotated dependency is connected in the KG
   cic     — Chain-In-Context (0/1): top-5 context contains every gold-chain
             bridge entity (all chain entities except the final answer);
             cic_all additionally requires the final answer entity
@@ -41,6 +39,9 @@ import networkx as nx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from analyze_kg_quality import (  # noqa: E402
+    attach_entity_matches,
+    load_entity_matches,
+    match_gold_to_node,
     DEFAULT_DATA,
     DEFAULT_GOLD,
     build_lookups,
@@ -51,7 +52,7 @@ from analyze_kg_quality import (  # noqa: E402
     load_json_graph,
     load_youtu,
 )
-from kg_common import match_entity, surface_in_text  # noqa: E402
+from kg_common import surface_in_text  # noqa: E402
 
 CONDITION_TO_SYSTEM = {
     "graphrag": "graphrag",
@@ -67,6 +68,7 @@ FIELDS = [
     "system",
     "dataset",
     "sample_id",
+    "processed_chunks", "malformed_chunks", "efr",
     "has_gold",
     "n_gold_entities",
     "kgc",
@@ -91,7 +93,7 @@ FIELDS = [
 ]
 
 AGG_FIELDS = [
-    "condition", "n_samples", "kgc",
+    "condition", "n_samples", "processed_chunks", "malformed_chunks", "efr", "kgc",
     "rh_at_1", "rh_at_3", "rh_at_5",
     "dcr_at_1", "dcr_at_3", "dcr_at_5",
     "cig", "cic", "cic_all", "plr",
@@ -114,10 +116,7 @@ def load_kg_for(system: str, snap_path: Path):
 
 
 def node_of(entity: str, aliases_map: dict, nodes: list[dict]) -> str | None:
-    for n in nodes:
-        if match_entity(entity, aliases_map.get(entity), n["surface"]):
-            return n["id"]
-    return None
+    return match_gold_to_node(entity, aliases_map.get(entity), nodes)
 
 
 def gold_entity_in_text(entity: str, aliases: list[str] | None, text: str) -> bool:
@@ -144,20 +143,11 @@ def compute_chain_metrics(
     dataset: str,
 ) -> tuple[float | None, float | None]:
     """Returns (cig, plr) per §4.2 (0/1 and path-length ratio)."""
-    if dataset == "causal" and gold_edges:
-        ge = gold_edges[0]
-        sn = node_of(ge.get("source") or "", aliases_map, nodes)
-        tn = node_of(ge.get("target") or "", aliases_map, nodes)
-        if sn is None or tn is None:
-            return None, None
-        present = sn == tn or graph.has_edge(sn, tn)
-        return (1.0 if present else 0.0), (1.0 if present else float("inf"))
-
-    pairs = list(zip(chain, chain[1:]))
+    if dataset == "causal" and gold_edges and not gold_edges[0].get("label_true", True):
+        return None, None
+    pairs = [(edge["source"], edge["target"]) for edge in gold_edges]
     if not pairs:
         return None, None
-    start = node_of(chain[0], aliases_map, nodes)
-    end = node_of(chain[-1], aliases_map, nodes)
     distances = []
     for a, b in pairs:
         an, bn = node_of(a, aliases_map, nodes), node_of(b, aliases_map, nodes)
@@ -167,15 +157,7 @@ def compute_chain_metrics(
             distances.append(nx.shortest_path_length(graph, an, bn))
         except nx.NetworkXNoPath:
             return 0.0, float("inf")
-    connected = False
-    if start is not None and end is not None:
-        try:
-            nx.shortest_path_length(graph, start, end)
-            connected = True
-        except nx.NetworkXNoPath:
-            connected = False
-    cig = 1.0 if (connected and all(d <= 3 for d in distances)) else 0.0
-    return cig, sum(distances) / len(distances)
+    return 1.0, sum(distances) / len(distances)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -196,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
 
     lookups = build_lookups(DEFAULT_DATA, DEFAULT_GOLD)
     found = discover_snapshots(run_dir)
+    matches = load_entity_matches(run_dir)
 
     rows: list[dict] = []
     skipped: list[str] = []
@@ -216,6 +199,9 @@ def main(argv: list[str] | None = None) -> int:
                 "system": system,
                 "dataset": "",
                 "sample_id": sample_id,
+                "processed_chunks": row_in.get("processedChunks"),
+                "malformed_chunks": row_in.get("malformedChunks"),
+                "efr": row_in["malformedChunks"] / row_in["processedChunks"] if row_in.get("processedChunks") else None,
                 "has_gold": False,
                 "n_gold_entities": None,
                 "kgc": None,
@@ -257,6 +243,7 @@ def main(argv: list[str] | None = None) -> int:
                 except Exception as exc:  # noqa: BLE001
                     skipped.append(f"{condition}/{sample_id}: KG load failed: {exc}")
                     continue
+                attach_entity_matches(nodes, matches.get(sample_id, {}))
                 matched = sum(1 for e in gold_entities if node_of(e, aliases_map, nodes) is not None)
                 out["kgc"] = matched / len(gold_entities)
                 graph = build_graph(nodes, edges)
@@ -267,40 +254,39 @@ def main(argv: list[str] | None = None) -> int:
                 out["plr"] = plr
 
             # --- retrieval side: RH@K, DCR, CiC (needs retrievedContexts) ----
+            if row_in.get("error") or ("retrievedContexts" not in row_in and row_in.get("processedChunks") is None):
+                continue
             contexts = row_in.get("retrievedContexts") or []
-            if contexts:
-                for k in (1, 3, 5):
-                    if len(contexts) < k:
-                        continue
-                    topk_text = "\n".join(contexts[:k])
-                    hits = sum(
-                        1
-                        for e in gold_entities
-                        if gold_entity_in_text(e, aliases_map.get(e), topk_text)
-                    )
-                    out[f"rh_at_{k}"] = hits / len(gold_entities)
-                    if out["kgc"]:
-                        out[f"dcr_at_{k}"] = out[f"rh_at_{k}"] / out["kgc"]
+            for k in (1, 3, 5):
+                topk_text = "\n".join(contexts[:k])
+                hits = sum(
+                    1
+                    for e in gold_entities
+                    if gold_entity_in_text(e, aliases_map.get(e), topk_text)
+                )
+                out[f"rh_at_{k}"] = hits / len(gold_entities)
+                if out["kgc"]:
+                    out[f"dcr_at_{k}"] = out[f"rh_at_{k}"] / out["kgc"]
 
-                ctx_text = "\n".join(contexts)
-                if len(chain) >= 2:
-                    bridges = chain[:-1]
-                    out["cic"] = float(
-                        all(gold_entity_in_text(b, aliases_map.get(b), ctx_text) for b in bridges)
+            ctx_text = "\n".join(contexts[:5])
+            if len(chain) >= 2 and gold_edges:
+                bridges = {edge["source"] for edge in gold_edges}
+                out["cic"] = float(
+                    all(gold_entity_in_text(b, aliases_map.get(b), ctx_text) for b in bridges)
+                )
+                out["cic_all"] = float(
+                    all(gold_entity_in_text(e, aliases_map.get(e), ctx_text) for e in chain)
+                )
+            elif gold_edges and gold_edges[0].get("label_true", True):
+                ge = gold_edges[0]
+                ok = all(
+                    gold_entity_in_text(
+                        ge.get(key, ""), aliases_map.get(ge.get(key, "")), ctx_text
                     )
-                    out["cic_all"] = float(
-                        all(gold_entity_in_text(e, aliases_map.get(e), ctx_text) for e in chain)
-                    )
-                elif gold_edges:
-                    ge = gold_edges[0]
-                    ok = all(
-                        gold_entity_in_text(
-                            ge.get(key, ""), aliases_map.get(ge.get(key, "")), ctx_text
-                        )
-                        for key in ("source", "target")
-                    )
-                    out["cic"] = float(ok)
-                    out["cic_all"] = float(ok)
+                    for key in ("source", "target")
+                )
+                out["cic"] = float(ok)
+                out["cic_all"] = float(ok)
 
     out_dir = args.out or (run_dir / "discovery_metrics")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -325,6 +311,10 @@ def main(argv: list[str] | None = None) -> int:
                 and math.isfinite(r[col])  # skip NaN and inf (plr=inf = disconnected chain)
             ]
             agg[col] = round(sum(vals) / len(vals), 6) if vals else None
+        if all(r["processed_chunks"] is not None and r["malformed_chunks"] is not None for r in sub):
+            total = sum(r["processed_chunks"] for r in sub)
+            failures = sum(r["malformed_chunks"] for r in sub)
+            agg.update(processed_chunks=total, malformed_chunks=failures, efr=failures / total if total else None)
         agg_rows.append(agg)
     agg_path = out_dir / "discovery_metrics_by_condition.csv"
     with agg_path.open("w", newline="", encoding="utf-8") as fh:

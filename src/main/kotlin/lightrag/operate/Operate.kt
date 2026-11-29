@@ -1,5 +1,6 @@
 package lightrag.operate
 
+import shared.eval.Swo69Protocol
 import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.service.AiServices
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -11,6 +12,7 @@ import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
 import lightrag.llm.ENTITY_EXTRACTION_INSTRUCTIONS
+import lightrag.llm.ENTITY_EXTRACTION_TASK
 import lightrag.llm.EntityExtractor
 import lightrag.utils.computeMd5
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
@@ -201,11 +203,35 @@ suspend fun extractEntities(
     val maxInput = (globalConfig["max_extract_input_tokens"] as? Number)?.toInt() ?: 20480
     val entityExtractor = AiServices.create(EntityExtractor::class.java, model)
 
+    fun extractForExperiment(task: String, chunkKey: String): ExtractionResult? {
+        val system = ENTITY_EXTRACTION_INSTRUCTIONS.replace("{{entity_types}}", entityTypes).replace("{{language}}", language)
+        val raw = model.chat(
+            dev.langchain4j.data.message.SystemMessage.from(system),
+            dev.langchain4j.data.message.UserMessage.from(task),
+        ).aiMessage().text().orEmpty()
+        val payload = removeThinkTags(raw).trim().removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+        return try {
+            val obj = Json.parseToJsonElement(payload) as? kotlinx.serialization.json.JsonObject
+            require(obj?.get("entities") is kotlinx.serialization.json.JsonArray && obj["relations"] is kotlinx.serialization.json.JsonArray)
+            val extraction = Json.decodeFromString<ExtractionResult>(payload)
+            require(extraction.entities.all { it.name.isNotBlank() } && extraction.relations.all { it.source.isNotBlank() && it.target.isNotBlank() })
+            extraction
+        } catch (_: IllegalArgumentException) {
+            Swo69Protocol.malformed(chunkKey)
+            null
+        }
+    }
+
     chunks.forEach { (chunkKey, chunkData) ->
         val content = chunkData["content"] as? String ?: return@forEach
 
+        Swo69Protocol.extracting(chunkKey)
         try {
-            val extractionResult = entityExtractor.extract(content, entityTypes, language)
+            val extractionResult = if (Swo69Protocol.enabled) {
+                val task = ENTITY_EXTRACTION_TASK.replace("{{entity_types}}", entityTypes)
+                    .replace("{{language}}", language).replace("{{input_text}}", content)
+                extractForExperiment(task, chunkKey) ?: return@forEach
+            } else entityExtractor.extract(content, entityTypes, language)
             val (initialNodes, initialEdges) = processExtractionResult(extractionResult, chunkKey)
             val chunkNodes = initialNodes.toMutableMap()
             val chunkEdges = initialEdges.toMutableMap()
@@ -216,7 +242,9 @@ suspend fun extractEntities(
                         Json.encodeToString(extractionResult)
                 val system = ENTITY_EXTRACTION_INSTRUCTIONS.replace("{{entity_types}}", entityTypes).replace("{{language}}", language)
                 if (maxInput <= 0 || countTokensWithJTokKit(system + "\n" + request) <= maxInput) {
-                    val corrections = entityExtractor.correct(request, entityTypes, language)
+                    val corrections = if (Swo69Protocol.enabled) {
+                        extractForExperiment(request, chunkKey) ?: return@forEach
+                    } else entityExtractor.correct(request, entityTypes, language)
                     val (moreNodes, moreEdges) = processExtractionResult(corrections, chunkKey)
                     mergeCorrections(chunkNodes, moreNodes) { it.description }
                     mergeCorrections(chunkEdges, moreEdges) { it.description }
@@ -280,6 +308,7 @@ fun processExtractionResult(
         val source = minOf(from, to)
         val target = maxOf(from, to)
         if (source == target) return@forEach
+        Swo69Protocol.relation(from, to)
         edges
             .computeIfAbsent(relationKey(source, target)) { mutableListOf() }
             .add(

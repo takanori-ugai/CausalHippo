@@ -1,5 +1,6 @@
 package com.microsoft.graphrag.index
 
+import shared.eval.Swo69Protocol
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties
 import com.fasterxml.jackson.annotation.JsonProperty
 import dev.langchain4j.data.message.ChatMessage
@@ -49,6 +50,7 @@ class ExtractGraphWorkflow(
                     .replace("{entity_types}", entityTypesValue)
                     .replace("{input_text}", chunk.text)
             logger.debug { "ExtractGraph: chunk ${chunk.id} text preview: ${chunk.text.take(200)}" }
+            Swo69Protocol.extracting(chunk.id)
             val parsed =
                 parseJson(
                     extractJson(prompt),
@@ -88,12 +90,20 @@ class ExtractGraphWorkflow(
         relationships: MutableMap<Pair<String, String>, RelationshipAccumulator>,
     ): Pair<Int, Int> {
         val json =
-            checkNotNull(extractJsonObject(raw)) {
-                "Missing graph extraction JSON for chunk $sourceChunkId"
+            extractJsonObject(raw) ?: run {
+                if (Swo69Protocol.malformed(sourceChunkId)) return 0 to 0
+                error("Missing graph extraction JSON for chunk $sourceChunkId")
             }
         val parsed =
-            runCatching { objectMapper.readValue(json, GraphExtractionResponse::class.java) }
+            runCatching {
+                if (Swo69Protocol.enabled) {
+                    val obj = objectMapper.readTree(json)
+                    require(obj.path("entities").isArray && obj.path("relationships").isArray)
+                }
+                objectMapper.readValue(json, GraphExtractionResponse::class.java)
+            }
                 .getOrElse {
+                    if (Swo69Protocol.malformed(sourceChunkId)) return 0 to 0
                     throw IllegalStateException("Invalid graph extraction JSON for chunk $sourceChunkId", it)
                 }
         var entityCount = 0

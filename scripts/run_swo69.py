@@ -52,9 +52,10 @@ def matrix(mode):
 
 
 def sample_ids(dataset, limit):
-    return [json.loads(line)["id"] for line in DATA[dataset].read_text().splitlines()][
-        :limit
-    ]
+    ids = [json.loads(line)["id"] for line in DATA[dataset].read_text().splitlines()]
+    if len(ids) != 30 or len(set(ids)) != 30:
+        raise ValueError(f"{DATA[dataset]} must contain 30 unique sample IDs")
+    return ids[:limit]
 
 
 def prepare_graphs(root, target, ids, perturbation):
@@ -80,11 +81,22 @@ def prepare_graphs(root, target, ids, perturbation):
                 perturbation,
                 "--gold-file",
                 "data/gold_annotations/musique_gold_30.jsonl",
+                "--entity-matches",
+                root / "e0_lightrag_musique/entity_matches.json",
                 "--sample-id",
                 sid,
             ],
             check=True,
         )
+
+
+def validate_answers(result, ids):
+    rows = [json.loads(line) for line in result.read_text().splitlines()]
+    for row in rows:
+        if row.get("error"):
+            raise ValueError(f"{result}, sample {row['sampleId']}: {row['error']}")
+    if [r["sampleId"] for r in rows] != ids:
+        raise ValueError(f"Incomplete or failed samples in {result}")
 
 
 def evaluate(root, case, limit, base):
@@ -100,7 +112,7 @@ def evaluate(root, case, limit, base):
     )
     provider = "openai" if system == "graphrag" else "ollama"
     url = base + "/v1" if system == "graphrag" else base
-    answer = STRONG if system == "lightrag" else model
+    answer = STRONG
     args = [
         "--data",
         str(DATA[dataset]),
@@ -138,16 +150,11 @@ def evaluate(root, case, limit, base):
 
     result = out / "per_question" / f"{condition}.jsonl"
 
-    def validate():
-        rows = [json.loads(line) for line in result.read_text().splitlines()]
-        for row in rows:
-            if row.get("error"):
-                raise ValueError(f"{result}, sample {row['sampleId']}: {row['error']}")
-        if [r["sampleId"] for r in rows] != ids:
-            raise ValueError(f"Incomplete or failed samples in {result}")
-
     marker = out / "completed.json"
     settings = {
+        "protocol": "swo69-paper-v2",
+        "seed": 42,
+        "context_tokens": 4000,
         "args": args,
         "index_model": model,
         "answer_model": answer,
@@ -157,7 +164,6 @@ def evaluate(root, case, limit, base):
     if marker.exists():
         if json.loads(marker.read_text()) != settings:
             raise ValueError(f"Settings changed for {out}. Choose a new --run-dir.")
-        validate()
         analyze(root, case, limit)
         return
     config_path.write_text(json.dumps(config, indent=2))
@@ -173,7 +179,9 @@ def evaluate(root, case, limit, base):
         EMBED_PROVIDER="ollama",
         EMBEDDING_DIMENSIONS="768",
         LLM_MODEL=answer,
-        OLLAMA_MODEL=model,
+        SWO69_ANSWER_MODEL=answer,
+        SWO69_EXTRACTION_MODEL=model,
+        OLLAMA_MODEL=answer,
         OPENAI_MODEL=model,
         OPENAI_API_KEY="ollama",
         OPENAI_API_BASE=base + "/v1",
@@ -195,7 +203,9 @@ def evaluate(root, case, limit, base):
         env=env,
         check=True,
     )
-    validate()
+    validate_answers(result, ids)
+    from swo69_entity_matches import save_matches
+    save_matches(out, dataset, system, ids, base, EMBED)
     analyze(root, case, limit)
     temporary_marker = marker.with_suffix(".tmp")
     temporary_marker.write_text(json.dumps(settings, indent=2))
@@ -205,6 +215,12 @@ def evaluate(root, case, limit, base):
 def analyze(root, case, limit):
     name, system, dataset, _, _ = case
     out = root / name
+    condition = "hipporag_graph" if system == "hipporag" else system
+    validate_answers(out / "per_question" / f"{condition}.jsonl", sample_ids(dataset, limit))
+    if (out / "completed.json").exists():
+        settings = json.loads((out / "completed.json").read_text())
+        if settings.get("protocol") == "swo69-paper-v2" and not (out / "entity_matches.json").is_file():
+            raise ValueError(f"Missing entity_matches.json under {out}")
     for script, subdir, extra in (
         ("analyze_kg_quality", "kg_quality", ["--systems", system]),
         ("compute_discovery_metrics", "discovery_metrics", []),
@@ -275,10 +291,10 @@ def main():
                 name,
                 len(sample_ids(dataset, opts.limit)),
                 model,
-                STRONG if system == "lightrag" else model,
+                STRONG,
             )
         return
-    packages = ["networkx"]
+    packages = ["networkx", "numpy"]
     if any(case[1] == "graphrag" for case in cases):
         packages.append("pyarrow")
     if opts.mode != "e1":

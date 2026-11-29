@@ -37,7 +37,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from kg_common import match_entity  # noqa: E402
+from kg_common import entity_variants, match_entity  # noqa: E402
 
 PERTURBATIONS = {
     "p0": ("none", None),
@@ -190,12 +190,6 @@ def read_kg(system: str, snapshot_path: Path) -> KG:
 
 def write_kg(kg: KG, snapshot_path: Path) -> None:
     snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-    if kg.system == "lightrag" and kg.perturbation == "p0":
-        # Full version-2 checkpoints include chunks and vectors. Restore the
-        # control exactly as indexed, including records with no graph edges.
-        if json.loads(kg.input_path.read_text(encoding="utf-8")).get("formatVersion") == 2:
-            shutil.copyfile(kg.input_path, snapshot_path)
-            return
     if kg.system == "graphrag":
         import pyarrow as pa
         import pyarrow.parquet as pq
@@ -436,14 +430,19 @@ def apply_perturbation(
             nid
             for nid, node in kg.nodes.items()
             for t in targets
-            if match_entity(t, aliases.get(t), node["surface"])
+            if match_entity(t, aliases.get(t), node["surface"]) or
+            any(v in node.get("semantic_scores", {}) for v in entity_variants(t, aliases.get(t)))
         }
         kg.remove_nodes(victims)
     elif kind == "descriptions":
         for node in kg.nodes.values():
             node["description"] = ""
+            if kg.system == "lightrag":
+                node["raw"] = {"id": node["id"], "source_id": node["raw"].get("source_id", "")}
         for e in kg.edges:
             e["description"] = ""
+            if kg.system == "lightrag":
+                e["raw"] = {k: v for k, v in e["raw"].items() if k in ("source_id", "weight")}
             if isinstance(e.get("raw"), dict):
                 e["raw"]["description"] = ""
                 if isinstance(e["raw"].get("data"), dict):
@@ -498,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--perturbation", required=True, choices=sorted(PERTURBATIONS))
     ap.add_argument("--out", required=True, type=Path, help="output path, same format as --snapshot")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--entity-matches", type=Path, help="saved gold-to-node cosine matches")
     ap.add_argument("--gold-file", type=Path, default=None, help="gold JSONL (required for P3)")
     ap.add_argument("--sample-id", default=None, help="sample id for P3 gold lookup")
     args = ap.parse_args(argv)
@@ -514,6 +514,10 @@ def main(argv: list[str] | None = None) -> int:
             print("error: P3 needs --gold-file and --sample-id", file=sys.stderr)
             return 2
         gold = load_gold_row(args.gold_file, args.sample_id)
+        if args.entity_matches:
+            from analyze_kg_quality import attach_entity_matches
+            matches = json.loads(args.entity_matches.read_text())[args.sample_id]
+            attach_entity_matches(kg.nodes.values(), matches)
     rng = random.Random(args.seed)
     before = (len(kg.nodes), len(kg.edges))
     apply_perturbation(kg, PERTURBATIONS[args.perturbation], rng, gold)

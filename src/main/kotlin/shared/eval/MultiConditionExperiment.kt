@@ -109,6 +109,9 @@ private data class PerQuestionResult(
     val queryLatencyMs: Double,
     val totalLatencyMs: Double,
     val prediction: String,
+    val directedRelations: List<List<String>>? = null,
+    val processedChunks: Int? = null,
+    val malformedChunks: Int? = null,
     val retrievedContexts: List<String> = emptyList(),
     val error: String? = null,
 )
@@ -205,14 +208,6 @@ private data class RunConfig(
     val e2SnapshotRoot: Path?,
 )
 
-private data class RetrievalAndAnswer(
-    val context: List<String>,
-    val prediction: String,
-    val indexLatencyMs: Double,
-    val queryLatencyMs: Double,
-    val totalLatencyMs: Double,
-)
-
 private data class BertScoreMetrics(
     val precision: Double,
     val recall: Double,
@@ -221,6 +216,7 @@ private data class BertScoreMetrics(
 
 fun main(args: Array<String>) {
     val config = parseArgs(args)
+    require(!Swo69Protocol.enabled || config.parallelism == 1) { "SWO69 chunk accounting requires --parallelism 1" }
     if (!config.useUnifiedApi) {
         printLegacyModeDeprecationWarning("shared.eval.MultiConditionExperimentKt")
     }
@@ -392,7 +388,8 @@ private fun runConditionForSample(
 ): PerQuestionResult {
     val docs = sample.paragraphs.map { it.paragraphText }
     val supportDocs = sample.paragraphs.filter { it.isSupporting }.map { it.paragraphText }
-    val retrieval = runner.run(sample = sample, docs = docs)
+    if (Swo69Protocol.enabled) Swo69Protocol.beginSample()
+    val retrieval = Swo69Protocol.generate(sample.question, runner.run(sample = sample, docs = docs))
     val scoredPrediction = predictionForQaScoring(retrieval.prediction)
 
     val golds = listOf(sample.answer) + sample.answerAliases
@@ -440,6 +437,9 @@ private fun runConditionForSample(
         queryLatencyMs = retrieval.queryLatencyMs,
         totalLatencyMs = retrieval.totalLatencyMs,
         prediction = retrieval.prediction,
+        directedRelations = if (Swo69Protocol.enabled && sampleLabelTrue(sample) != null && runner.id in setOf("lightrag", "pathrag", "hipporag_graph")) Swo69Protocol.directions() else null,
+        processedChunks = Swo69Protocol.processedChunks,
+        malformedChunks = Swo69Protocol.malformedChunks,
         retrievedContexts = retrieval.context,
         error = null,
     )
@@ -880,7 +880,7 @@ private fun createHippoRunner(
                     HippoQueryParam(
                         mode = if (useDpr) "dpr" else "graph",
                         topK = config.topK,
-                        includeAnswer = true,
+                        includeAnswer = !Swo69Protocol.enabled,
                     ),
                 )
             val queryMs = elapsedMs(queryStart)
@@ -1228,7 +1228,7 @@ private fun computeGroundingMetrics(
         )
     val faithfulness =
         runBlocking {
-            scoreOrZero(faithfulnessMetric.singleTurnAscore(evalSample))
+            if (Swo69Protocol.enabled) Swo69Protocol.faithfulness(evalSample) else scoreOrZero(faithfulnessMetric.singleTurnAscore(evalSample))
         }
     val responseGroundedness =
         runBlocking {

@@ -195,7 +195,7 @@ def ols_fixed_effects(rows: list[dict]) -> list[dict]:
     out = []
     for j, name in enumerate(names):
         x_sd = float(X[:, j].std(ddof=1)) if j > 0 else None
-        std_beta = (beta[j] * x_sd / y_sd) if (x_sd and x_sd > 0) else None
+        std_beta = (beta[j] * x_sd / y_sd) if (x_sd and x_sd > 0 and y_sd > 0) else None
         out.append(
             {
                 "term": name,
@@ -206,7 +206,8 @@ def ols_fixed_effects(rows: list[dict]) -> list[dict]:
                 "std_beta": float(std_beta) if std_beta is not None else None,
             }
         )
-    r2 = 1.0 - float(resid @ resid) / float(((ys - ys.mean()) ** 2).sum())
+    total_variation = float(((ys - ys.mean()) ** 2).sum())
+    r2 = 1.0 - float(resid @ resid) / total_variation if total_variation else None
     for row in out:
         row["r2"] = r2
         row["n"] = n
@@ -272,19 +273,17 @@ def run_e2(e2_dir: Path, out_dir: Path) -> int:
                 a, b = base.get(metric), r.get(metric)
                 if a is None or b is None:
                     continue
-                diff = a - b
-                if diff == 0:
-                    wil.append({"system": system, "dataset": dataset, "perturbation": pert, "metric": metric, "n": None, "stat": None, "p": None, "note": "no difference"})
-                    continue
-                # Without per-sample vectors we can only test the aggregated
-                # values when a per-sample file is present.
                 per_sample = read_csv(e2_dir / f"{system}_{dataset}_{pert}" / "discovery_metrics" / "discovery_metrics_per_sample.csv")
                 per_base = read_csv(e2_dir / f"{system}_{dataset}_p0" / "discovery_metrics" / "discovery_metrics_per_sample.csv")
-                if len(per_sample) == len(per_base) and per_sample:
-                    va = np.array([fnum(r0.get(metric)) for r0 in per_base], dtype=float)
-                    vb = np.array([fnum(r0.get(metric)) for r0 in per_sample], dtype=float)
-                    ok = ~(np.isnan(va) | np.isnan(vb))
-                    va, vb = va[ok], vb[ok]
+                reference = {row["sample_id"]: fnum(row.get(metric)) for row in per_base}
+                pairs = [(reference.get(row["sample_id"]), fnum(row.get(metric))) for row in per_sample]
+                valid = [(x, y) for x, y in pairs if x is not None and y is not None]
+                if valid:
+                    va, vb = np.asarray(valid).T
+                    if np.array_equal(va, vb):
+                        wil.append({"system": system, "dataset": dataset, "perturbation": pert, "metric": metric,
+                                    "n": len(va), "stat": None, "p": None, "note": "all paired differences zero"})
+                        continue
                     if len(va) >= 3:
                         res = stats.wilcoxon(va, vb)
                         wil.append(
@@ -433,29 +432,23 @@ def main(argv: list[str] | None = None) -> int:
         for row in boot_rows:
             w.writerow(row)
 
-    # Table 2 (per system, merged)
+    # The paper's E0 comparison uses per-question means on MuSiQue.
+    table_rows = [r for r in merged if r["dataset"] == "musique"
+                  and (not r.get("run") or r["run"].startswith("e0_"))]
+    columns = ["er", "ep", "der", "rr", "rp", "density", "kgc", "rh_at_5", "dcr_at_5",
+               "cig", "cic", "support_recall_at_5", "f1", "faithfulness"]
     agg = []
-    for system in sorted({m.get("system") for m in merged}):
-        sub = [m for m in merged if m.get("system") == system]
+    for system in sorted({r["system"] for r in table_rows}):
+        sub = [r for r in table_rows if r["system"] == system]
         row = {"system": system, "n_samples": len(sub)}
-        for col in ["er", "rr", "density", "ep", "der", "kgc", "rh_at_5", "dcr_at_5", "cig", "cic", "f1", "faithfulness"]:
-            vals = [fnum(m.get(col)) for m in sub]
-            vals = [v for v in vals if v is not None]
-            row[col] = round(float(np.median(vals)), 6) if vals else None
-            row[f"{col}_iqr"] = (
-                round(float(np.percentile(vals, 75) - np.percentile(vals, 25)), 6)
-                if len(vals) >= 4
-                else None
-            )
+        for col in columns:
+            vals = [v for r in sub if (v := fnum(r.get(col))) is not None]
+            row[col] = round(float(np.mean(vals)), 6) if vals else None
         agg.append(row)
     with (out_dir / "table2_by_system.csv").open("w", newline="", encoding="utf-8") as fh:
-        fields = ["system", "n_samples"]
-        for col in ["er", "rr", "density", "ep", "der", "kgc", "rh_at_5", "dcr_at_5", "cig", "cic", "f1", "faithfulness"]:
-            fields += [col, f"{col}_iqr"]
-        w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
-        w.writeheader()
-        for row in agg:
-            w.writerow(row)
+        writer = csv.DictWriter(fh, fieldnames=["system", "n_samples", *columns])
+        writer.writeheader()
+        writer.writerows(agg)
 
     # Figure 1 — ER/KGC vs F1 scatter, colored by system
     fig, ax = plt.subplots(figsize=(6.2, 4.6))
@@ -473,6 +466,9 @@ def main(argv: list[str] | None = None) -> int:
     fig.tight_layout()
     fig.savefig(out_dir / "fig1_er_vs_f1.png", dpi=150)
     plt.close(fig)
+
+    if not agg:
+        return 0
 
     # Figure 3 — system × facet heatmap
     facets = ["er", "density", "kgc", "rh_at_5", "cig", "f1"]

@@ -1,10 +1,17 @@
 """Offline regression tests for the SWO69 matrix and current checkpoint format."""
 
+import csv
 import json
+import subprocess
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from analyze_kg_quality import gold_metrics, match_gold_to_node, attach_entity_matches
+from compute_discovery_metrics import main as discovery
+from extract_gold_annotations import gold_musique
+from swo69_entity_matches import cosine_matches
 from perturb_kg import main as perturb
 from run_swo69 import matrix, sample_ids
 
@@ -20,6 +27,56 @@ class Swo69Test(unittest.TestCase):
             ids = sample_ids(dataset, 30)
             self.assertEqual(30, len(set(ids)))
 
+    def test_plan_fixes_answer_model_for_every_condition(self):
+        lines = subprocess.check_output([sys.executable, "scripts/run_swo69.py", "all", "--plan"], text=True).splitlines()
+        self.assertEqual(55, len(lines))
+        for line in lines:
+            _, count, _, answer = line.split()
+            self.assertEqual(("30", "qwen3.8:27b"), (count, answer))
+
+    def test_causal_rr_requires_positive_directed_edge(self):
+        nodes = [{"id": v, "surface": v} for v in ("rain", "flood")]
+        edge = {"source": "rain", "target": "flood", "label_true": True}
+        gold = {"has_gold": True, "gold_edges": [edge]}
+        def measure(direction):
+            return gold_metrics("lightrag", "causal", nodes, [("rain", "flood")],
+                                {"directed_edges": {direction}}, gold, "rain and flood")
+        self.assertEqual(0, measure(("flood", "rain"))["rr"])
+        self.assertEqual(1, measure(("rain", "flood"))["rr"])
+        edge["label_true"] = False
+        self.assertIsNone(measure(("rain", "flood"))["rr"])
+        self.assertEqual(1, measure(("rain", "flood"))["rr_false"])
+
+    def test_branched_dependencies(self):
+        steps = [{"question": q, "answer": v} for q, v in
+                 [("first", "Paris"), ("second", "France"), ("#1 and #2", "Europe")]]
+        gold = gold_musique({"question_decomposition": steps, "answer": "Europe"})
+        self.assertEqual([("Paris", "Europe"), ("France", "Europe")],
+                         [(r["source"], r["target"]) for r in gold["gold_edges"]])
+
+    def test_semantic_matches_replayed_without_model(self):
+        nodes = [{"id": v, "surface": v} for v in ("doctor", "dentist")]
+        embeddings = {"physician": [1, 0], "doctor": [0.9, 0.1], "dentist": [0.8, 0.6]}
+        gold = {"gold_entities": ["physician"], "gold_entity_aliases": {}}
+        scores = cosine_matches(gold, nodes, lambda terms: [embeddings[t] for t in terms])
+        attach_entity_matches(nodes, scores)
+        self.assertEqual("doctor", match_gold_to_node("physician", [], nodes))
+        self.assertEqual({}, scores["dentist"])
+
+    def test_short_and_empty_retrieval_and_weighted_efr(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "per_question").mkdir()
+            ids = sample_ids("musique", 2)
+            rows = [{"sampleId": sid, "retrievedContexts": ctx, "processedChunks": n, "malformedChunks": f}
+                    for sid, ctx, n, f in zip(ids, [[], ["irrelevant"]], [1, 9], [1, 0])]
+            (root / "per_question/lightrag.jsonl").write_text("\n".join(map(json.dumps, rows)))
+            self.assertEqual(0, discovery(["--run-dir", str(root)]))
+            with (root / "discovery_metrics/discovery_metrics_per_sample.csv").open() as source:
+                self.assertEqual(["0.0", "0.0"], [r["rh_at_5"] for r in csv.DictReader(source)])
+            with (root / "discovery_metrics/discovery_metrics_by_condition.csv").open() as source:
+                self.assertEqual(0.1, float(next(csv.DictReader(source))["efr"]))
+
     def test_light_v2_control_and_perturbed_evidence(self):
         graph = {
             "formatVersion": 2,
@@ -30,7 +87,7 @@ class Swo69Test(unittest.TestCase):
                     "target": "B",
                     "description": "related",
                     "source_id": "c",
-                    "weight": "2",
+                    "weight": "2", "keywords": "old keyword",
                 }
             ],
             "chunks": {"c": {"content": "original passage", "full_doc_id": "doc"}},
@@ -57,16 +114,16 @@ class Swo69Test(unittest.TestCase):
                     ),
                 )
                 output = json.loads(target.read_text())
+                self.assertNotIn("formatVersion", output)
                 if condition == "p0":
-                    self.assertEqual(graph, output)
+                    self.assertEqual(graph["edges"], output["edges"])
                 else:
-                    self.assertNotIn("formatVersion", output)
-                    self.assertEqual(
-                        dict(graph["edges"][0], description=""), output["edges"][0]
-                    )
-                    chunks = json.loads(target.with_name("chunks.json").read_text())
-                    self.assertEqual("original passage", chunks[0]["content"])
-                    self.assertEqual("c", chunks[0]["id"])
+                    self.assertEqual({"source": "A", "target": "B", "weight": "2",
+                                      "source_id": "c", "description": ""}, output["edges"][0])
+                chunks = json.loads(target.with_name("chunks.json").read_text())
+                self.assertEqual("original passage", chunks[0]["content"])
+                self.assertEqual("c", chunks[0]["id"])
+
 
 
 if __name__ == "__main__":

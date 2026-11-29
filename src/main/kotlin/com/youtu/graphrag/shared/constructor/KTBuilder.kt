@@ -1,5 +1,6 @@
 package com.youtu.graphrag.shared.constructor
 
+import shared.eval.Swo69Protocol
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.Encoding
 import com.knuddels.jtokkit.api.EncodingType
@@ -63,7 +64,7 @@ class KTBuilder(
     private val mode: String,
     private val config: ConfigManager,
     private val rootDir: Path = Path.of("."),
-    private val llmClient: LlmClient = LlmClientFactory.fromEnvironment(),
+    private val llmClient: LlmClient = Swo69Protocol.extractionModel?.let { LlmClientFactory.fromEnvironment(System.getenv() + ("LLM_MODEL" to it)) } ?: LlmClientFactory.fromEnvironment(),
 ) {
     private val logger = KotlinLogging.logger {}
     private val mapper = jacksonObjectMapper()
@@ -537,17 +538,26 @@ class KTBuilder(
         chunkText: String,
         schemaJson: String,
     ): ExtractionPayload {
-        if (llmClient is NoopLlmClient) return emptyExtractionPayload()
+        Swo69Protocol.extracting(chunkId)
+        if (llmClient is NoopLlmClient) {
+            check(!Swo69Protocol.enabled) { "SWO69 requires a configured extraction model" }
+            return emptyExtractionPayload()
+        }
 
         val prompt = renderConstructionPrompt(chunkText, schemaJson)
         val response =
             runCatching { llmClient.completeForExtraction(prompt) }
                 .getOrElse { throw IllegalStateException("YoutuRAG extraction failed for chunk $chunkId", it) }
         val parsed =
-            checkNotNull(LlmOutputParser.parseJsonObject(response)) {
-                "Missing or invalid YoutuRAG extraction JSON for chunk $chunkId"
+            LlmOutputParser.parseJsonObject(response) ?: run {
+                if (Swo69Protocol.malformed(chunkId)) return emptyExtractionPayload()
+                error("Missing or invalid YoutuRAG extraction JSON for chunk $chunkId")
             }
 
+        if (Swo69Protocol.enabled && (parsed["triples"] !is List<*> || parsed["entity_types"] !is Map<*, *> || parsed["attributes"] !is Map<*, *>)) {
+            Swo69Protocol.malformed(chunkId)
+            return emptyExtractionPayload()
+        }
         return ExtractionPayload(
             attributes = normalizeAttributes(parsed["attributes"]),
             triples = normalizeTriples(parsed["triples"]),

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,6 +43,13 @@ def gold_musique(record: dict) -> dict:
         # Robustness: the final answer is the terminal chain element.
         if final_answer:
             chain = (chain or []) + [final_answer]
+    edges = []
+    for index, step in enumerate(qd):
+        for ref in dict.fromkeys(re.findall(r"#(\d+)", step["question"])):
+            parent = int(ref) - 1
+            if not 0 <= parent < index:
+                raise ValueError(f"Invalid dependency #{ref} in {record['id']}")
+            edges.append({"source": qd[parent]["answer"], "target": step["answer"]})
     aliases = record.get("answer_aliases", []) or []
     gold_entities = list(dict.fromkeys([*chain, final_answer, *aliases]))
     return {
@@ -50,7 +58,7 @@ def gold_musique(record: dict) -> dict:
         "gold_entities": gold_entities,
         "gold_entity_aliases": {final_answer: aliases},
         "gold_chain": chain,
-        "gold_edges": [],
+        "gold_edges": edges,
     }
 
 
