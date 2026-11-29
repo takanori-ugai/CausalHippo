@@ -1,6 +1,7 @@
 package hipporag.graph
 
 import hipporag.utils.jsonWithDefaults
+import hipporag.utils.replaceIndexText
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
@@ -28,6 +29,16 @@ class SimpleGraph(
 
     /** Returns the list of vertex names (if present). */
     fun vertexNames(): List<String> = vertices.mapNotNull { it["name"]?.toString() }
+
+    internal fun validateEmbeddingIds(
+        chunks: Collection<String>,
+        entities: Collection<String>,
+        hasFacts: Boolean,
+    ) {
+        require(nameToIndex.keys == chunks.toHashSet().apply { addAll(entities) } && entities.isNotEmpty() == hasFacts) {
+            "HippoRAG graph and embedding stores are inconsistent"
+        }
+    }
 
     /**
      * Adds vertices using columnar [attributes], where each list element is a vertex attribute value.
@@ -198,7 +209,7 @@ class SimpleGraph(
                 edges = edges.map { EdgeData(it.source, it.target, it.weight) },
             )
         val json = jsonWithDefaults { prettyPrint = false }
-        file.writeText(json.encodeToString(GraphData.serializer(), data))
+        file.replaceIndexText(json.encodeToString(GraphData.serializer(), data))
     }
 
     internal fun edgeKeys(): Set<Pair<String, String>> =

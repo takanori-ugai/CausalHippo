@@ -9,6 +9,7 @@ import hipporag.utils.jsonWithDefaults
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import shared.config.CommonRagConfigLoader
 import shared.rag.CommonRag
 import tools.jackson.core.type.TypeReference
@@ -17,6 +18,13 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.util.Comparator
+
+@Serializable
+private data class SnapshotMetadata(
+    val embeddingModelName: String,
+    val llmName: String,
+    val hasOpenie: Boolean,
+)
 
 data class QueryParam(
     val mode: String = "graph",
@@ -99,6 +107,8 @@ class HippoRAG(
             withSnapshotStaging(target.parent) { staging ->
                 val snapshot = Files.createDirectory(staging.resolve("snapshot"))
                 copyDirectory(working, snapshot.resolve("working_dir"))
+                val stagedGraph = snapshot.resolve("working_dir/graph.json")
+                if (Files.notExists(stagedGraph)) hippoRag.writeCheckpointGraph(stagedGraph.toFile())
                 validateSnapshot(snapshot.resolve("working_dir"))
                 val provenance = hippoRag.checkpointOpenie()
                 val targetOpenie = snapshot.resolve(openie.fileName)
@@ -107,6 +117,13 @@ class HippoRAG(
                 } else if (Files.isRegularFile(openie)) {
                     Files.copy(openie, targetOpenie)
                 }
+                val hasOpenie = Files.isRegularFile(targetOpenie)
+                if (hasOpenie) validateOpenie(targetOpenie)
+                val metadata = SnapshotMetadata(config.embeddingModelName, config.llmName, hasOpenie)
+                Files.writeString(
+                    snapshot.resolve("snapshot.json"),
+                    jsonWithDefaults {}.encodeToString(SnapshotMetadata.serializer(), metadata),
+                )
                 publishSnapshot(staging, mapOf(target to snapshot))
             }
         }
@@ -133,18 +150,63 @@ class HippoRAG(
             withSnapshotStaging(working.parent) { staging ->
                 val stagedWorking = staging.resolve("working_dir")
                 copyDirectory(sourceWorking, stagedWorking)
-                validateSnapshot(stagedWorking, verifyEncoder = true)
+                val metadataFile = source.resolve("snapshot.json")
+                val metadata =
+                    if (Files.exists(metadataFile)) {
+                        jsonWithDefaults { ignoreUnknownKeys = true }.decodeFromString(
+                            SnapshotMetadata.serializer(),
+                            Files.readString(metadataFile),
+                        )
+                    } else {
+                        null
+                    }
+                validateSnapshot(stagedWorking, verifyEncoder = true, embeddingModelName = metadata?.embeddingModelName)
+                val sourceOpenie =
+                    when {
+                        metadata?.hasOpenie == true -> {
+                            source.resolve(openieFileName(metadata.llmName)).also {
+                                require(it.parent == source) { "Invalid snapshot OpenIE file name" }
+                            }
+                        }
+
+                        metadata != null -> {
+                            null
+                        }
+
+                        sourceWorking == source -> {
+                            source.resolve(openie.fileName).takeIf(Files::isRegularFile)
+                        }
+
+                        else -> {
+                            legacyOpenieFile(source, openie.fileName)
+                        }
+                    }
                 val stagedOpenie =
-                    source.resolve(openie.fileName).takeIf(Files::isRegularFile)?.let { sourceOpenie ->
-                        val json = jsonWithDefaults { ignoreUnknownKeys = true }
-                        json.decodeFromString(OpenieResults.serializer(), Files.readString(sourceOpenie))
-                        Files.copy(sourceOpenie, staging.resolve(openie.fileName))
+                    sourceOpenie?.let {
+                        validateOpenie(it)
+                        Files.copy(it, staging.resolve(openie.fileName))
                     }
                 publishSnapshot(staging, mapOf(working to stagedWorking, openie to stagedOpenie)) {
                     reinitialize(forceIndexFromScratch = false)
                 }
             }
         }
+
+    private fun legacyOpenieFile(
+        source: Path,
+        expectedName: Path,
+    ): Path? {
+        source.resolve(expectedName).takeIf(Files::isRegularFile)?.let { return it }
+        return Files.newDirectoryStream(source, "openie_results_ner_*.json").use { files ->
+            val matches = files.filter(Files::isRegularFile)
+            require(matches.size <= 1) { "Ambiguous OpenIE files in legacy HippoRAG snapshot: $source" }
+            matches.singleOrNull()
+        }
+    }
+
+    private fun validateOpenie(path: Path) {
+        jsonWithDefaults { ignoreUnknownKeys = true }.decodeFromString(OpenieResults.serializer(), Files.readString(path))
+    }
 
     private fun requireDisjoint(
         first: Path,
@@ -158,22 +220,24 @@ class HippoRAG(
     private fun validateSnapshot(
         path: Path,
         verifyEncoder: Boolean = false,
+        embeddingModelName: String? = null,
     ) {
         val graph = SimpleGraph.load(path.resolve("graph.json").toFile(), strict = true)
-        val (chunks, chunkDimension) = EmbeddingStore.validateFile(path.resolve("chunk_embeddings/vdb_chunk.json").toFile())
-        val (entities, entityDimension) = EmbeddingStore.validateFile(path.resolve("entity_embeddings/vdb_entity.json").toFile())
-        val (facts, factDimension) = EmbeddingStore.validateFile(path.resolve("fact_embeddings/vdb_fact.json").toFile())
+        val (chunks, chunkDimension) = EmbeddingStore.validateFile(path.resolve("chunk_embeddings/vdb_chunk.json").toFile(), "chunk")
+        val (entities, entityDimension) = EmbeddingStore.validateFile(path.resolve("entity_embeddings/vdb_entity.json").toFile(), "entity")
+        val (facts, factDimension) = EmbeddingStore.validateFile(path.resolve("fact_embeddings/vdb_fact.json").toFile(), "fact")
         val dimensions = listOfNotNull(chunkDimension, entityDimension, factDimension).toSet()
         require(dimensions.size <= 1) { "HippoRAG snapshot has inconsistent embedding dimensions: $path" }
         if (verifyEncoder && dimensions.isNotEmpty()) {
+            require(embeddingModelName == null || embeddingModelName == config.embeddingModelName) {
+                "HippoRAG snapshot embedding model differs from the active model"
+            }
             val expected = hippoRag.checkpointEmbeddingDimension()
             require(expected == null || dimensions.single() == expected) {
                 "HippoRAG snapshot embeddings are incompatible with the active encoder: $path"
             }
         }
-        require(graph.vertexNames().toSet() == chunks + entities && (entities.isEmpty() || facts.isNotEmpty())) {
-            "HippoRAG snapshot graph and embedding stores are inconsistent: $path"
-        }
+        graph.validateEmbeddingIds(chunks, entities, facts.isNotEmpty())
     }
 
     private fun withSnapshotStaging(
@@ -302,10 +366,9 @@ class HippoRAG(
         return Path.of(config.saveDir, "${llmLabel}_$embeddingLabel").toAbsolutePath().normalize()
     }
 
-    private fun openIeResultsPath(): Path {
-        val llmLabel = config.llmName.replace("/", "_")
-        return Path.of(config.saveDir, "openie_results_ner_$llmLabel.json").toAbsolutePath().normalize()
-    }
+    private fun openieFileName(llmName: String): String = "openie_results_ner_${llmName.replace("/", "_")}.json"
+
+    private fun openIeResultsPath(): Path = Path.of(config.saveDir, openieFileName(config.llmName)).toAbsolutePath().normalize()
 
     private fun copyDirectory(
         source: Path,

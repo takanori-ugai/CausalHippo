@@ -34,6 +34,93 @@ class IndexIntegrityTest {
     private val second = "Alpha connects to Gamma."
 
     @Test
+    fun restorePreservesGraphAndDenseScoresAcrossRestart() =
+        withRag { config, _ ->
+            val original = HippoRAG(config)
+            original.upsert(listOf(first, second))
+            val snapshot = Path.of(config.saveDir, "ranked")
+            val llm = getLlm(config)
+            every { llm.infer(match { "fact_before_filter" in it.last().content }) } returns
+                LlmResult("""{"fact":[["alpha","connects","beta"]]}""", emptyMap())
+            val queries = listOf("graph", "dpr").map { QueryParam(it, includeAnswer = false) }
+            val results = queries.map { original.query("query", it) }
+            assertTrue(!results.first().docScores!!.contentEquals(results.last().docScores!!))
+            original.saveGraph(snapshot.toString())
+            val destination = config.copy(saveDir = Path.of(config.saveDir, "restored").toString())
+            HippoRAG(destination).loadGraph(snapshot.toString())
+            val restarted = HippoRAG(destination)
+            assertEquals(original.inspectGraph(), restarted.inspectGraph())
+            for ((query, expected) in queries.zip(results)) {
+                val actual = restarted.query("query", query)
+                assertEquals(expected.docs, actual.docs)
+                assertEquals(expected.docScores!!.toList(), actual.docScores!!.toList())
+            }
+        }
+
+    @Test
+    fun freshAndOfflineOnlyIndexesCanBeCheckpointed() =
+        withRag { config, _ ->
+            val source = HippoRag(config)
+            val snapshot = Path.of(config.saveDir, "snapshot")
+            HippoRAG(source).saveGraph(snapshot.toString())
+            val targetConfig = config.copy(saveDir = Path.of(config.saveDir, "target").toString(), llmName = "other")
+            val target = HippoRAG(targetConfig)
+            target.upsert(second)
+            target.loadGraph(snapshot.toString())
+            assertTrue(target.query("query", QueryParam("dpr", includeAnswer = false)).docs.isEmpty())
+
+            source.preOpenie(listOf(first))
+            HippoRag(config).preOpenie(listOf(second))
+            HippoRAG(config).saveGraph(snapshot.toString())
+            target.loadGraph(snapshot.toString())
+            val provenance = Path.of(targetConfig.saveDir, "openie_results_ner_other.json")
+            val docs = (Json.parseToJsonElement(Files.readString(provenance)) as JsonObject).getValue("docs") as JsonArray
+            assertEquals(listOf(first, second).map(::JsonPrimitive), docs.map { (it as JsonObject).getValue("passage") })
+            Files.delete(snapshot.resolve("snapshot.json"))
+            target.drop()
+            target.loadGraph(snapshot.toString())
+            assertEquals(Files.readString(snapshot.resolve("openie_results_ner_test.json")), Files.readString(provenance))
+            target.upsert(listOf(first, second))
+            assertEquals(2, target.query("query", QueryParam("dpr", includeAnswer = false)).docs.size)
+        }
+
+    @Test
+    fun incompatibleModelAndMissingDeclaredProvenancePreserveTarget() =
+        withRag { config, _ ->
+            val source = HippoRAG(config)
+            source.upsert(first)
+            val snapshot = Path.of(config.saveDir, "snapshot")
+            source.saveGraph(snapshot.toString())
+            val target = HippoRAG(config.copy(embeddingModelName = "other"))
+            target.upsert(second)
+            assertTrue(assertFails { target.loadGraph(snapshot.toString()) }.message.orEmpty().contains("embedding model"))
+            assertEquals(listOf(second), target.query("query", QueryParam("dpr", includeAnswer = false)).docs)
+
+            Files.delete(snapshot.resolve("openie_results_ner_test.json"))
+            assertFails { source.loadGraph(snapshot.toString()) }
+            assertEquals(listOf(first), source.query("query", QueryParam("dpr", includeAnswer = false)).docs)
+        }
+
+    @Test
+    fun restartRejectsUnreadableOrMislabeledVectorsWithoutOverwritingThem() =
+        withRag { config, _ ->
+            HippoRAG(config).upsert(first)
+            val file = Path.of(config.saveDir, "test_test/chunk_embeddings/vdb_chunk.json")
+            val original = Files.readString(file)
+            val data = Json.parseToJsonElement(original) as JsonObject
+            val wrongText = JsonObject(data + ("texts" to JsonArray(listOf(JsonPrimitive(second))))).toString()
+            for (invalid in listOf("{", wrongText)) {
+                Files.writeString(file, invalid)
+                assertFails { HippoRAG(config) }
+                assertEquals(invalid, Files.readString(file))
+            }
+            Files.delete(file)
+            assertFails { HippoRAG(config) }
+            Files.writeString(file, original)
+            assertEquals(listOf(first), HippoRAG(config).query("query", QueryParam("dpr", includeAnswer = false)).docs)
+        }
+
+    @Test
     fun rejectsOverlappingSnapshotAndPreservesIndex() =
         withRag { config, _ ->
             val rag = HippoRAG(config)

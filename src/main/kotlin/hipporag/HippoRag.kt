@@ -34,6 +34,7 @@ import hipporag.utils.minMaxNormalize
 import hipporag.utils.normalizeVector
 import hipporag.utils.parseTripleString
 import hipporag.utils.reformatOpenieResults
+import hipporag.utils.replaceIndexText
 import hipporag.utils.retrieveKnn
 import hipporag.utils.textProcessing
 import io.github.oshai.kotlinlogging.KotlinLogging
@@ -102,6 +103,8 @@ class HippoRag(
 
     private val openieResultsPath: String
     private var unsavedOpenie: List<OpenieDoc>? = null
+
+    internal fun writeCheckpointGraph(file: File) = graph.save(file)
 
     internal fun checkpointOpenie(): String? =
         unsavedOpenie?.let { docs ->
@@ -202,6 +205,14 @@ class HippoRag(
                 "fact",
             )
 
+        if (!globalConfig.forceIndexFromScratch && File(workingDir, "graph.json").exists()) {
+            graph.validateEmbeddingIds(
+                chunkEmbeddingStore.getAllIds(),
+                entityEmbeddingStore.getAllIds(),
+                factEmbeddingStore.getAllIds().isNotEmpty(),
+            )
+        }
+
         promptTemplateManager =
             PromptTemplateManager(
                 roleMapping = mapOf("system" to "system", "user" to "user", "assistant" to "assistant"),
@@ -219,7 +230,7 @@ class HippoRag(
     private fun initializeGraph(): SimpleGraph {
         val graphFile = File(workingDir, "graph.json")
         return if (!globalConfig.forceIndexFromScratch && graphFile.exists()) {
-            SimpleGraph.load(graphFile)
+            SimpleGraph.load(graphFile, strict = true)
         } else {
             SimpleGraph(directed = globalConfig.isDirectedGraph)
         }
@@ -244,7 +255,7 @@ class HippoRag(
 
         val ingestChunks = chunkDocsForIngest(cleanedDocs)
         val chunks = chunkEmbeddingStore.getMissingStringHashIds(ingestChunks)
-        val (allOpenieInfo, chunkKeysToProcess) = loadExistingOpenie(chunks.keys.toList())
+        val (allOpenieInfo, chunkKeysToProcess) = loadExistingOpenie(chunks.keys.toList(), retainOtherPassages = true)
         val newOpenieRows = chunks.filterKeys { it in chunkKeysToProcess }
 
         if (chunkKeysToProcess.isNotEmpty()) {
@@ -254,6 +265,8 @@ class HippoRag(
 
         if (globalConfig.saveOpenie) {
             saveOpenieResults(allOpenieInfo)
+        } else {
+            unsavedOpenie = allOpenieInfo.toList()
         }
 
         logger.info { "Offline OpenIE complete. Run online indexing for future retrieval." }
@@ -830,6 +843,7 @@ class HippoRag(
     private fun loadExistingOpenie(
         chunkKeys: List<String>,
         useProvenance: Boolean = false,
+        retainOtherPassages: Boolean = false,
     ): Pair<MutableList<OpenieDoc>, Set<String>> {
         val chunkKeysToSave = mutableSetOf<String>()
 
@@ -858,7 +872,7 @@ class HippoRag(
                 }
 
                 val scopedExisting =
-                    if (chunkKeys.isEmpty()) {
+                    if (retainOtherPassages || chunkKeys.isEmpty()) {
                         dedupedByChunkId.values.toList()
                     } else {
                         dedupedByChunkId.values.filter { it.idx in chunkKeys }
@@ -1035,7 +1049,7 @@ class HippoRag(
                 )
 
             val json = jsonWithDefaults { prettyPrint = false }
-            File(openieResultsPath).writeText(json.encodeToString(OpenieResults.serializer(), openieDict))
+            File(openieResultsPath).replaceIndexText(json.encodeToString(OpenieResults.serializer(), openieDict))
             logger.info { "OpenIE results saved to $openieResultsPath" }
         }
     }
