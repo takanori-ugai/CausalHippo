@@ -27,6 +27,7 @@ import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Base64
 import kotlin.io.path.createDirectories
@@ -36,7 +37,7 @@ import kotlin.math.min
 
 private data class ChunkRecord(
     val id: String,
-    val title: String,
+    val documentIndex: Int,
     val text: String,
 )
 
@@ -70,7 +71,6 @@ class KTBuilder(
     private val logger = KotlinLogging.logger {}
     private val mapper = jacksonObjectMapper()
     private val schemaFile: Path = resolvePath(schemaPath)
-    private var schema: MutableMap<String, Any?> = loadSchema(schemaFile)
     private val tokenizer: Encoding = TOKENIZER_REGISTRY.getEncoding(EncodingType.CL100K_BASE)
 
     fun buildKnowledgeGraph(corpusPath: String): List<GraphRelationship> {
@@ -85,7 +85,9 @@ class KTBuilder(
         val documents = loadDocuments(corpusFile)
         val chunks = createChunks(documents)
 
-        val relationships = buildRelationships(chunks)
+        val extractions = extractChunks(chunks)
+        val relationships = buildRelationships(extractions)
+        if (mode == "agent") persistSchemaAdditions(extractions.map { it.second.newSchemaTypes })
         DatasetArtifacts.publish(
             graph = resolveOutputPath(config.output.graphsDir).resolve("${datasetName}_new.json"),
             graphBytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(relationships),
@@ -105,12 +107,7 @@ class KTBuilder(
             return mutableMapOf()
         }
 
-        return runCatching {
-            mapper.readValue(schemaFile.toFile(), object : TypeReference<MutableMap<String, Any?>>() {})
-        }.getOrElse { error ->
-            logger.warn(error) { "Failed to read schema file '$schemaFile'. Using empty schema." }
-            mutableMapOf()
-        }
+        return mapper.readValue(schemaFile.toFile(), object : TypeReference<MutableMap<String, Any?>>() {})
     }
 
     private fun loadDocuments(corpusFile: Path): List<Map<String, Any?>> {
@@ -171,18 +168,15 @@ class KTBuilder(
                     ?.toString()
                     ?.trim()
                     .orEmpty()
-            val title =
-                originalTitle
-                    .ifBlank { "document_$documentIndex" }
             val text = rawDocument["text"]?.toString()?.trim().orEmpty()
-            if (text.isBlank()) {
+            if (originalTitle.isBlank() && text.isBlank()) {
                 return@forEachIndexed
             }
 
             val chunkInput =
                 listOfNotNull(
                     originalTitle.takeIf { it.isNotBlank() },
-                    text,
+                    text.takeIf { it.isNotBlank() },
                 ).joinToString(" ")
             val chunkTexts =
                 if (skipChunking) {
@@ -201,7 +195,7 @@ class KTBuilder(
                 chunkRecords.add(
                     ChunkRecord(
                         id = chunkId,
-                        title = title,
+                        documentIndex = documentIndex,
                         text = chunkText,
                     ),
                 )
@@ -360,30 +354,34 @@ class KTBuilder(
         return encoded.take(8).padEnd(8, '0')
     }
 
-    private fun buildRelationships(chunks: List<ChunkRecord>): List<GraphRelationship> {
+    private fun extractChunks(chunks: List<ChunkRecord>): List<Pair<ChunkRecord, ExtractionPayload>> {
+        val schema = loadSchema(schemaFile)
+        val agent = mode == "agent"
+        val groups = if (agent) chunks.groupBy { it.documentIndex }.values else chunks.map { listOf(it) }
+        val semaphore = Semaphore(config.construction.maxWorkers.coerceAtLeast(1))
+        return runBlocking(Dispatchers.Default) {
+            groups
+                .map { group ->
+                    async {
+                        semaphore.withPermit {
+                            group.map { chunk ->
+                                val schemaJson = synchronized(schema) { mapper.writeValueAsString(schema) }
+                                val extraction = extractChunkKnowledge(chunk.id, chunk.text, schemaJson)
+                                if (agent) synchronized(schema) { mergeSchemaTypes(schema, extraction.newSchemaTypes) }
+                                chunk to extraction
+                            }
+                        }
+                    }
+                }.awaitAll()
+                .flatten()
+        }
+    }
+
+    private fun buildRelationships(chunkExtractions: List<Pair<ChunkRecord, ExtractionPayload>>): List<GraphRelationship> {
         val relationships = mutableListOf<GraphRelationship>()
         val entityByName = linkedMapOf<String, GraphNode>()
         val seenEntityTriples = linkedSetOf<EntityTripleKey>()
-        val maxWorkers = config.construction.maxWorkers.coerceAtLeast(1)
-        val semaphore = Semaphore(maxWorkers)
-
-        val chunkExtractions =
-            runBlocking(Dispatchers.Default) {
-                chunks
-                    .map { chunk ->
-                        async {
-                            semaphore.withPermit {
-                                chunk to extractChunkKnowledge(chunk.id, chunk.text)
-                            }
-                        }
-                    }.awaitAll()
-            }
-
         chunkExtractions.forEach { (chunk, extraction) ->
-            if (mode == "agent") {
-                updateSchemaWithNewTypes(extraction.newSchemaTypes)
-            }
-
             val extractedCount =
                 addExtractionRelationships(
                     chunk = chunk,
@@ -521,10 +519,11 @@ class KTBuilder(
     private fun extractChunkKnowledge(
         chunkId: String,
         chunkText: String,
+        schemaJson: String,
     ): ExtractionPayload {
         if (llmClient is NoopLlmClient) return emptyExtractionPayload()
 
-        val prompt = renderConstructionPrompt(chunkText)
+        val prompt = renderConstructionPrompt(chunkText, schemaJson)
         val response =
             runCatching { llmClient.completeForExtraction(prompt) }
                 .getOrElse { throw IllegalStateException("YoutuRAG extraction failed for chunk $chunkId", it) }
@@ -541,33 +540,22 @@ class KTBuilder(
         )
     }
 
-    private fun renderConstructionPrompt(chunkText: String): String {
-        val schemaJson =
-            runCatching { mapper.writeValueAsString(schema) }
-                .getOrElse { "{}" }
-        val promptCandidates = constructionPromptCandidates()
-
-        promptCandidates.forEach { promptType ->
-            val template = config.prompts["construction"]?.get(promptType) ?: return@forEach
-            val rendered =
-                runCatching {
-                    config.getPromptFormatted(
-                        category = "construction",
-                        promptType = promptType,
-                        variables =
-                            mapOf(
-                                "schema" to schemaJson,
-                                "chunk" to chunkText,
-                            ),
-                    )
-                }.getOrElse {
-                    template
-                        .replace("{schema}", schemaJson)
-                        .replace("{chunk}", chunkText)
+    private fun renderConstructionPrompt(
+        chunkText: String,
+        schemaJson: String,
+    ): String {
+        val promptType = constructionPromptCandidates().firstOrNull { config.prompts["construction"]?.containsKey(it) == true }
+        if (promptType != null) {
+            return constructionSlot.replace(config.getPrompt("construction", promptType)) { slot ->
+                when (slot.value) {
+                    "{{" -> "{"
+                    "}}" -> "}"
+                    "{schema}" -> schemaJson
+                    "{chunk}" -> chunkText
+                    else -> error("Unknown field ${slot.value} in construction.$promptType")
                 }
-            return rendered
+            }
         }
-
         return inlineFallbackPrompt(schemaJson = schemaJson, chunkText = chunkText)
     }
 
@@ -852,11 +840,29 @@ class KTBuilder(
             }
         }
 
-    private fun updateSchemaWithNewTypes(newSchemaTypes: Map<String, List<String>>) {
-        if (newSchemaTypes.isEmpty()) {
-            return
+    private fun persistSchemaAdditions(additions: List<Map<String, List<String>>>) {
+        if (additions.none { it.isNotEmpty() }) return
+        synchronized(schemaWriteLock) {
+            val current = loadSchema(schemaFile)
+            var changed = false
+            for (types in additions) changed = mergeSchemaTypes(current, types) || changed
+            if (!changed) return
+            val target = schemaFile.toAbsolutePath()
+            target.parent.createDirectories()
+            val staged = Files.createTempFile(target.parent, ".schema-", ".tmp")
+            try {
+                mapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), current)
+                Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally {
+                Files.deleteIfExists(staged)
+            }
         }
+    }
 
+    private fun mergeSchemaTypes(
+        schema: MutableMap<String, Any?>,
+        newSchemaTypes: Map<String, List<String>>,
+    ): Boolean {
         var updated = false
         updated =
             mergeSchemaField(
@@ -880,16 +886,7 @@ class KTBuilder(
                 additions = newSchemaTypes["attributes"].orEmpty(),
             ) || updated
 
-        if (!updated) {
-            return
-        }
-
-        runCatching {
-            schemaFile.parent?.createDirectories()
-            mapper.writerWithDefaultPrettyPrinter().writeValue(schemaFile.toFile(), schema)
-        }.onFailure { error ->
-            logger.warn(error) { "Failed to persist evolved schema to '$schemaFile'" }
-        }
+        return updated
     }
 
     private fun mergeSchemaField(
@@ -963,6 +960,8 @@ class KTBuilder(
     }
 
     companion object {
+        private val constructionSlot = Regex("""\{\{|}}|\{[a-zA-Z0-9_]+}""")
+        private val schemaWriteLock = Any()
         private val TOKENIZER_REGISTRY = Encodings.newLazyEncodingRegistry()
     }
 }

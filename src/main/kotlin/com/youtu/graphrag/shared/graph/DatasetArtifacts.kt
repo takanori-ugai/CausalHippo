@@ -18,6 +18,32 @@ internal object DatasetArtifacts {
             action()
         }
 
+    /** Invalidate derived files only after a replacement graph and chunk file have been published. */
+    fun invalidateCaches(
+        dataset: String,
+        cacheDir: Path,
+        logsDir: Path,
+        graphsDir: Path,
+        chunksDir: Path,
+    ) {
+        val cache = cacheDir.resolve(dataset)
+        if (Files.exists(cache)) {
+            Files.walk(cache).use { files -> files.sorted(Comparator.reverseOrder()).forEach(Files::deleteIfExists) }
+        }
+        for (directory in listOf(logsDir, graphsDir, chunksDir)) {
+            if (!Files.isDirectory(directory)) continue
+            Files.newDirectoryStream(directory).use { entries ->
+                for (entry in entries) {
+                    val name = entry.fileName.toString()
+                    if (!Files.isRegularFile(entry) || !name.startsWith("${dataset}_")) continue
+                    if (directory == graphsDir && name.endsWith("_new.json")) continue
+                    if (directory == chunksDir && Files.exists(graphsDir.resolve("${name.removeSuffix(".txt")}_new.json"))) continue
+                    Files.deleteIfExists(entry)
+                }
+            }
+        }
+    }
+
     fun readPair(
         graph: Path,
         chunks: Path,

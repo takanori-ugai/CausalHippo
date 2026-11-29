@@ -82,6 +82,20 @@ class GraphConstructionServiceTest {
     }
 
     @Test
+    fun `agent construction seeds an uploaded dataset with its own schema`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("construction" to mapOf("mode" to "agent")))
+        val seed = root.resolve("schemas/demo.json")
+        seed.parent.createDirectories()
+        Files.writeString(seed, """{"Nodes":["Seed"]}""")
+        writeCorpus(root, "custom", listOf(mapOf("title" to "Title only")))
+        GraphConstructionService(config, root).constructGraph("custom")
+        assertEquals(seed.readText(), root.resolve("schemas/custom.json").readText())
+        assertTrue("Title only" in root.resolve("output/chunks/custom.txt").readText())
+    }
+
+    @Test
     fun `construct graph clears stale cache files with dataset prefix`() {
         val root = createRootDir()
         val config = createTestConfig(root)
@@ -97,6 +111,8 @@ class GraphConstructionServiceTest {
         root.resolve("output/logs").createDirectories()
         root.resolve("retriever/faiss_cache_new/stale_ds").createDirectories()
 
+        Files.writeString(root.resolve("output/graphs/stale_ds_peer_new.json"), "[]")
+        Files.writeString(root.resolve("output/chunks/stale_ds_peer.txt"), "peer")
         Files.writeString(root.resolve("output/graphs/stale_ds_old.json"), "[]")
         Files.writeString(root.resolve("output/chunks/stale_ds_old.txt"), "old")
         Files.writeString(root.resolve("output/logs/stale_ds_old.log"), "old")
@@ -105,6 +121,8 @@ class GraphConstructionServiceTest {
         val service = GraphConstructionService(config = config, rootDir = root)
         service.constructGraph("stale_ds")
 
+        assertTrue(root.resolve("output/graphs/stale_ds_peer_new.json").exists())
+        assertEquals("peer", root.resolve("output/chunks/stale_ds_peer.txt").readText())
         assertTrue(!root.resolve("output/graphs/stale_ds_old.json").exists())
         assertTrue(!root.resolve("output/chunks/stale_ds_old.txt").exists())
         assertTrue(!root.resolve("output/logs/stale_ds_old.log").exists())
@@ -123,6 +141,20 @@ class GraphConstructionServiceTest {
         assertFailsWith<DatasetNotFoundException> {
             service.constructGraph("no_data")
         }
+    }
+
+    @Test
+    fun `failed reconstruction keeps the published graph and chunks`() {
+        val root = createRootDir()
+        val service = GraphConstructionService(createTestConfig(root), root)
+        writeCorpus(root, "retry", listOf(mapOf("text" to "Original text")))
+        service.constructGraph("retry")
+        val graph = root.resolve("output/graphs/retry_new.json")
+        val chunks = root.resolve("output/chunks/retry.txt")
+        val previous = graph.readText() to chunks.readText()
+        Files.writeString(root.resolve("data/uploaded/retry/corpus.json"), "{")
+        assertFailsWith<tools.jackson.core.JacksonException> { service.reconstructGraph("retry") }
+        assertEquals(previous, graph.readText() to chunks.readText())
     }
 
     @Test

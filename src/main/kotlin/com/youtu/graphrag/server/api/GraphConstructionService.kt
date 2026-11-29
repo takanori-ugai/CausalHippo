@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteIfExists
@@ -52,7 +53,6 @@ class GraphConstructionService(
 
     fun constructGraph(datasetName: String): GraphConstructionResult {
         val safeDatasetName = requireSafeDatasetName(datasetName)
-        clearCacheFiles(safeDatasetName)
 
         val corpusPath =
             resolveCorpusPathWithDemoFallback(safeDatasetName)
@@ -69,6 +69,7 @@ class GraphConstructionService(
             )
 
         builder.buildKnowledgeGraph(corpusPath.toString())
+        DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
         val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
 
         return GraphConstructionResult(
@@ -84,7 +85,6 @@ class GraphConstructionService(
             resolveCorpusPathForReconstruct(safeDatasetName)
                 ?: throw DatasetNotFoundException("Dataset not found")
 
-        clearCacheFiles(safeDatasetName)
         val schemaPath = resolveSchemaPath(safeDatasetName)
 
         val builder =
@@ -97,6 +97,7 @@ class GraphConstructionService(
             )
 
         builder.buildKnowledgeGraph(corpusPath.toString())
+        DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
         val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
 
         return GraphConstructionResult(
@@ -160,14 +161,15 @@ class GraphConstructionService(
         return if (uploadedCorpus.exists()) uploadedCorpus else null
     }
 
-    private fun resolveSchemaPath(datasetName: String): Path {
-        val datasetSchema = schemasDir.resolve("$datasetName.json")
-        if (datasetName != "demo" && datasetSchema.exists()) {
-            return datasetSchema
-        }
+    private fun resolveSchemaPath(datasetName: String): Path =
+        synchronized(schemaSeedLock) {
+            val datasetSchema = schemasDir.resolve("$datasetName.json")
+            if (datasetSchema.exists()) return@synchronized datasetSchema
 
-        return ensureDemoSchemaExists()
-    }
+            val seed = ensureDemoSchemaExists()
+            if (datasetName == "demo" || config.construction.mode != "agent") return@synchronized seed
+            Files.copy(seed, datasetSchema)
+        }
 
     private fun ensureDemoSchemaExists(): Path {
         val demoSchemaPath = schemasDir.resolve("demo.json")
@@ -294,6 +296,7 @@ class GraphConstructionService(
         json.parseToJsonElement(mapper.writeValueAsString(DEFAULT_GRAPH_VISUALIZATION)).jsonObject
 
     companion object {
+        private val schemaSeedLock = Any()
         private val DEMO_SCHEMA: Map<String, Any> =
             mapOf(
                 "Nodes" to
