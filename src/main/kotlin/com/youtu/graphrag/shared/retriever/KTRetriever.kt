@@ -293,8 +293,7 @@ class KTRetriever private constructor(
                                 emptyMap()
                             } else {
                                 val seeds = rankedItems(retrievalPool, normalizedQuestionKeywords, vectorSearchK) { it.searchableText }
-                                val seedSet = seeds.toSet()
-                                expandTriplesFromSeeds(seeds, retrievalPool).associateWith { if (it in seedSet) 1.0 else 0.6 }
+                                pathScores(seeds, retrievalPool, normalizedQuestionKeywords)
                             }
                         },
                         "community_triple" to {
@@ -839,48 +838,44 @@ class KTRetriever private constructor(
             .lowercase(Locale.ROOT) in attributeFilters
     }
 
-    private fun expandTriplesFromSeeds(
-        seedTriples: List<TripleRecord>,
-        retrievalPool: List<TripleRecord>,
-    ): List<TripleRecord> {
-        if (seedTriples.isEmpty()) {
-            return emptyList()
-        }
-
-        val pooledSet = retrievalPool.toSet()
-        val collected = linkedSetOf<TripleRecord>()
-        val visitedNodes = mutableSetOf<NodeKey>()
-        var frontier =
-            seedTriples
-                .map { seed -> seed.targetKey }
-                .toMutableSet()
-
-        seedTriples.forEach { seed -> collected.add(seed) }
-        visitedNodes.addAll(frontier)
-
-        val hops = (recallPaths.coerceAtLeast(1) - 1)
-        repeat(hops) {
-            if (frontier.isEmpty()) {
-                return@repeat
-            }
-
-            val nextFrontier = mutableSetOf<NodeKey>()
-            frontier.forEach { node ->
-                adjacencyByNode[node].orEmpty().forEach { candidate ->
-                    if (candidate.sourceKey != node || candidate !in pooledSet) {
-                        return@forEach
-                    }
-                    collected.add(candidate)
-                    if (candidate.targetKey !in visitedNodes) {
-                        nextFrontier.add(candidate.targetKey)
-                    }
+    private fun pathScores(
+        seeds: List<TripleRecord>,
+        pool: List<TripleRecord>,
+        keywords: Set<String>,
+    ): Map<TripleRecord, Double> {
+        val scores = seeds.associateWithTo(linkedMapOf()) { 1.0 }
+        if (seeds.isEmpty()) return scores
+        val allowed = pool.toHashSet()
+        val depthLimit = recallPaths.coerceIn(1, adjacencyByNode.size)
+        val anchors =
+            seeds
+                .flatMap { listOf(it.sourceKey, it.targetKey) }
+                .filterTo(hashSetOf()) { keywordMatchCount(it.name, keywords) > 0 }
+        // Explore directed paths from matching seeds. Give a complete path between two
+        // query entities priority over a branch that only mentions one of them.
+        for ((origin, firstEdges) in seeds.groupBy { it.sourceKey }) {
+            val stack = ArrayDeque<List<TripleRecord>>()
+            firstEdges.asReversed().forEach { stack.addLast(listOf(it)) }
+            val bestDepth = mutableMapOf(origin to 0)
+            while (stack.isNotEmpty()) {
+                val path = stack.removeLast()
+                val end = path.last().targetKey
+                if (end == origin) continue
+                if (origin in anchors && end in anchors) {
+                    val score = 1.0 + 1.0 / path.size
+                    path.forEach { scores.merge(it, score, ::maxOf) }
+                }
+                if (path.size >= depthLimit || path.size >= (bestDepth[end] ?: Int.MAX_VALUE)) continue
+                bestDepth[end] = path.size
+                for (edge in adjacencyByNode[end].orEmpty().asReversed()) {
+                    if (edge !in allowed || edge.sourceKey != end || edge.targetKey == end) continue
+                    if (path.any { it.sourceKey == edge.targetKey }) continue
+                    scores.putIfAbsent(edge, 0.6)
+                    stack.addLast(path + edge)
                 }
             }
-            frontier = nextFrontier
-            visitedNodes.addAll(nextFrontier)
         }
-
-        return collected.toList()
+        return scores
     }
 
     private fun vectorSearchScoresForTriples(

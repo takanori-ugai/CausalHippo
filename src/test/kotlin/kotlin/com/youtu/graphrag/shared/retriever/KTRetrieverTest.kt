@@ -1322,6 +1322,25 @@ class KTRetrieverTest {
         assertEquals(listOf("b"), winner())
     }
 
+    @Test
+    fun `directed path connecting question entities outranks a dead end at the same seed`() {
+        val root = Files.createTempDirectory("youtu-path-target")
+        val graph = root.resolve("graph.json")
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("retrieval" to mapOf("strategy" to mapOf("enabled" to listOf("path_expand")))))
+        writeGraph(
+            graph,
+            listOf(
+                relationship("Alpha", "entity", "dead_end", "Noise", "entity", "bad"),
+                relationship("Alpha", "entity", "first_step", "Beta", "entity", "first"),
+                relationship("Beta", "entity", "second_step", "Omega", "entity", "second"),
+            ),
+        )
+        val retriever = createRetriever("sample", config, graph.toString(), root, topK = 2, recallPaths = 2)
+        val paths = (retriever.processRetrievalResults("Alpha Omega").first["triples"] as List<*>).joinToString()
+        assertTrue("first_step" in paths && "second_step" in paths && "dead_end" !in paths)
+    }
+
     private fun createRetriever(
         datasetName: String,
         config: ConfigManager,
