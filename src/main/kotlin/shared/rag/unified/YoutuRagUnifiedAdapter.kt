@@ -439,7 +439,7 @@ class YoutuRagUnifiedAdapter(
     companion object {
         val CAPABILITIES =
             RagCapabilities(
-                supportedModes = UnifiedMode.entries.toSet(),
+                supportedModes = UnifiedMode.entries.toSet() - UnifiedMode.MIX,
                 supportsStreaming = false,
                 supportsGraphPaths = false,
                 supportsFollowUpQueries = true,

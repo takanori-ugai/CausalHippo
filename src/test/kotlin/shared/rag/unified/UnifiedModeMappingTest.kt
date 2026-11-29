@@ -25,6 +25,16 @@ import pathrag.base.QueryParam as PathQueryParam
 
 class UnifiedModeMappingTest {
     @Test
+    fun `light adapter exposes native mix retrieval`() =
+        runBlocking {
+            val delegate = mockk<LightRAG>()
+            coEvery { delegate.aquery(any(), any()) } returns LightQueryResult(content = "ok")
+            val result = LightRagUnifiedAdapter(delegate).aquery("q", UnifiedQuery(mode = UnifiedMode.MIX))
+            assertEquals("mix", result.metadata["modeUsed"])
+            coVerify { delegate.aquery("q", match { it.mode == "mix" }) }
+        }
+
+    @Test
     fun `graph adapter maps LOCAL to local`() =
         runBlocking {
             val delegate = mockk<GraphRAG>()

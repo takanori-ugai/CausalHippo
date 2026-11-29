@@ -1,5 +1,7 @@
 package shared.rag.unified
 
+import dev.langchain4j.model.output.Response
+import dev.langchain4j.model.scoring.ScoringModel
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
 import java.nio.file.Files
@@ -227,6 +229,11 @@ class UnifiedRagFactoryTest {
                         mapOf(
                             "workingDir" to root.toString(),
                             "useUnifiedPersistence" to true,
+                            "rerank_model_func" to
+                                ScoringModel { documents, _ ->
+                                    Response.from(documents.map { if (it.text() == "Indirect evidence") 0.9 else 0.6 })
+                                },
+                            "min_rerank_score" to 0.7,
                             "persistenceBackend" to "in_memory",
                             "useUnifiedSpiForRetrievalAndIndex" to true,
                         ),
@@ -262,6 +269,7 @@ class UnifiedRagFactoryTest {
                 ),
             )
 
+            handle.persistence.kv("lightrag_chunks").put("chunk-2", mapOf("content" to "Indirect evidence", "file_path" to "indirect.txt"))
             val contextOnly =
                 handle.rag.query(
                     "How does Alpha relate to Gamma?",
@@ -269,12 +277,31 @@ class UnifiedRagFactoryTest {
                         mode = UnifiedMode.HYBRID,
                         includeAnswer = false,
                         includeContext = true,
-                        topK = 3,
+                        extras = mapOf("chunkTopK" to 1),
                     ),
                 )
 
-            assertTrue(contextOnly.context.isNotEmpty())
-            assertTrue(contextOnly.context.any { it.text.contains("alpha", ignoreCase = true) })
+            assertEquals(listOf("Indirect evidence"), contextOnly.context.map { it.text })
+            assertEquals("chunk-2", contextOnly.context.single().metadata["chunk_id"])
+            assertEquals("indirect.txt", contextOnly.references.single().title)
+            val noBudget = handle.rag.query("Alpha", UnifiedQuery(includeAnswer = false, maxContextTokens = 0))
+            assertTrue(noBudget.context.isEmpty())
+            assertTrue(noBudget.references.isEmpty())
+            val disabled =
+                handle.rag.query(
+                    "Alpha",
+                    UnifiedQuery(
+                        mode = UnifiedMode.NAIVE,
+                        includeAnswer = false,
+                        extras = mapOf("chunkTopK" to 1, "enableRerank" to false),
+                    ),
+                )
+            assertTrue(
+                disabled.context
+                    .single()
+                    .text
+                    .startsWith("Alpha"),
+            )
             handle.close()
         } finally {
             root.toFile().deleteRecursively()
