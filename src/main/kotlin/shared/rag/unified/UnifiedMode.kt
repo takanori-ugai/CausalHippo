@@ -14,4 +14,5 @@ enum class UnifiedMode {
     GRAPH,
     DPR,
     CAUSAL,
+    MIX,
 }

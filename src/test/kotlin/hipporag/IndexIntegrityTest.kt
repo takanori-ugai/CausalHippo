@@ -4,9 +4,12 @@ import hipporag.config.BaseConfig
 import hipporag.embeddingmodel.BaseEmbeddingModel
 import hipporag.embeddingmodel.EmbeddingModelFactory
 import hipporag.embeddingmodel.getEmbeddingModel
+import hipporag.embeddingstore.EmbeddingStore
+import hipporag.graph.SimpleGraph
 import hipporag.llm.BaseLLM
 import hipporag.llm.getLlm
 import hipporag.utils.LlmResult
+import hipporag.utils.retrieveKnn
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkStatic
@@ -29,6 +32,186 @@ import kotlin.test.assertTrue
 class IndexIntegrityTest {
     private val first = "Alpha connects to Beta."
     private val second = "Alpha connects to Gamma."
+
+    @Test
+    fun missingPopulatedGraphFailsBeforeRetrievalCanOverwriteIt() =
+        withRag { config, _ ->
+            HippoRAG(config).upsert(first)
+            val graph = Path.of(config.saveDir, "test_test/graph.json")
+            Files.delete(graph)
+            assertFails { HippoRAG(config) }
+            assertTrue(Files.notExists(graph))
+        }
+
+    @Test
+    fun snapshotRejectsAnotherIndexesExtractionFileOnSaveAndRestore() =
+        withRag { config, _ ->
+            val original = HippoRAG(config)
+            original.upsert(first)
+            val snap = Path.of(config.saveDir, "backup")
+            original.saveGraph(snap.toString())
+            HippoRAG(config.copy(embeddingModelName = "other")).upsert(second)
+            assertFails { original.saveGraph(snap.toString()) }
+            val destination = config.copy(saveDir = Path.of(config.saveDir, "restored").toString())
+            val restored = HippoRAG(destination)
+            restored.loadGraph(snap.toString())
+            val name = "openie_results_ner_test.json"
+            Files.writeString(snap.resolve(name), Files.readString(Path.of(config.saveDir, name)))
+            assertFails { restored.loadGraph(snap.toString()) }
+            HippoRag(destination).delete(listOf(first))
+        }
+
+    @Test
+    fun restoreChecksTheEffectiveOllamaModelEvenForEqualDimensions() =
+        withRag { config, _ ->
+            val source = config.copy(embeddingProvider = "ollama", ollamaEmbeddingModelName = "model-a")
+            val rag = HippoRAG(source)
+            rag.upsert(first)
+            val snap = Path.of(config.saveDir, "backup")
+            rag.saveGraph(snap.toString())
+            val dest = source.copy(saveDir = Path.of(config.saveDir, "restored").toString(), ollamaEmbeddingModelName = "model-b")
+            assertFails { HippoRAG(dest).loadGraph(snap.toString()) }
+            val matching = dest.copy(ollamaEmbeddingModelName = "model-a")
+            assertFails { HippoRAG(matching.copy(embeddingProvider = "openai", embeddingModelName = "model-a")).loadGraph(snap.toString()) }
+            HippoRAG(matching).loadGraph(snap.toString())
+            val metadata = snap.resolve("snapshot.json")
+            val fields = Json.parseToJsonElement(Files.readString(metadata)) as JsonObject
+            val legacy = fields - "embeddingProvider" + ("embeddingModelName" to JsonPrimitive(source.embeddingModelName))
+            Files.writeString(metadata, JsonObject(legacy).toString())
+            HippoRAG(matching).loadGraph(snap.toString())
+        }
+
+    @Test
+    fun invalidQueryVectorDoesNotPoisonTheBatchCache() =
+        withRag { config, embedding ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val questions = listOf("one", "two")
+            val batch = every { embedding.batchEncode(questions, any(), any()) }
+            batch returns arrayOf(doubleArrayOf(1.0, 0.0), doubleArrayOf(Double.NaN, 0.0))
+            assertFails { rag.retrieveDpr(questions) }
+            every { embedding.batchEncode(questions, any(), any()) } returns vectors(questions)
+            assertEquals(questions, rag.retrieveDpr(questions).first.map { it.question })
+        }
+
+    @Test
+    fun graphRerankingAndQaReceiveTheOriginalQuestionForEachBatchEntry() =
+        withRag { config, _ ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val question = "  誰が\n{fact_before_filter} を作った？  "
+            val questions = listOf(question, "Another?", question)
+            val prompts = mutableListOf<String>()
+            val llm = getLlm(config)
+            every { llm.infer(any()) } answers {
+                val prompt = firstArg<List<hipporag.utils.Message>>().last().content
+                prompts.add(prompt)
+                LlmResult(
+                    if ("fact_before_filter" in prompt &&
+                        !prompt.endsWith("Thought: ")
+                    ) {
+                        """{"fact":[]}"""
+                    } else {
+                        "Answer: ok"
+                    },
+                    emptyMap(),
+                )
+            }
+            val result = rag.ragQa(questions)
+            assertEquals(questions, result.solutions.map { it.question })
+            assertEquals(questions.size * 2, prompts.size)
+            questions.forEachIndexed { index, original ->
+                assertTrue(original in prompts[index])
+                assertTrue(prompts[questions.size + index].endsWith("Question: $original\nThought: "))
+            }
+        }
+
+    @Test
+    fun restorePreservesGraphAndDenseScoresAcrossRestart() =
+        withRag { config, _ ->
+            val original = HippoRAG(config)
+            original.upsert(listOf(first, second))
+            val snapshot = Path.of(config.saveDir, "ranked")
+            val llm = getLlm(config)
+            every { llm.infer(match { "fact_before_filter" in it.last().content }) } returns
+                LlmResult("""{"fact":[["alpha","connects","beta"]]}""", emptyMap())
+            val queries = listOf("graph", "dpr").map { QueryParam(it, includeAnswer = false) }
+            val results = queries.map { original.query("query", it) }
+            assertTrue(!results.first().docScores!!.contentEquals(results.last().docScores!!))
+            original.saveGraph(snapshot.toString())
+            val destination = config.copy(saveDir = Path.of(config.saveDir, "restored").toString())
+            HippoRAG(destination).loadGraph(snapshot.toString())
+            val restarted = HippoRAG(destination)
+            assertEquals(original.inspectGraph(), restarted.inspectGraph())
+            for ((query, expected) in queries.zip(results)) {
+                val actual = restarted.query("query", query)
+                assertEquals(expected.docs, actual.docs)
+                assertEquals(expected.docScores!!.toList(), actual.docScores!!.toList())
+            }
+        }
+
+    @Test
+    fun freshAndOfflineOnlyIndexesCanBeCheckpointed() =
+        withRag { config, _ ->
+            val source = HippoRag(config)
+            val snapshot = Path.of(config.saveDir, "snapshot")
+            HippoRAG(source).saveGraph(snapshot.toString())
+            val targetConfig = config.copy(saveDir = Path.of(config.saveDir, "target").toString(), llmName = "other")
+            val target = HippoRAG(targetConfig)
+            target.upsert(second)
+            target.loadGraph(snapshot.toString())
+            assertTrue(target.query("query", QueryParam("dpr", includeAnswer = false)).docs.isEmpty())
+
+            source.preOpenie(listOf(first))
+            HippoRag(config).preOpenie(listOf(second))
+            HippoRAG(config).saveGraph(snapshot.toString())
+            target.loadGraph(snapshot.toString())
+            val provenance = Path.of(targetConfig.saveDir, "openie_results_ner_other.json")
+            val docs = (Json.parseToJsonElement(Files.readString(provenance)) as JsonObject).getValue("docs") as JsonArray
+            assertEquals(listOf(first, second).map(::JsonPrimitive), docs.map { (it as JsonObject).getValue("passage") })
+            Files.delete(snapshot.resolve("snapshot.json"))
+            target.drop()
+            target.loadGraph(snapshot.toString())
+            assertEquals(Files.readString(snapshot.resolve("openie_results_ner_test.json")), Files.readString(provenance))
+            target.upsert(listOf(first, second))
+            assertEquals(2, target.query("query", QueryParam("dpr", includeAnswer = false)).docs.size)
+        }
+
+    @Test
+    fun incompatibleModelAndMissingDeclaredProvenancePreserveTarget() =
+        withRag { config, _ ->
+            val source = HippoRAG(config)
+            source.upsert(first)
+            val snapshot = Path.of(config.saveDir, "snapshot")
+            source.saveGraph(snapshot.toString())
+            val target = HippoRAG(config.copy(embeddingModelName = "other"))
+            target.upsert(second)
+            assertTrue(assertFails { target.loadGraph(snapshot.toString()) }.message.orEmpty().contains("embedding model"))
+            assertEquals(listOf(second), target.query("query", QueryParam("dpr", includeAnswer = false)).docs)
+
+            Files.delete(snapshot.resolve("openie_results_ner_test.json"))
+            assertFails { source.loadGraph(snapshot.toString()) }
+            assertEquals(listOf(first), source.query("query", QueryParam("dpr", includeAnswer = false)).docs)
+        }
+
+    @Test
+    fun restartRejectsUnreadableOrMislabeledVectorsWithoutOverwritingThem() =
+        withRag { config, _ ->
+            HippoRAG(config).upsert(first)
+            val file = Path.of(config.saveDir, "test_test/chunk_embeddings/vdb_chunk.json")
+            val original = Files.readString(file)
+            val data = Json.parseToJsonElement(original) as JsonObject
+            val wrongText = JsonObject(data + ("texts" to JsonArray(listOf(JsonPrimitive(second))))).toString()
+            for (invalid in listOf("{", wrongText)) {
+                Files.writeString(file, invalid)
+                assertFails { HippoRAG(config) }
+                assertEquals(invalid, Files.readString(file))
+            }
+            Files.delete(file)
+            assertFails { HippoRAG(config) }
+            Files.writeString(file, original)
+            assertEquals(listOf(first), HippoRAG(config).query("query", QueryParam("dpr", includeAnswer = false)).docs)
+        }
 
     @Test
     fun rejectsOverlappingSnapshotAndPreservesIndex() =
@@ -379,7 +562,7 @@ class IndexIntegrityTest {
         withRag { config, embedding ->
             val rag = HippoRAG(config)
             rag.upsert(first)
-            every { embedding.batchEncode(match { it.any { text -> text.startsWith("[") } }, any(), any()) } throws
+            every { embedding.batchEncode(match { it.any { text -> text.startsWith("('") } }, any(), any()) } throws
                 IllegalStateException("fact encoder down")
             assertFails { rag.upsert(second) }
             assertEquals(listOf(first), rag.query("query", QueryParam("dpr", includeAnswer = false)).docs)
@@ -398,7 +581,7 @@ class IndexIntegrityTest {
             val root = Path.of(config.saveDir)
             val graph = root.resolve("test_test/graph.json")
             val original = Files.readString(graph)
-            every { embedding.batchEncode(match { it.any { text -> text.startsWith("[") } }, any(), any()) } answers {
+            every { embedding.batchEncode(match { it.any { text -> text.startsWith("('") } }, any(), any()) } answers {
                 Files.delete(graph)
                 Files.createDirectory(graph)
                 Files.writeString(graph.resolve("blocking-file"), "simulated storage error")
@@ -419,6 +602,121 @@ class IndexIntegrityTest {
             graph.toFile().deleteRecursively()
             Files.move(graphBackup, graph)
             assertEquals(listOf(first), HippoRAG(config).query("query", QueryParam("dpr", includeAnswer = false)).docs)
+        }
+
+    @Test
+    fun synonymNeighborsAreSortedByCosineIncludingZeroVectors() {
+        val (ids, scores) =
+            retrieveKnn(
+                listOf("query"),
+                listOf("weak", "opposite", "zero", "strong"),
+                arrayOf(doubleArrayOf(2.0, 0.0)),
+                arrayOf(doubleArrayOf(3.0, 4.0), doubleArrayOf(-1.0, 0.0), doubleArrayOf(0.0, 0.0), doubleArrayOf(7.0, 0.0)),
+                3,
+            ).getValue("query")
+        assertEquals(listOf("strong", "weak", "zero"), ids)
+        assertEquals(listOf(1.0, 0.6, 0.0), scores)
+    }
+
+    @Test
+    fun incrementalAndDeletedGraphMatchFreshBuilds() =
+        withRag { config, _ ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val firstGraph = HippoRAG(rag).inspectGraph()
+            rag.index(listOf(second))
+            val batch = HippoRag(config.copy(saveDir = Path.of(config.saveDir, "batch").toString()))
+            batch.index(listOf(first, second))
+            assertEquals(HippoRAG(batch).inspectGraph()["edges"], HippoRAG(rag).inspectGraph()["edges"])
+            rag.delete(listOf(second))
+            assertEquals(firstGraph["edges"], HippoRAG(rag).inspectGraph()["edges"])
+        }
+
+    @Test
+    fun passageReceivesRankFromRecognizedEntityEvenInDirectedStorage() =
+        withRag { config, _ ->
+            val rag = HippoRag(config.copy(isDirectedGraph = true, passageNodeWeight = 0.0))
+            rag.index(listOf(first))
+            val llm = getLlm(config)
+            every { llm.infer(any()) } returns LlmResult("""{"fact":[["alpha","connects","beta"]]}""", emptyMap())
+            val result = rag.retrieve(listOf("query")).first.single()
+            val score = result.docScores!!.single()
+            assertTrue(score > 0.0 && score < 1.0)
+        }
+
+    @Test
+    fun denseAndFactRetrievalHonorNormalizationOnReopenedEmbeddings() =
+        withRag { config, embedding ->
+            val calls = mutableListOf<Pair<String, List<String>>>()
+            every { embedding.batchEncode(any(), any(), any()) } answers {
+                val texts = firstArg<List<String>>()
+                val instruction = secondArg<String?>()
+                if (instruction != null) calls.add(instruction to texts)
+                texts
+                    .map {
+                        when {
+                            it == first || "beta')" in it -> doubleArrayOf(8.0, 6.0)
+                            else -> doubleArrayOf(1.0, 0.0)
+                        }
+                    }.toTypedArray()
+            }
+            config.linkingTopK = 1
+            val writer = HippoRag(config)
+            writer.index(listOf(first, second))
+            val rag = HippoRag(config)
+            val (dense, _) = rag.retrieveDpr(listOf("query", "query"), numToRetrieve = 1)
+            assertTrue(dense.all { it.docs == listOf(second) })
+            assertEquals(listOf("query"), calls.single().second)
+            assertTrue("documents" in calls.single().first)
+            val llm = getLlm(config)
+            var prompt = ""
+            every { llm.infer(any()) } answers {
+                prompt = firstArg<List<hipporag.utils.Message>>().last().content
+                LlmResult("""{"fact":[]}""", emptyMap())
+            }
+            rag.retrieve(listOf("query"))
+            assertTrue("gamma" in prompt && "beta" !in prompt, prompt)
+            assertEquals(2, calls.size)
+            config.embeddingReturnAsNormalized = false
+            assertEquals(
+                listOf(first),
+                HippoRag(config)
+                    .retrieveDpr(listOf("query"), numToRetrieve = 1)
+                    .first
+                    .single()
+                    .docs,
+            )
+        }
+
+    @Test
+    fun denseTiesUseReverseIndexOrderAndKeepScoresAligned() =
+        withRag { config, _ ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first, second))
+            val result = rag.retrieveDpr(listOf("tied query")).first.single()
+            assertEquals(listOf(second, first), result.docs)
+            assertEquals(listOf(1.0, 1.0), result.docScores!!.toList())
+        }
+
+    @Test
+    fun highDampingPageRankMatchesTheTwoNodeStationaryDistribution() {
+        val graph = SimpleGraph(directed = false)
+        graph.addVertices(mapOf("name" to listOf("A", "B")))
+        graph.addEdges(listOf("A" to "B"), listOf(1.0))
+        val scores = graph.personalizedPageRank(doubleArrayOf(1.0, 0.0), damping = 0.99)
+        assertEquals(1.0 / 1.99, scores[0], 1e-9)
+        assertEquals(0.99 / 1.99, scores[1], 1e-9)
+    }
+
+    @Test
+    fun rejectedFactsUseDensePassageScores() =
+        withRag { config, _ ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first, second))
+            val dense = rag.retrieveDpr(listOf("query")).first.single()
+            val graph = rag.retrieve(listOf("query")).first.single()
+            assertEquals(dense.docs, graph.docs)
+            assertTrue(dense.docScores!!.contentEquals(graph.docScores!!))
         }
 
     @Test
@@ -448,6 +746,59 @@ class IndexIntegrityTest {
         }
 
     @Test
+    fun reindexingLegacyFactTextReplacesItsEmbeddingWithoutDuplicatingTheGraph() =
+        withRag { config, embedding ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val graph = HippoRAG(rag).inspectGraph()
+            val directory = Path.of(config.saveDir, "test_test", "fact_embeddings").toString()
+            val legacy = EmbeddingStore(embedding, directory, "fact")
+            legacy.delete(legacy.getAllIds().toSet())
+            legacy.insertStrings(listOf("[alpha, connects, beta]"))
+            val reopened = HippoRag(config)
+            reopened.index(listOf(first))
+            assertEquals(setOf("('alpha', 'connects', 'beta')"), EmbeddingStore(embedding, directory, "fact").getAllTexts())
+            assertEquals(graph["edges"], HippoRAG(reopened).inspectGraph()["edges"])
+        }
+
+    @Test
+    fun mixedOpenIeRowsIndexOnlyCompleteFactsAndKeepPassagesWithoutFacts() =
+        withRag { config, embedding ->
+            val encoded = mutableListOf<String>()
+            every { embedding.batchEncode(any(), any(), any()) } answers {
+                val texts = firstArg<List<String>>()
+                encoded += texts
+                vectors(texts)
+            }
+            val llm = getLlm(config)
+            every { llm.infer(any()) } answers {
+                val prompt = firstArg<List<hipporag.utils.Message>>().last().content
+                when {
+                    "<named_entities>" !in prompt -> {
+                        LlmResult("""["Alpha","Beta","Unused"]""", emptyMap())
+                    }
+
+                    "Gamma" in prompt -> {
+                        LlmResult("[]", emptyMap())
+                    }
+
+                    else -> {
+                        LlmResult(
+                            """{"triples":[["Alpha","connects","Beta"],["bad",{}, "row"],["X","","Y","Z"],["!","r","X"]""",
+                            mapOf("finish_reason" to "length"),
+                        )
+                    }
+                }
+            }
+            val rag = HippoRag(config)
+            rag.index(listOf(first, second))
+            val nodes = HippoRAG(rag).inspectGraph()["nodes"] as List<*>
+            assertEquals(setOf("alpha", "beta", first, second), nodes.map { (it as Map<*, *>)["content"] }.toSet())
+            assertEquals(listOf("('alpha', 'connects', 'beta')"), encoded.filter { it.startsWith("(") })
+            assertEquals(0, rag.lastIndexingReport.failedChunkCount)
+        }
+
+    @Test
     fun rebuildsMissingPassageEdgesOnRetry() =
         withRag { config, _ ->
             HippoRag(config).index(listOf(first))
@@ -458,6 +809,55 @@ class IndexIntegrityTest {
             val rag = HippoRag(config)
             rag.index(listOf(first))
             assertTrue((HippoRAG(rag).inspectGraph()["edges"] as List<*>).isNotEmpty())
+        }
+
+    @Test
+    fun graphAndDprReadersPreserveRankedPassagesAndQuestion() =
+        withRag { config, _ ->
+            val prompts = mutableListOf<String>()
+            val llm = mockk<BaseLLM>()
+            every { llm.infer(any()) } answers {
+                prompts += firstArg<List<hipporag.utils.Message>>().last().content
+                LlmResult("Answer: ok", emptyMap())
+            }
+            every { getLlm(any()) } returns llm
+            val rag = HippoRag(config.copy(qaTopK = 2))
+            val docs = listOf(" Two\nBody 2 ", "One\nBody 1", "Unused")
+            val question = "Which passage mentions \${prompt_user}?"
+            val ranked = listOf(hipporag.utils.QuerySolution(question, docs))
+            rag.ragQaWithSolutions(ranked)
+            rag.ragQaDprWithSolutions(ranked)
+            val expected =
+                "Wikipedia Title:  Two\nBody 2 \n\nWikipedia Title: One\nBody 1\n\nQuestion: $question\nThought: "
+            assertEquals(listOf(expected, expected), prompts)
+        }
+
+    @Test
+    fun zeroQaPassagesInUnifiedFactoryRetainsRetrievalResults() =
+        withRag { config, _ ->
+            val handle =
+                shared.rag.unified.UnifiedRagFactory.create(
+                    shared.rag.unified.RagId.HIPPO_RAG,
+                    overrides = mapOf("saveDir" to config.saveDir, "qaTopK" to 0),
+                )
+            try {
+                handle.rag.upsert(first)
+                val query = UnifiedQuery(mode = UnifiedMode.DPR)
+                val response = handle.rag.query("query", query)
+                assertTrue(response.context.isEmpty())
+                assertTrue(response.references.isEmpty())
+                assertEquals("Alpha", response.answer)
+                assertEquals(
+                    first,
+                    handle.rag
+                        .query("query", query.copy(includeAnswer = false))
+                        .context
+                        .single()
+                        .text,
+                )
+            } finally {
+                handle.close()
+            }
         }
 
     @Test

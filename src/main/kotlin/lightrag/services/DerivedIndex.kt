@@ -8,15 +8,15 @@ import lightrag.operate.relationKey
 import lightrag.utils.computeMd5
 
 /** Captures derived records, including their existing embeddings, without writing to the stores. */
-internal class DerivedIndex private constructor(
-    private val nodes: Map<String, Map<String, String>>,
-    private val edges: Map<Pair<String, String>, Map<String, String>>,
-    private val chunks: Map<String, Map<String, Any>>,
-    private val entities: Map<String, Map<String, Any>>,
-    private val relations: Map<String, Map<String, Any>>,
-    private val chunkVectors: Map<String, Map<String, Any>>,
-    private val entityVectors: Map<String, Map<String, Any>>,
-    private val relationVectors: Map<String, Map<String, Any>>,
+internal class DerivedIndex(
+    val nodes: Map<String, Map<String, String>>,
+    val edges: Map<Pair<String, String>, Map<String, String>>,
+    val chunks: Map<String, Map<String, Any>>,
+    val entities: Map<String, Map<String, Any>>,
+    val relations: Map<String, Map<String, Any>>,
+    val chunkVectors: Map<String, Map<String, Any>>,
+    val entityVectors: Map<String, Map<String, Any>>,
+    val relationVectors: Map<String, Map<String, Any>>,
 ) {
     suspend fun restore(
         stores: StorageManager,

@@ -235,43 +235,17 @@ prompts:
       Answer (be specific and direct):
 
       '
-    ircot: 'You are an expert knowledge assistant using iterative retrieval with chain-of-thought
-      reasoning.
-
-
-      Current Question: {current_query}
-
-
-      Available Knowledge Context:
-
+    ircot: |-
+      You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
+      Current Question: {original_question}
+      Current Iteration Query: {current_iteration_query}
+      Knowledge Context:
       {context}
-
-
       Previous Thoughts: {previous_thoughts}
-
-
-      Step {step}: Please think step by step about what additional information you
-      need to answer the question completely and accurately.
-
-
       Instructions:
-
-      1. Analyze the current knowledge context and the question
-
-      2. Think about what information might be missing or unclear
-
-      3. If you have enough information to answer, in the end of your response, write
-      "So the answer is:" followed by your final answer
-
-      4. If you need more information, in the end of your response, write a specific
-      query begin with "The new query is:" to retrieve additional relevant information
-
-      5. Be specific and focused in your reasoning
-
-
+      1. If enough info answer with: So the answer is: <answer>
+      2. Else propose new query with: The new query is: <query>
       Your reasoning:
-
-      '
     novel: '你是小说知识助手，你的任务是根据提供的小说知识库回答问题。
 
       1. 如果知识库中的信息不足以回答问题，请根据你的推理和知识回答。

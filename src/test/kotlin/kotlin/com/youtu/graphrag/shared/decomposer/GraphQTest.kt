@@ -29,28 +29,39 @@ class GraphQTest {
     }
 
     @Test
-    fun `decompose splits conjunction question into multiple subquestions`() {
+    fun `failed decomposition preserves the entire question including named conjunctions`() {
+        val question = "Who wrote War and Peace and when was it published?"
         val config = ConfigManager("config/base_config.json")
-        val graphQ = GraphQ(datasetName = "demo", config = config, llmClient = emptyLlmClient())
+        val failing =
+            object : LlmClient {
+                override fun complete(prompt: String): String = error("offline")
+            }
+        for (client in listOf(emptyLlmClient(), failing)) {
+            val result = GraphQ("demo", config, client).decompose("  $question  ", "schemas/demo.json")
+            assertEquals(listOf(mapOf("sub-question" to question)), result["sub_questions"])
+        }
+    }
 
-        val result =
-            graphQ.decompose(
-                "Who leads Project Alpha and where is Project Alpha based?",
-                "schemas/demo.json",
-            )
-        val subQuestions =
-            (result["sub_questions"] as? List<*>)
-                ?: error("Expected 'sub_questions' list in decompose result")
-
-        assertEquals(2, subQuestions.size)
-        val first =
-            (subQuestions[0] as? Map<*, *>)
-                ?: error("Expected first sub-question map")
-        val second =
-            (subQuestions[1] as? Map<*, *>)
-                ?: error("Expected second sub-question map")
-        assertTrue((first["sub-question"] as String).endsWith("?"))
-        assertTrue((second["sub-question"] as String).endsWith("?"))
+    @Test
+    fun `question and schema placeholders are literal and malformed or duplicate subqueries are skipped`() {
+        val config = ConfigManager("config/base_config.json")
+        config.overrideConfig(mapOf("prompts" to mapOf("decomposition" to mapOf("general" to "{{example}} {ontology} {question}"))))
+        val schema = Files.createTempFile("query-schema", ".json")
+        schema.writeText("""{"Nodes":["{question}"]}""")
+        val client =
+            object : LlmClient {
+                override fun complete(prompt: String): String {
+                    assertEquals("""{example} {"Nodes":["{question}"]} 文中の{ontology}とPERSON#1は？""", prompt)
+                    return """
+                        {"sub_questions":[{"sub-question":["invalid"]}," 問い ","問い"],
+                         "involved_types":{"nodes":["person","person",42]}}
+                        """.trimIndent()
+                }
+            }
+        val result = GraphQ("demo", config, client).decompose("文中の{ontology}とPERSON#1は？", schema.pathString)
+        assertEquals(listOf(mapOf("sub-question" to "問い")), result["sub_questions"])
+        assertEquals(listOf("person"), (result["involved_types"] as Map<*, *>)["nodes"])
+        kotlin.test.assertFailsWith<IllegalArgumentException> { GraphQ("demo", config, client).decompose("  ", schema.pathString) }
     }
 
     @Test

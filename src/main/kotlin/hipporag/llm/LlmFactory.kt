@@ -2,8 +2,8 @@ package hipporag.llm
 
 import dev.langchain4j.model.googleai.GoogleAiGeminiChatModel
 import dev.langchain4j.model.ollama.OllamaChatModel
-import dev.langchain4j.model.openai.OpenAiChatRequestParameters
 import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatModel
+import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatRequestParameters
 import hipporag.config.BaseConfig
 import io.github.oshai.kotlinlogging.KotlinLogging
 import shared.llm.supportsTemperature
@@ -109,7 +109,7 @@ private fun buildOpenAiChatModel(
     includeTemperature: Boolean,
 ): OpenAiOfficialChatModel {
     val requestParametersBuilder =
-        OpenAiChatRequestParameters
+        OpenAiOfficialChatRequestParameters
             .builder()
             .modelName(globalConfig.llmName)
             .also { builder ->

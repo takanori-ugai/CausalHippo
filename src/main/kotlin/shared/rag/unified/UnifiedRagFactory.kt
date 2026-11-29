@@ -8,6 +8,7 @@ import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import hipporag.HippoRAG
 import hipporag.config.BaseConfig
+import kotlinx.coroutines.runBlocking
 import lightrag.core.LightRAG
 import lightrag.core.Neo4jConfig
 import lightrag.di.createLightRagRuntime
@@ -239,6 +240,7 @@ object UnifiedRagFactory {
                     appConfigTransform = appTransform,
                 )
             }
+        runBlocking { runtime.storageManager.initialize() }
         val rag =
             LightRAG(
                 ingestionService = runtime.ingestionService,
@@ -393,7 +395,7 @@ object UnifiedRagFactory {
             overrides.string("openAiApiKey")?.let { openAiApiKey = it }
             overrides.string("rerankDspyFilePath")?.let { rerankDspyFilePath = it }
             overrides.int("retrievalTopK")?.let { retrievalTopK = it.coerceAtLeast(1) }
-            overrides.int("qaTopK")?.let { qaTopK = it.coerceAtLeast(1) }
+            overrides.int("qaTopK")?.let { qaTopK = it.coerceAtLeast(0) }
         }
     }
 
@@ -510,6 +512,8 @@ object UnifiedRagFactory {
     private fun buildLightRagAddonExtras(overrides: Map<String, Any?>): Map<String, Any> {
         val config = overrides.anyMap("persistenceConfig")
         val extras = mutableMapOf<String, Any>()
+        overrides["rerank_model_func"]?.let { extras["rerank_model_func"] = it }
+        overrides["min_rerank_score"]?.let { extras["min_rerank_score"] = it }
         val mongoUri = overrides.string("mongoUri") ?: config.string("connectionString") ?: config.string("uri")
         val mongoDatabase = overrides.string("mongoDatabase") ?: config.string("database")
         if (!mongoUri.isNullOrBlank()) extras["mongo_uri"] = mongoUri

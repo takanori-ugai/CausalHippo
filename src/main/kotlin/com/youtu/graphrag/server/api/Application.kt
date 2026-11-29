@@ -6,6 +6,7 @@ import com.youtu.graphrag.server.api.contracts.GraphConstructionRequest
 import com.youtu.graphrag.server.api.contracts.GraphConstructionResponse
 import com.youtu.graphrag.server.api.contracts.QuestionRequest
 import com.youtu.graphrag.shared.config.ConfigManager
+import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
@@ -61,7 +62,7 @@ fun Application.youtuGraphRagModule() {
 
     val runtimeConfig = ConfigManager("config/base_config.json")
     val graphConstructionService = GraphConstructionService(config = runtimeConfig)
-    val questionAnsweringService = QuestionAnsweringService(config = runtimeConfig)
+    val questionAnsweringService = QuestionAnsweringService(config = runtimeConfig, ircotPromptSource = IrcotPromptSource.BACKEND)
 
     val datasetFileService = DatasetFileService()
     datasetFileService.ensureStartupDirectories()
@@ -350,6 +351,11 @@ fun Application.youtuGraphRagModule() {
             val clientId = call.request.queryParameters["client_id"]
             if (clientId.isNullOrBlank() || clientId == "default") {
                 call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Missing or invalid client_id query parameter"))
+                return@post
+            }
+
+            if (request.question.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Question must not be blank"))
                 return@post
             }
 

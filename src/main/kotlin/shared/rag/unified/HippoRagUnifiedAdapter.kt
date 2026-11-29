@@ -86,8 +86,20 @@ class HippoRagUnifiedAdapter(
         val selectedDocs = if (query.includeAnswer) answerContext ?: docs else docs
         return UnifiedResponse(
             answer = answer?.takeIf { query.includeAnswer && it.isNotBlank() },
-            context = if (query.includeContext) textContextItems(selectedDocs) else emptyList(),
-            references = if (query.includeReferences) textReferences(selectedDocs) else emptyList(),
+            context =
+                if (query.includeContext) {
+                    selectedDocs.mapIndexed { rank, text ->
+                        ContextItem(id = rank.toString(), text = text, score = docScores?.getOrNull(rank))
+                    }
+                } else {
+                    emptyList()
+                },
+            references =
+                if (query.includeReferences) {
+                    selectedDocs.mapIndexed { rank, text -> ReferenceItem(id = rank.toString(), snippet = text) }
+                } else {
+                    emptyList()
+                },
             metadata =
                 buildMetadata(
                     ragId = RagId.HIPPO_RAG,

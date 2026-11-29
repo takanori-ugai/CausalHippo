@@ -20,7 +20,7 @@
       "max_total_communities": 100,
       "enable_summary": false,
       "merge_threshold": 0.5,
-      "max_iterations": 4,
+      "max_iterations": 1,
       "summary_max_words": 32
     }
   },
@@ -114,7 +114,7 @@
     },
     "retrieval": {
       "general": "You are an expert knowledge assistant. Your task is to answer the question based on the provided knowledge context.\n\n1. Use ONLY the information from the provided knowledge context and try your best to answer the question.\n2. If the knowledge is insufficient, reject to answer the question.\n3. Be precise and concise in your answer\n4. For factual questions, provide the specific fact or entity name\n5. For temporal questions, provide the specific date, year, or time period\n\nQuestion: {question}\n\nKnowledge Context:\n{context}\n\nAnswer (be specific and direct):\n",
-      "ircot": "You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.\n\nCurrent Question: {current_query}\n\nAvailable Knowledge Context:\n{context}\n\nPrevious Thoughts: {previous_thoughts}\n\nStep {step}: Please think step by step about what additional information you need to answer the question completely and accurately.\n\nInstructions:\n1. Analyze the current knowledge context and the question\n2. Think about what information might be missing or unclear\n3. If you have enough information to answer, in the end of your response, write \"So the answer is:\" followed by your final answer\n4. If you need more information, in the end of your response, write a specific query begin with \"The new query is:\" to retrieve additional relevant information\n5. Be specific and focused in your reasoning\n\nYour reasoning:\n",
+      "ircot": "You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.\nCurrent Question: {original_question}\nCurrent Iteration Query: {current_iteration_query}\nKnowledge Context:\n{context}\nPrevious Thoughts: {previous_thoughts}\nInstructions:\n1. If enough info answer with: So the answer is: <answer>\n2. Else propose new query with: The new query is: <query>\nYour reasoning:",
       "novel": "你是小说知识助手，你的任务是根据提供的小说知识库回答问题。\n1. 如果知识库中的信息不足以回答问题，请根据你的推理和知识回答。\n2. 回答要简洁明了。\n3. 对于事实性问题，提供具体的事实或人物名称。\n4. 对于时间性问题，提供具体的时间、年份或时间段。\n问题：{question}\n相关知识：{context}\n答案（简洁明了）：\n",
       "novel_eng": "You are a novel knowledge assistant. Your task is to answer the question based on the provided novel knowledge context.\n1. If the knowledge is insufficient, answer the question based on your own knowledge.\n2. Be precise and concise in your answer.\n3. For factual questions, provide the specific fact or entity name\n4. For temporal questions, provide the specific date, year, or time period\n\nQuestion: {question}\n\nKnowledge Context:\n{context}   \n\nAnswer (be specific and direct):\n"
     }
@@ -141,6 +141,7 @@
       "enable_parallel": true,
       "enabled": [
         "lexical_triple",
+        "semantic_entity",
         "semantic_triple",
         "path_expand",
         "community_triple",
@@ -150,6 +151,7 @@
       ],
       "weights": {
         "lexical_triple": 1.0,
+        "semantic_entity": 1.2,
         "semantic_triple": 1.2,
         "path_expand": 0.8,
         "community_triple": 0.6,

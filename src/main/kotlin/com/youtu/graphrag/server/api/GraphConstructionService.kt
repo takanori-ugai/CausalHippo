@@ -11,6 +11,7 @@ import kotlinx.serialization.json.jsonObject
 import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.io.path.deleteIfExists
@@ -50,25 +51,31 @@ class GraphConstructionService(
         return datasetName
     }
 
-    fun constructGraph(datasetName: String): GraphConstructionResult {
+    fun constructGraph(
+        datasetName: String,
+        uploadedCorpus: ByteArray? = null,
+    ): GraphConstructionResult {
         val safeDatasetName = requireSafeDatasetName(datasetName)
-        clearCacheFiles(safeDatasetName)
 
         val corpusPath =
-            resolveCorpusPathWithDemoFallback(safeDatasetName)
-                ?: throw DatasetNotFoundException("Dataset not found")
+            if (uploadedCorpus != null) {
+                rootDir.resolve("data/uploaded/$safeDatasetName/corpus.json")
+            } else {
+                resolveCorpusPathWithDemoFallback(safeDatasetName) ?: throw DatasetNotFoundException("Dataset not found")
+            }
         val schemaPath = resolveSchemaPath(safeDatasetName)
 
         val builder =
             KTBuilder(
                 datasetName = safeDatasetName,
-                schemaPath = schemaPath.toString(),
+                schemaPath = schemaPath.toAbsolutePath().toString(),
                 mode = config.construction.mode,
                 config = config,
                 rootDir = rootDir,
             )
 
-        builder.buildKnowledgeGraph(corpusPath.toString())
+        builder.buildKnowledgeGraph(corpusPath.toAbsolutePath().toString(), uploadedCorpus)
+        DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
         val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
 
         return GraphConstructionResult(
@@ -84,19 +91,19 @@ class GraphConstructionService(
             resolveCorpusPathForReconstruct(safeDatasetName)
                 ?: throw DatasetNotFoundException("Dataset not found")
 
-        clearCacheFiles(safeDatasetName)
         val schemaPath = resolveSchemaPath(safeDatasetName)
 
         val builder =
             KTBuilder(
                 datasetName = safeDatasetName,
-                schemaPath = schemaPath.toString(),
+                schemaPath = schemaPath.toAbsolutePath().toString(),
                 mode = config.construction.mode,
                 config = config,
                 rootDir = rootDir,
             )
 
-        builder.buildKnowledgeGraph(corpusPath.toString())
+        builder.buildKnowledgeGraph(corpusPath.toAbsolutePath().toString())
+        DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
         val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
 
         return GraphConstructionResult(
@@ -127,13 +134,10 @@ class GraphConstructionService(
 
     fun clearCacheFiles(datasetName: String) {
         val safeDatasetName = requireSafeDatasetName(datasetName)
-        deleteRecursivelyIfExists(cacheDir.resolve(safeDatasetName))
-        deleteRecursivelyIfExists(chunksDir.resolve("$safeDatasetName.txt"))
-        deleteRecursivelyIfExists(graphsDir.resolve("${safeDatasetName}_new.json"))
-
-        deleteDatasetPrefixEntries(logsDir, safeDatasetName)
-        deleteDatasetPrefixEntries(chunksDir, safeDatasetName)
-        deleteDatasetPrefixEntries(graphsDir, safeDatasetName)
+        val graph = graphsDir.resolve("${safeDatasetName}_new.json")
+        val chunks = chunksDir.resolve("$safeDatasetName.txt")
+        DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
+        DatasetArtifacts.publishFiles(graph, mapOf(chunks to null, graph to null))
     }
 
     private fun resolveCorpusPathWithDemoFallback(datasetName: String): Path? {
@@ -160,14 +164,17 @@ class GraphConstructionService(
         return if (uploadedCorpus.exists()) uploadedCorpus else null
     }
 
-    private fun resolveSchemaPath(datasetName: String): Path {
-        val datasetSchema = schemasDir.resolve("$datasetName.json")
-        if (datasetName != "demo" && datasetSchema.exists()) {
-            return datasetSchema
-        }
+    private fun resolveSchemaPath(datasetName: String): Path =
+        synchronized(schemaSeedLock) {
+            val datasetSchema = schemasDir.resolve("$datasetName.json")
+            if (datasetSchema.exists()) return@synchronized datasetSchema
 
-        return ensureDemoSchemaExists()
-    }
+            val configured = config.configuredSchema(datasetName, rootDir)
+            if (configured != null && configured.normalize() != schemasDir.resolve("demo.json").normalize()) return@synchronized configured
+            val seed = ensureDemoSchemaExists()
+            if (datasetName == "demo" || config.construction.mode != "agent") return@synchronized seed
+            Files.copy(seed, datasetSchema)
+        }
 
     private fun ensureDemoSchemaExists(): Path {
         val demoSchemaPath = schemasDir.resolve("demo.json")
@@ -255,36 +262,6 @@ class GraphConstructionService(
         )
     }
 
-    private fun deleteDatasetPrefixEntries(
-        directory: Path,
-        datasetName: String,
-    ) {
-        if (!directory.exists() || !directory.isDirectory()) {
-            return
-        }
-
-        val prefix = "${datasetName}_"
-        directory.listDirectoryEntries().forEach { entry ->
-            if (entry.name.startsWith(prefix)) {
-                deleteRecursivelyIfExists(entry)
-            }
-        }
-    }
-
-    private fun deleteRecursivelyIfExists(path: Path) {
-        if (!path.exists()) {
-            return
-        }
-
-        if (path.isDirectory()) {
-            path.listDirectoryEntries().forEach { child ->
-                deleteRecursivelyIfExists(child)
-            }
-        }
-
-        path.deleteIfExists()
-    }
-
     private fun resolveConfiguredPath(configuredPath: String): Path {
         val raw = Path.of(configuredPath)
         return if (raw.isAbsolute) raw else rootDir.resolve(raw)
@@ -294,6 +271,7 @@ class GraphConstructionService(
         json.parseToJsonElement(mapper.writeValueAsString(DEFAULT_GRAPH_VISUALIZATION)).jsonObject
 
     companion object {
+        private val schemaSeedLock = Any()
         private val DEMO_SCHEMA: Map<String, Any> =
             mapOf(
                 "Nodes" to
