@@ -217,6 +217,7 @@ class CausalHippoRAG(
                     "source" to edge.from,
                     "target" to edge.to,
                     "weight" to edge.weight,
+                    "relations" to pipeline.graphBuilder.edgeRelations(edge.from, edge.to).toList(),
                 )
             }
         return mapOf(

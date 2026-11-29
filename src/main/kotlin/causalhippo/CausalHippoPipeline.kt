@@ -9,8 +9,10 @@ import causalrag.retriever.Bm25Retriever
 import causalrag.retriever.HippoRagSemanticMode
 import causalrag.retriever.HippoRagSemanticRetrieverAdapter
 import causalrag.retriever.HybridRetriever
+import causalrag.utils.EmbeddingModel
 import hipporag.HippoRag
 import hipporag.config.BaseConfig
+import hipporag.embeddingmodel.getEmbeddingModel
 import kotlinx.serialization.json.Json
 import shared.chunking.DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE
 import shared.chunking.DEFAULT_INGEST_CHUNK_TOKEN_SIZE
@@ -82,15 +84,27 @@ class CausalHippoPipeline(
         val hybrid: HybridRetriever,
     )
 
+    private val causalEncoder by lazy {
+        val config = liveFiles.config
+        val model = getEmbeddingModel().create(config, config.embeddingModelName)
+        object : EmbeddingModel {
+            override fun encode(text: String): DoubleArray = model.batchEncode(listOf(text), norm = true).single()
+        }
+    }
+
     private fun createGraph(): CausalGraphBuilder =
         CausalGraphBuilder(
             modelName = effectiveEmbeddingModel,
-            embeddingApiKey = effectiveEmbeddingApiKey,
-            extractorMethod = "hybrid",
+            embeddingModel = causalEncoder,
+            extractorMethod = "llm",
             llmInterface = llm,
             ingestChunkTokenSize = effectiveIngestChunkTokenSize,
             ingestChunkOverlapTokenSize = effectiveIngestChunkOverlapTokenSize,
-        )
+        ).apply {
+            extractionTemperature = 0.0
+            val config = liveFiles.config
+            embeddingSpace = listOf(config.embeddingProvider, config.embeddingModelName, config.ollamaEmbeddingModelName).joinToString("|")
+        }
 
     private fun readGraph(path: Path?): CausalGraphBuilder =
         createGraph().also { builder ->

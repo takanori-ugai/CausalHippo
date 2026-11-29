@@ -11,8 +11,10 @@ import hipporag.config.BaseConfig
 import hipporag.embeddingmodel.BaseEmbeddingModel
 import hipporag.embeddingmodel.EmbeddingModelFactory
 import hipporag.embeddingmodel.getEmbeddingModel
+import hipporag.graph.SimpleGraph
 import hipporag.llm.getLlm
 import hipporag.utils.LlmResult
+import hipporag.utils.computeMdHashId
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkConstructor
@@ -84,6 +86,51 @@ class HybridIntegrityTest {
         )
         assertTrue(retriever.retrievePaths("query", maxPaths = 0).isEmpty())
     }
+
+    @Test
+    fun causalIndexUsesOnlyDirectedOpenIeEvidenceAndRetainsPredicatesOnRestart() =
+        fixture { config, hippo, _ ->
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            val short = "A阻害B"
+            every { anyConstructed<LLMInterface>().generate(match { short in it }, 0.0, any(), any(), true, true) } returns
+                """[{"cause":"A","relation":"inhibits","effect":"B","confidence":0.93}]"""
+            pipeline.index(listOf(first, short))
+            val reopened = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            val graph = reopened.graphBuilder
+            assertEquals(1, graph.getGraph().numberOfEdges())
+            assertEquals(0.93, graph.getGraph().edgeWeight("A", "B"))
+            assertEquals(setOf("inhibits"), graph.edgeRelations("A", "B"))
+            assertEquals(32, graph.getEmbedding("A")?.size)
+            assertEquals(setOf(first, short), reopened.hippoRag.indexedPassages().toSet())
+        }
+
+    @Test
+    fun semanticFactsLinkPassagesAndEntitiesWithoutBecomingCausalEdges() =
+        fixture { config, hippo, _ ->
+            every { getLlm(any()) } returns
+                mockk {
+                    every { infer(any()) } returns
+                        LlmResult("""{"named_entities":["Paris","France"],"triples":[["Paris","capital of","France"]]}""", emptyMap())
+                }
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            val passage = "Paris is the capital of France."
+            pipeline.index(listOf(passage))
+
+            val workingDir = HybridIndexFiles(pipeline.hippoRag.globalConfig).workingDir
+            val semanticEdges = SimpleGraph.load(workingDir.resolve("graph.json").toFile()).edgeKeys()
+            val paris = computeMdHashId("paris", prefix = "entity-")
+            val france = computeMdHashId("france", prefix = "entity-")
+            val chunk = computeMdHashId(passage, prefix = "chunk-")
+            assertTrue(paris to france in semanticEdges || france to paris in semanticEdges)
+            assertTrue(chunk to paris in semanticEdges || paris to chunk in semanticEdges)
+            assertTrue(
+                pipeline.graphBuilder
+                    .getGraph()
+                    .edges()
+                    .isEmpty(),
+            )
+            assertEquals(passage, pipeline.bm25Retriever.retrieve("Paris", 1).single()["passage"])
+        }
 
     @Test
     fun indexesOneCorpusAcrossIncrementalWritesAndReplacement() =
@@ -294,8 +341,13 @@ class HybridIntegrityTest {
         fixture { config, hippo, _ ->
             val prompts = mutableListOf<String>()
             every { anyConstructed<LLMInterface>().generate(any(), any(), any(), any(), any(), any()) } answers {
-                prompts.add(firstArg())
-                "[]"
+                val prompt = firstArg<String>()
+                prompts.add(prompt)
+                when {
+                    "TEXT:\n$first" in prompt -> """[{"cause":"rainfall","relation":"causes","effect":"river flooding"}]"""
+                    "TEXT:\n$second" in prompt -> """[{"cause":"river flooding","relation":"causes","effect":"soil erosion"}]"""
+                    else -> "[]"
+                }
             }
             val rag = CausalHippoRAG(configPath = config, hippoConfig = hippo)
             rag.upsert(listOf(first, second, third))
@@ -339,9 +391,10 @@ class HybridIntegrityTest {
             val config = root.resolve("config.json")
             Files.writeString(config, """{"modelName":"test","embeddingModel":"test","llmApiKey":"","embeddingApiKey":""}""")
             every { anyConstructed<LLMInterface>().generate(any(), any(), any(), any(), any(), any()) } returns "[]"
+            val hash = causalrag.utils.SimpleHashEmbedding(32)
             val encoder = mockk<BaseEmbeddingModel>()
             every { encoder.batchEncode(any(), any(), any()) } answers {
-                Array(firstArg<List<String>>().size) { doubleArrayOf(1.0, 0.0) }
+                firstArg<List<String>>().map(hash::encode).toTypedArray()
             }
             every { getEmbeddingModel() } returns mockk { every { create(any(), any()) } returns encoder }
             every { getLlm(any()) } returns
