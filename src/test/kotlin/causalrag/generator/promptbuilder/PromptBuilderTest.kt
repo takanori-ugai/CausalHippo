@@ -74,6 +74,63 @@ class PromptBuilderTest {
     }
 
     @Test
+    fun conceptsAloneDoNotAssertOrSummarizeAnEdge() {
+        val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+        val prompt = buildPrompt(query, passages, causalNodes = listOf("rain", "heat"), llmInterface = llm)
+        assertContains(prompt, "Causal concepts: rain, heat")
+        assertTrue("rain → heat" !in prompt)
+        io.mockk.verify(exactly = 0) { llm.generate(any(), any(), any(), any(), any(), any()) }
+    }
+
+    @Test
+    fun overviewAndExplanationsCoverEverySelectedPath() {
+        val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+        val paths = (1..6).map { listOf("rain $it", "flood $it") }
+        io.mockk.every { llm.generate(any(), any(), any(), any(), any(), any()) } returns "Overview."
+        val result = PromptBuilder(llmInterface = llm).buildBudgetedPrompt(query, passages, paths, 2_000, summarize = true)
+        assertContains(result.text, "Rain 6 leads to flood 6.")
+        io.mockk.verify(exactly = 1) {
+            llm.generate(match { it.contains(query) && it.contains("rain 6 -> flood 6") }, 0.3, 150, false, false, false)
+        }
+    }
+
+    @Test
+    fun lowerRankedPassagesCannotCrowdOutTheFirstFittingCausalPath() {
+        val builder = PromptBuilder()
+        val budget = countTokensWithJTokKit(builder.buildPrompt(query, passages.take(1), causalPaths))
+        val first = passages.first()
+        val extras = (1..10).map { "evidence $it" }
+        val result = builder.buildBudgetedPrompt(query, listOf(first) + extras, causalPaths, budget, summarize = false)
+        assertEquals(listOf(first), result.passages)
+        assertEquals(causalPaths, result.paths)
+        assertEquals(budget, countTokensWithJTokKit(result.text))
+    }
+
+    @Test
+    fun textTemplatesPreservePassageTextPathsAndTheirCorrespondingSummaries() {
+        val directory =
+            java.nio.file.Files
+                .createTempDirectory("causal-text-templates")
+        try {
+            val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+            io.mockk.every { llm.generate(any(), any(), any(), any(), any(), any()) } returns "Overview."
+            val builder = PromptBuilder(llmInterface = llm, templatesDir = directory.toString())
+            val result =
+                builder.buildPrompt(
+                    query,
+                    listOf("literal {{ query }}", "source two"),
+                    listOf(listOf("rain", "flood"), listOf("heat", "drought")),
+                )
+            assertContains(result, "[1] literal {{ query }}")
+            assertContains(result, "[2] source two")
+            assertContains(result, "[2] heat → drought")
+            assertContains(result, "In other words: Heat leads to drought.")
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun summaryRequestsStayWithinBudget() {
         val directory =
             java.nio.file.Files

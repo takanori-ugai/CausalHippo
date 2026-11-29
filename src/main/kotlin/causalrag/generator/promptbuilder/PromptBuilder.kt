@@ -36,14 +36,14 @@ class PromptBuilder(
         causalNodes: List<String>? = null,
         causalGraphSummary: String? = null,
     ): String {
-        val normalizedPaths = causalPaths ?: causalNodes?.let { listOf(it) }
         val pathSummaries =
-            if (!normalizedPaths.isNullOrEmpty() && llmInterface != null) {
-                generateCausalSummaries(normalizedPaths, query)
+            if (!causalPaths.isNullOrEmpty() && llmInterface != null) {
+                generateCausalSummaries(causalPaths, query)
             } else {
                 null
             }
-        return renderPrompt(query, passages, normalizedPaths, causalNodes, causalGraphSummary, pathSummaries)
+        val prompt = renderPrompt(query, passages, causalPaths, causalGraphSummary, pathSummaries)
+        return if (causalNodes.isNullOrEmpty()) prompt else "Causal concepts: ${causalNodes.joinToString(", ")}\n\n$prompt"
     }
 
     internal data class BudgetedPrompt(
@@ -63,25 +63,32 @@ class PromptBuilder(
             selectedPassages: List<String>,
             selectedPaths: List<List<String>>,
             summaries: List<String>? = null,
-        ): String = renderPrompt(query, selectedPassages, selectedPaths, null, null, summaries)
+        ): String = renderPrompt(query, selectedPassages, selectedPaths, null, summaries)
 
         val selectedPassages = mutableListOf<String>()
         val selectedPaths = mutableListOf<List<String>>()
         var prompt = render(selectedPassages, selectedPaths)
         require(countTokensWithJTokKit(prompt) <= budget) { "Question and prompt template exceed the CausalRAG prompt token budget" }
 
-        for (passage in passages) {
-            val candidate = render(selectedPassages + passage, selectedPaths)
-            if (countTokensWithJTokKit(candidate) <= budget) {
-                selectedPassages.add(passage)
-                prompt = candidate
+        // Give both evidence sources a turn before lower-ranked items exhaust the budget.
+        val remainingPassages = passages.iterator()
+        val remainingPaths = paths.iterator()
+        while (remainingPassages.hasNext() || remainingPaths.hasNext()) {
+            for (passage in remainingPassages) {
+                val candidate = render(selectedPassages + passage, selectedPaths)
+                if (countTokensWithJTokKit(candidate) <= budget) {
+                    selectedPassages.add(passage)
+                    prompt = candidate
+                    break
+                }
             }
-        }
-        for (path in paths) {
-            val candidate = render(selectedPassages, selectedPaths + listOf(path))
-            if (countTokensWithJTokKit(candidate) <= budget) {
-                selectedPaths.add(path)
-                prompt = candidate
+            for (path in remainingPaths) {
+                val candidate = render(selectedPassages, selectedPaths + listOf(path))
+                if (countTokensWithJTokKit(candidate) <= budget) {
+                    selectedPaths.add(path)
+                    prompt = candidate
+                    break
+                }
             }
         }
 
@@ -96,8 +103,7 @@ class PromptBuilder(
     private fun renderPrompt(
         query: String,
         passages: List<String>,
-        normalizedPaths: List<List<String>>?,
-        causalNodes: List<String>?,
+        causalPaths: List<List<String>>?,
         causalGraphSummary: String?,
         pathSummaries: List<String>?,
     ): String {
@@ -107,7 +113,7 @@ class PromptBuilder(
                 JtePromptRenderer.Model(
                     query = query,
                     passages = passages,
-                    causalPaths = normalizedPaths,
+                    causalPaths = causalPaths,
                     causalGraphSummary = causalGraphSummary,
                     pathSummaries = pathSummaries,
                 ),
@@ -123,17 +129,17 @@ class PromptBuilder(
                 TemplateRenderer.Context(
                     query = query,
                     passages = passages,
-                    causalPaths = normalizedPaths,
+                    causalPaths = causalPaths,
                     causalGraphSummary = causalGraphSummary,
                     pathSummaries = pathSummaries,
                 ),
             )
         }
         return when (templateStyle) {
-            "basic" -> buildBasicPrompt(query, passages, normalizedPaths, causalNodes, pathSummaries)
-            "structured" -> buildStructuredPrompt(query, passages, normalizedPaths, causalNodes, causalGraphSummary, pathSummaries)
-            "chain_of_thought" -> buildCotPrompt(query, passages, normalizedPaths, causalNodes, causalGraphSummary, pathSummaries)
-            else -> buildDetailedPrompt(query, passages, normalizedPaths, causalNodes, causalGraphSummary, pathSummaries)
+            "basic" -> buildBasicPrompt(query, passages, causalPaths, pathSummaries)
+            "structured" -> buildStructuredPrompt(query, passages, causalPaths, causalGraphSummary, pathSummaries)
+            "chain_of_thought" -> buildCotPrompt(query, passages, causalPaths, causalGraphSummary, pathSummaries)
+            else -> buildDetailedPrompt(query, passages, causalPaths, causalGraphSummary, pathSummaries)
         }
     }
 
@@ -143,10 +149,8 @@ class PromptBuilder(
         budget: Int = Int.MAX_VALUE,
     ): List<String> {
         if (llmInterface == null) return emptyList()
-        val maxPathsToSummarize = 5
         return try {
-            val selectedPaths = causalPaths.take(maxPathsToSummarize)
-            val allPathsText = selectedPaths.joinToString("\n") { it.joinToString(" -> ") }
+            val allPathsText = causalPaths.joinToString("\n") { it.joinToString(" -> ") }
             val overviewPrompt = """Summarize the following causal relationships as they relate to: "$query"
 
 Causal paths:
@@ -154,10 +158,10 @@ $allPathsText
 
 Provide a concise summary (1-2 sentences) that captures the key causal mechanisms:"""
             if (countTokensWithJTokKit(overviewPrompt) > budget) return emptyList()
-            val overview = llmInterface.generate(overviewPrompt, temperature = 1.0, maxTokens = 150)
+            val overview = llmInterface.generate(overviewPrompt, temperature = 0.3, maxTokens = 150)
             val summaries = mutableListOf<String>()
             summaries.add(overview.trim())
-            for (path in selectedPaths) {
+            for (path in causalPaths) {
                 val pathText = path.joinToString(" -> ")
                 if (path.size <= 3) {
                     summaries.add(rewriteAsNaturalLanguage(pathText))
@@ -188,14 +192,10 @@ Write a concise explanation using simple natural language that maintains all the
         query: String,
         passages: List<String>,
         causalPaths: List<List<String>>?,
-        causalNodes: List<String>?,
         pathSummaries: List<String>?,
     ): String {
         val builder = StringBuilder()
         builder.append("Answer the following question using the provided context.\n\n")
-        if (!causalNodes.isNullOrEmpty()) {
-            builder.append("Causal concepts: ").append(causalNodes.joinToString(", ")).append("\n\n")
-        }
         if (!causalPaths.isNullOrEmpty()) {
             builder.append("Causal relationships:\n")
             if (!pathSummaries.isNullOrEmpty()) {
@@ -242,7 +242,6 @@ Write a concise explanation using simple natural language that maintains all the
         query: String,
         passages: List<String>,
         causalPaths: List<List<String>>?,
-        causalNodes: List<String>?,
         causalGraphSummary: String?,
         pathSummaries: List<String>?,
     ): String {
@@ -257,9 +256,6 @@ Write a concise explanation using simple natural language that maintains all the
             |Ensure your answer reflects the causal mechanisms described in the context.
             """.trimMargin(),
         )
-        if (!causalNodes.isNullOrEmpty()) {
-            builder.append("\nCausal concepts: ").append(causalNodes.joinToString(", ")).append("\n")
-        }
         if (!causalPaths.isNullOrEmpty()) {
             if (!pathSummaries.isNullOrEmpty()) {
                 builder.append("\nCausal overview: ").append(pathSummaries[0]).append("\n")
@@ -307,7 +303,6 @@ Write a concise explanation using simple natural language that maintains all the
         query: String,
         passages: List<String>,
         causalPaths: List<List<String>>?,
-        causalNodes: List<String>?,
         causalGraphSummary: String?,
         pathSummaries: List<String>?,
     ): String {
@@ -323,9 +318,6 @@ Write a concise explanation using simple natural language that maintains all the
             |Use the provided context passages and causal relationship information.
             """.trimMargin(),
         )
-        if (!causalNodes.isNullOrEmpty()) {
-            builder.append("\nCausal concepts: ").append(causalNodes.joinToString(", ")).append("\n")
-        }
         if (!causalPaths.isNullOrEmpty()) {
             if (!pathSummaries.isNullOrEmpty()) {
                 builder.append("\nSUMMARY OF CAUSAL MECHANISMS: ").append(pathSummaries[0]).append("\n")
@@ -373,7 +365,6 @@ Write a concise explanation using simple natural language that maintains all the
         query: String,
         passages: List<String>,
         causalPaths: List<List<String>>?,
-        causalNodes: List<String>?,
         causalGraphSummary: String?,
         pathSummaries: List<String>?,
     ): String {
@@ -394,9 +385,6 @@ Write a concise explanation using simple natural language that maintains all the
             |Reference only information from the provided context and causal relationships.
             """.trimMargin(),
         )
-        if (!causalNodes.isNullOrEmpty()) {
-            builder.append("\nCausal concepts: ").append(causalNodes.joinToString(", ")).append("\n")
-        }
         if (!causalPaths.isNullOrEmpty()) {
             if (!pathSummaries.isNullOrEmpty()) {
                 builder.append("\nKEY INSIGHT ABOUT THESE CAUSAL MECHANISMS: ").append(pathSummaries[0]).append("\n")
