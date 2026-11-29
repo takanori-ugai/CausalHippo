@@ -8,6 +8,7 @@ import com.youtu.graphrag.shared.retriever.nlp.QueryNlp
 import com.youtu.graphrag.shared.retriever.nlp.QueryNlpFactory
 import com.youtu.graphrag.shared.retriever.nlp.analyzeQuestion
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -22,6 +23,7 @@ import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.io.path.readLines
@@ -46,6 +48,12 @@ private data class TripleRecord(
 
     val serialized: String
         get() = "[\"${escape(source)}\", \"${escape(relation)}\", \"${escape(target)}\"]"
+
+    val relevanceText: String
+        get() =
+            listOf(source, sourceProperties["description"].orEmpty(), relation, target, targetProperties["description"].orEmpty())
+                .filter { it.isNotBlank() }
+                .joinToString(" ")
 
     val contextFormat: String
         get() = "(${source}${formatProps(sourceProperties)}, $relation, ${target}${formatProps(targetProperties)})"
@@ -110,12 +118,6 @@ private data class StrategyScore<T>(
     val scores: Map<T, Double>,
 )
 
-private data class FusedScore(
-    val score: Double,
-    val strategies: Set<String>,
-    val dominantStrategy: String,
-)
-
 private data class EmbeddingCacheFile(
     val modelTag: String,
     val dimensions: Int,
@@ -143,7 +145,10 @@ class KTRetriever private constructor(
     private val chunkById: Map<String, String>,
     private val vectorStrategyTag: String,
     private val queryNlp: QueryNlp,
+    private val embedder: TextEmbedder,
+    private val chunkVectors: Map<RetrievalChunk, FloatArray>,
 ) {
+    private val relevanceVectors = ConcurrentHashMap<String, FloatArray>()
     private val logger = KotlinLogging.logger {}
     private val mapper = jacksonObjectMapper()
 
@@ -151,6 +156,7 @@ class KTRetriever private constructor(
         private val logger = KotlinLogging.logger {}
         private val mapper = jacksonObjectMapper()
         private val EXCLUDED_OUTPUT_RELATIONS = setOf("represented_by", "kw_filter_by")
+        private val BONUS_RELATIONS = setOf("is", "was", "has", "had", "contains", "located", "born", "died")
         private val COMMUNITY_RELATIONS = setOf("member_of", "keyword_of", "represented_by", "kw_filter_by")
 
         fun createAndBuild(
@@ -236,6 +242,8 @@ class KTRetriever private constructor(
                 chunkById = chunks,
                 vectorStrategyTag = strategyTag,
                 queryNlp = queryNlp,
+                embedder = embedder,
+                chunkVectors = chunkVectors,
             )
         }
     }
@@ -266,6 +274,16 @@ class KTRetriever private constructor(
         val typeFilteredTriples = filterTriplesByInvolvedTypes(tripleRecords, involvedTypes)
         val retrievalPool = typeFilteredTriples.ifEmpty { tripleRecords }
 
+        val questionVector =
+            lazy {
+                try {
+                    unitVector(embedder.embed(question))
+                } catch (error: RuntimeException) {
+                    if (error is CancellationException) throw error
+                    logger.warn(error) { "Could not embed the question for reranking" }
+                    null
+                }
+            }
         val entityRoute = "semantic_entity" in enabledStrategies
         val tripleStrategies =
             executeStrategies(
@@ -288,7 +306,13 @@ class KTRetriever private constructor(
                             }
                         },
                         "semantic_entity" to {
-                            entityScores(enhancedQuestion, normalizedTopK, retrievalPool, normalizeFilters(involvedTypes["nodes"]))
+                            entityScores(
+                                enhancedQuestion,
+                                normalizedTopK,
+                                retrievalPool,
+                                normalizeFilters(involvedTypes["nodes"]),
+                                questionVector,
+                            )
                         },
                         "path_expand" to {
                             if (!config.retrieval.enableHighRecall) {
@@ -313,7 +337,7 @@ class KTRetriever private constructor(
                 .map { (record, fused) ->
                     ScoredTriple(
                         record = record,
-                        score = fused.score,
+                        score = fused,
                         ordinal = tripleOrdinalByRecord[record] ?: Int.MAX_VALUE,
                     )
                 }.sortedWith(
@@ -360,7 +384,18 @@ class KTRetriever private constructor(
                                         chunkVectorIndex
                                             ?.search(enhancedQuestion, vectorSearchK)
                                             .orEmpty()
-                                            .associate { hit -> hit.item.id to hit.score }
+                                            .associate { hit ->
+                                                val raw = chunkVectors[hit.item]
+                                                val vector = questionVector.value
+                                                val score =
+                                                    if (raw == null || vector == null) {
+                                                        hit.score
+                                                    } else {
+                                                        val cosine = vectorCosineSimilarity(vector, unitVector(raw))
+                                                        (hit.score + cosine.coerceAtLeast(0.0)) / 2.0
+                                                    }
+                                                hit.item.id to score
+                                            }
                                     }
                                 },
                                 "triple_chunk_bridge" to {
@@ -377,10 +412,10 @@ class KTRetriever private constructor(
                 fusedChunkScores.entries
                     .filter { (chunkId, _) -> chunkId in chunkById }
                     .sortedWith(
-                        compareByDescending<Map.Entry<String, FusedScore>> { entry -> entry.value.score }
+                        compareByDescending<Map.Entry<String, Double>> { entry -> entry.value }
                             .thenBy { entry -> entry.key },
                     ).take(normalizedTopK)
-                    .map { entry -> ChunkRanking(chunkId = entry.key, score = entry.value.score) }
+                    .map { entry -> ChunkRanking(chunkId = entry.key, score = entry.value) }
             }
 
         val chunkRetrievalIds =
@@ -584,6 +619,7 @@ class KTRetriever private constructor(
                 val scores =
                     runCatching { strategyFn() }
                         .getOrElse { error ->
+                            if (error is CancellationException) throw error
                             logger.warn(error) { "Retriever strategy '$strategyName' failed in sequential mode." }
                             emptyMap()
                         }
@@ -600,6 +636,7 @@ class KTRetriever private constructor(
                                     withTimeoutOrNull(timeoutMs) {
                                         runCatching { strategyFn() }
                                             .getOrElse { error ->
+                                                if (error is CancellationException) throw error
                                                 logger.warn(error) { "Retriever strategy '$strategyName' failed." }
                                                 emptyMap()
                                             }
@@ -620,47 +657,22 @@ class KTRetriever private constructor(
     private fun <T> fuseScores(
         strategyScores: List<StrategyScore<T>>,
         weights: Map<String, Double>,
-    ): Map<T, FusedScore> {
-        if (strategyScores.isEmpty()) {
-            return emptyMap()
-        }
-
-        val fused = linkedMapOf<T, Double>()
-        val contributingStrategies = linkedMapOf<T, MutableSet<String>>()
-        val dominantContributions = linkedMapOf<T, Pair<String, Double>>()
-
-        strategyScores.forEach { strategyScore ->
-            if (strategyScore.scores.isEmpty()) {
-                return@forEach
-            }
-            val normalized = normalizeScores(strategyScore.scores)
-            val weight = weights[strategyScore.strategy] ?: 1.0
-            if (weight <= 0.0) {
-                return@forEach
-            }
-            normalized.forEach { (item, score) ->
-                if (score <= 0.0) {
-                    return@forEach
-                }
-                val weighted = score * weight
-                fused[item] = (fused[item] ?: 0.0) + weighted
-                contributingStrategies.getOrPut(item) { linkedSetOf() }.add(strategyScore.strategy)
-                val previous = dominantContributions[item]
-                if (previous == null || weighted > previous.second ||
-                    (weighted == previous.second && strategyScore.strategy < previous.first)
-                ) {
-                    dominantContributions[item] = strategyScore.strategy to weighted
-                }
+    ): Map<T, Double> {
+        val scores = linkedMapOf<T, Double>()
+        val semanticTriples = linkedMapOf<T, Double>()
+        for ((strategy, candidates) in strategyScores) {
+            val weight = weights[strategy] ?: 1.0
+            if (weight <= 0.0) continue
+            val tripleRoute = strategy == "semantic_entity" || strategy == "semantic_triple"
+            val calibrated = if (tripleRoute || strategy == "semantic_chunk") candidates else normalizeScores(candidates)
+            for ((item, relevance) in calibrated) {
+                if (!relevance.isFinite()) continue
+                val score = relevance * weight
+                if (tripleRoute) semanticTriples.merge(item, score, ::maxOf) else scores.merge(item, score, Double::plus)
             }
         }
-
-        return fused.mapValues { (item, score) ->
-            FusedScore(
-                score = score,
-                strategies = contributingStrategies[item].orEmpty(),
-                dominantStrategy = dominantContributions[item]?.first.orEmpty(),
-            )
-        }
+        for ((item, score) in semanticTriples) scores.merge(item, score, Double::plus)
+        return scores
     }
 
     private fun <T> normalizeScores(scores: Map<T, Double>): Map<T, Double> {
@@ -726,6 +738,7 @@ class KTRetriever private constructor(
         limit: Int,
         pool: List<TripleRecord>,
         types: Set<String>,
+        questionVector: Lazy<FloatArray?>,
     ): Map<TripleRecord, Double> {
         if (!config.retrieval.enableReranking) return emptyMap()
         val all = linkedSetOf<NodeKey>()
@@ -745,7 +758,24 @@ class KTRetriever private constructor(
             collect(edge.targetKey, edge.targetProperties)
         }
         val hits = nodeHits(query, limit, typed.ifEmpty { all })
-        return pool.associateWith { maxOf(hits[it.sourceKey] ?: 0.0, hits[it.targetKey] ?: 0.0) }
+        if (hits.isEmpty()) return emptyMap()
+        val queryVector = questionVector.value ?: return emptyMap()
+        val scores = linkedMapOf<TripleRecord, Double>()
+        for (edge in pool) {
+            if (edge.relation in EXCLUDED_OUTPUT_RELATIONS || (edge.sourceKey !in hits && edge.targetKey !in hits)) continue
+            val vector =
+                try {
+                    relevanceVectors.computeIfAbsent(edge.relevanceText) { unitVector(embedder.embed(it)) }
+                } catch (error: RuntimeException) {
+                    if (error is CancellationException) throw error
+                    logger.warn(error) { "Could not embed a candidate triple for reranking" }
+                    continue
+                }
+            val bonus = if (edge.relation.lowercase(Locale.ROOT) in BONUS_RELATIONS) 0.1 else 0.0
+            val relevance = vectorCosineSimilarity(queryVector, vector) + bonus
+            if (relevance > 0.05) scores[edge] = relevance
+        }
+        return scores
     }
 
     private fun nodeHits(

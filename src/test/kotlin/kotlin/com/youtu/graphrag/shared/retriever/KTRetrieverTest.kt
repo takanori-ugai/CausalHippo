@@ -1380,6 +1380,72 @@ class KTRetrieverTest {
         )
     }
 
+    @Test
+    fun `incident facts are reranked before top K using the relation and both endpoints`() {
+        val root = Files.createTempDirectory("youtu-rerank-facts")
+        val config = createTestConfig(root)
+        config.overrideConfig(
+            mapOf(
+                "retrieval" to
+                    mapOf(
+                        "enable_query_enhancement" to false,
+                        "strategy" to mapOf("enabled" to listOf("semantic_entity"), "weights" to mapOf("semantic_entity" to 1.0)),
+                    ),
+            ),
+        )
+        val graph = root.resolve("graph.json")
+        writeGraph(
+            graph,
+            listOf(
+                relationship("Hub", "entity", "studies", "Noise", "entity", "wrong"),
+                relationship("Hub", "entity", "studies", "Orbit", "entity", "ordinary"),
+                relationship("Hub", "entity", "has", "Orbit", "entity", "right"),
+            ),
+        )
+        val retriever = createRetriever("sample", config, graph.toString(), root, topK = 1)
+        val question = "Hub Hub Orbit"
+        val winner = (retriever.processRetrievalResults(question).first["triples"] as List<*>).single().toString()
+        val encoder = HashTextEmbedder()
+        val expected = vectorCosineSimilarity(encoder.embed(question), encoder.embed("Hub has Orbit")) + 0.1
+        assertTrue("has" in winner && "Orbit" in winner && "%.3f".format(java.util.Locale.US, expected) in winner, winner)
+        val unrelated = retriever.processRetrievalResults("unmatchabletoken").first["triples"] as List<*>
+        assertTrue(unrelated.all { "studies" !in it.toString() })
+    }
+
+    @Test
+    fun `semantic chunks combine candidate similarity and original question similarity before top K`() {
+        val root = Files.createTempDirectory("youtu-rerank-chunks")
+        val config = createTestConfig(root)
+        config.overrideConfig(
+            mapOf(
+                "retrieval" to
+                    mapOf(
+                        "enable_query_enhancement" to true,
+                        "strategy" to mapOf("enabled" to listOf("semantic_chunk"), "weights" to mapOf("semantic_chunk" to 1.0)),
+                    ),
+            ),
+        )
+        val chunks = listOf("a" to "Project", "b" to "leads Alpha", "c" to "Who leads")
+        writeChunks(root.resolve("output/chunks/sample.txt"), chunks)
+        val retriever = createRetriever("sample", config, rootDir = root, topK = 1)
+        val question = "Who leads Project Alpha?"
+        val encoder = HashTextEmbedder()
+        val enhanced = encoder.embed(retriever.enhanceQuery(question))
+        val original = encoder.embed(question)
+        val candidates =
+            chunks.associate { (id, content) ->
+                val vector = encoder.embed(content)
+                val first = vectorCosineSimilarity(vector, enhanced)
+                val second = vectorCosineSimilarity(vector, original)
+                id to (first + second.coerceAtLeast(0.0)) / 2.0
+            }
+        val winner = candidates.maxBy { it.value }
+        val result = retriever.processRetrievalResults(question).first
+        assertEquals(listOf(winner.key), result["chunk_ids"])
+        val row = (result["chunk_retrieval_results"] as List<*>).single().toString()
+        assertTrue(row.endsWith("[score: ${"%.3f".format(java.util.Locale.US, winner.value)}]"), row)
+    }
+
     private fun createRetriever(
         datasetName: String,
         config: ConfigManager,

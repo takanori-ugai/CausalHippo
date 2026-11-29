@@ -190,6 +190,13 @@ class EvidenceIntegrityTest {
     }
 
     @Test
+    fun `original question ranking ignores the display score annotation`() {
+        val service = QuestionAnsweringService(ConfigManager("config/base_config.json"))
+        val entries = toTripleEntries(listOf("(Ada, visits, Oslo) [score: 0.999]", "(Ada, score, 12) [score: 0.200]"))
+        assertEquals(listOf(entries.last()), service.selectTopTriplesForQuestion(entries, "score", 1))
+    }
+
+    @Test
     fun `triple identity is independent of ranking score`() {
         assertEquals(tripleIdentity("(A, relates_to, B) [score: 0.100]"), tripleIdentity("(A, relates_to, B) [score: 0.900]"))
     }

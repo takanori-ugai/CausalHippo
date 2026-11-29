@@ -551,7 +551,7 @@ class QuestionAnsweringService(
             append(chunks.joinToString("\n"))
         }
 
-    private fun selectTopTriplesForQuestion(
+    internal fun selectTopTriplesForQuestion(
         entries: List<TripleEntry>,
         question: String,
         topLimit: Int,
@@ -566,7 +566,7 @@ class QuestionAnsweringService(
         val keywords = AnonymousEntities.tokens(question).toSet()
         val scored =
             entries.mapIndexed { index, entry ->
-                val tripleLower = entry.formatted.lowercase()
+                val tripleLower = entry.raw.lowercase()
                 val score = AnonymousEntities.matchCount(tripleLower, keywords)
                 Triple(entry, score, index)
             }
