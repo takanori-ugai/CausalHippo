@@ -106,6 +106,10 @@ class HippoRag(
 
     internal fun writeCheckpointGraph(file: File) = graph.save(file)
 
+    internal fun copyUnsavedOpenieFrom(source: HippoRag) {
+        unsavedOpenie = source.unsavedOpenie
+    }
+
     internal fun checkpointOpenie(): String? =
         unsavedOpenie?.let { docs ->
             jsonWithDefaults {}.encodeToString(OpenieResults.serializer(), OpenieResults(docs, 0.0, 0.0))

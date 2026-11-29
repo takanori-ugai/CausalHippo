@@ -206,9 +206,14 @@ class CausalHippoPipeline(
         liveFiles.withStaging { staged ->
             if (!replace) liveFiles.copyTo(staged)
             val stagedHippo = HippoRag(staged.config)
+            if (!replace) stagedHippo.copyUnsavedOpenieFrom(current.hippo)
             val oldPassages = stagedHippo.indexedPassages().toSet()
-            val hasCausalGraph = Files.isRegularFile(staged.causalGraph)
-            val graph = readGraph(staged.causalGraph.takeIf { hasCausalGraph })
+            val graph =
+                when {
+                    replace -> createGraph()
+                    Files.isRegularFile(staged.causalGraph) -> readGraph(staged.causalGraph)
+                    else -> createGraph().also { it.restoreState(current.graph.snapshotState()) }
+                }
             stagedHippo.indexPreparedChunks(prepared)
             val allPassages = stagedHippo.indexedPassages()
             check(allPassages.toSet() == oldPassages + prepared) { "HippoRAG did not index the complete corpus" }
@@ -216,7 +221,7 @@ class CausalHippoPipeline(
             graph.indexDocuments(causalInputs)
             check(graph.save(staged.causalGraph.toString())) { "Could not stage causal graph" }
             val report = IndexingReport(graph.lastIndexingReport.failures + stagedHippo.lastIndexingReport.failures)
-            publish(staged, graph)
+            publish(staged, graph, stagedHippo)
             lastIndexingReport = report
         }
     }
@@ -224,21 +229,24 @@ class CausalHippoPipeline(
     private fun publish(
         staged: HybridIndexFiles,
         graph: CausalGraphBuilder,
+        stagedHippo: HippoRag? = null,
     ) {
         liveFiles.install(staged) {
-            current = createIndex(HippoRag(liveFiles.config), graph)
+            val hippo = HippoRag(liveFiles.config.copy(forceIndexFromScratch = false))
+            if (stagedHippo != null) hippo.copyUnsavedOpenieFrom(stagedHippo)
+            current = createIndex(hippo, graph)
         }
     }
 
     @Synchronized
     internal fun saveSnapshot(target: Path) {
-        liveFiles.saveSnapshot(target, graphBuilder)
+        liveFiles.saveSnapshot(target, graphBuilder, current.hippo)
     }
 
     @Synchronized
     internal fun loadSnapshot(source: Path) {
         liveFiles.withStaging { staged ->
-            liveFiles.readSnapshot(source, staged)
+            liveFiles.readSnapshot(source, staged, current.hippo)
             val graph = readGraph(staged.causalGraph)
             publish(staged, graph)
             lastIndexingReport = IndexingReport()

@@ -23,6 +23,10 @@ import io.mockk.mockkConstructor
 import io.mockk.mockkStatic
 import io.mockk.unmockkConstructor
 import io.mockk.unmockkStatic
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import shared.chunking.countTokensWithJTokKit
 import java.nio.file.Files
 import java.nio.file.Path
@@ -416,6 +420,102 @@ class HybridIntegrityTest {
         }
 
     @Test
+    fun configuredCausalGraphSurvivesIncrementalIndexAndSnapshotRestore() =
+        fixture { config, hippo, _ ->
+            val seed = Path.of(config).resolveSibling("seed.json")
+            Files.writeString(seed, """{"edges":[{"from":"drainage","to":"flooding","weight":0.9,"relations":["prevents"]}]}""")
+            val cfg = Path.of(config)
+            writeConfigOverride(cfg, cfg, "graphPath", seed.toString())
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            assertEquals(setOf("prevents"), pipeline.graphBuilder.edgeRelations("drainage", "flooding"))
+            Files.delete(seed)
+            pipeline.index(listOf(first, second))
+            assertEquals(setOf("prevents"), pipeline.graphBuilder.edgeRelations("drainage", "flooding"))
+            val ranking = pipeline.hybridRetriever.retrieveWithScores("rainfall", 5)
+            assertEquals(2, ranking.size)
+            val snapshot = cfg.resolveSibling("snapshot")
+            pipeline.saveSnapshot(snapshot)
+            pipeline.reindex(listOf(third))
+            pipeline.loadSnapshot(snapshot)
+            val reopened = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            assertEquals(setOf("prevents"), reopened.graphBuilder.edgeRelations("drainage", "flooding"))
+            assertEquals(listOf(first, second), reopened.hippoRag.indexedPassages())
+            assertEquals(ranking, reopened.hybridRetriever.retrieveWithScores("rainfall", 5))
+            assertEquals(first, reopened.bm25Retriever.retrieve("rainfall", 1).single()["passage"])
+        }
+
+    @Test
+    fun snapshotCarriesInMemoryOpenieAcrossGeneratorRename() =
+        fixture { config, hippo, _ ->
+            val source = CausalHippoPipeline(configPath = config, hippoConfig = hippo.copy(saveOpenie = false))
+            source.index(listOf(first))
+            source.index(listOf(second))
+            val snapshot = Path.of(config).resolveSibling("provenance")
+            source.saveSnapshot(snapshot)
+            val original = Files.readString(snapshot.resolve("openie_results_ner_test.json"))
+            assertTrue(first in original && second in original)
+            val other = Path.of(config).resolveSibling("other-generator.json")
+            writeConfigOverride(Path.of(config), other, "modelName", "renamed")
+            val target = CausalHippoPipeline(configPath = other.toString(), hippoConfig = hippo)
+            target.loadSnapshot(snapshot)
+            assertEquals(original, Files.readString(Path.of(hippo.saveDir).resolve("openie_results_ner_renamed.json")))
+            assertEquals(listOf(first, second), target.hippoRag.indexedPassages())
+        }
+
+    @Test
+    fun restoresSnapshotsFromBeforeHippoModelMetadataWasRecorded() =
+        fixture { config, hippo, _ ->
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            pipeline.index(listOf(first))
+            val snapshot = Path.of(config).resolveSibling("legacy")
+            pipeline.saveSnapshot(snapshot)
+            Files.delete(snapshot.resolve("hippo_metadata.json"))
+            val manifest = snapshot.resolve("manifest.json")
+            val digests = Json.decodeFromString<Map<String, String>>(Files.readString(manifest))
+            Files.writeString(manifest, Json.encodeToString(digests - "hippo_metadata.json"))
+            pipeline.reindex(listOf(second))
+            pipeline.loadSnapshot(snapshot)
+            assertEquals(listOf(first), pipeline.hippoRag.indexedPassages())
+            assertEquals(first, pipeline.bm25Retriever.retrieve("rainfall", 1).single()["passage"])
+            val other = Path.of(config).resolveSibling("legacy-other-model.json")
+            writeConfigOverride(Path.of(config), other, "embeddingModel", "other")
+            val target = CausalHippoPipeline(configPath = other.toString(), hippoConfig = hippo)
+            assertFails { target.loadSnapshot(snapshot) }
+        }
+
+    @Test
+    fun restoreRejectsAnotherEmbeddingSpaceWithoutReplacingLivePassages() =
+        fixture { config, hippo, _ ->
+            val source = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            source.index(listOf(first))
+            val snapshot = Path.of(config).resolveSibling("model-snapshot")
+            source.saveSnapshot(snapshot)
+            val other = Path.of(config).resolveSibling("other.json")
+            writeConfigOverride(Path.of(config), other, "embeddingModel", "other")
+            val target = CausalHippoPipeline(configPath = other.toString(), hippoConfig = hippo)
+            target.index(listOf(second))
+            assertFails { target.loadSnapshot(snapshot) }
+            assertEquals(listOf(second), target.hippoRag.indexedPassages())
+            Files.delete(snapshot.resolve("manifest.json"))
+            assertTrue(assertFails { target.loadSnapshot(snapshot) }.message.orEmpty().contains("manifest"))
+            assertEquals(listOf(second), target.hippoRag.indexedPassages())
+        }
+
+    @Test
+    fun restoreReadsPublishedHippoGraphEvenWithForceIndexFromScratch() =
+        fixture { config, hippo, _ ->
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo.copy(forceIndexFromScratch = true))
+            pipeline.index(listOf(first))
+            val snapshot = Path.of(config).resolveSibling("forced")
+            pipeline.saveSnapshot(snapshot)
+            pipeline.reindex(listOf(second))
+            pipeline.loadSnapshot(snapshot)
+            val graph = snapshot.resolveSibling("restored-graph.json").toFile()
+            pipeline.hippoRag.writeCheckpointGraph(graph)
+            assertEquals(listOf(computeMdHashId(first, "chunk-")), SimpleGraph.load(graph).vertexNames())
+        }
+
+    @Test
     fun rejectsCorruptCausalSnapshotWithoutReplacingLiveIndex() =
         fixture { config, hippo, _ ->
             val rag = CausalHippoRAG(configPath = config, hippoConfig = hippo)
@@ -706,6 +806,16 @@ class HybridIntegrityTest {
         assertEquals(listOf(first), result.passages)
         assertEquals(listOf(path), result.paths)
         assertTrue(countTokensWithJTokKit(result.text) <= budget)
+    }
+
+    private fun writeConfigOverride(
+        source: Path,
+        target: Path,
+        key: String,
+        value: String,
+    ) {
+        val config = Json.parseToJsonElement(Files.readString(source)).jsonObject
+        Files.writeString(target, JsonObject(config + (key to JsonPrimitive(value))).toString())
     }
 
     private fun fixture(test: (String, BaseConfig, BaseEmbeddingModel) -> Unit) {

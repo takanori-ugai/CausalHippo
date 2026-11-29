@@ -22,7 +22,7 @@ import java.nio.file.StandardCopyOption
 import java.util.Comparator
 
 @Serializable
-private data class SnapshotMetadata(
+internal data class SnapshotMetadata(
     val embeddingModelName: String,
     val llmName: String,
     val hasOpenie: Boolean,
@@ -112,7 +112,7 @@ class HippoRAG(
                 copyDirectory(working, snapshot.resolve("working_dir"))
                 val stagedGraph = snapshot.resolve("working_dir/graph.json")
                 if (Files.notExists(stagedGraph)) hippoRag.writeCheckpointGraph(stagedGraph.toFile())
-                val chunks = validateSnapshot(snapshot.resolve("working_dir"))
+                val chunks = hippoRag.validateSnapshot(snapshot.resolve("working_dir"))
                 val provenance = hippoRag.checkpointOpenie()
                 val targetOpenie = snapshot.resolve(openie.fileName)
                 if (provenance != null) {
@@ -164,7 +164,16 @@ class HippoRAG(
                     } else {
                         null
                     }
-                val chunks = validateSnapshot(stagedWorking, verifyEncoder = true, metadata = metadata)
+                val chunks =
+                    hippoRag.validateSnapshot(
+                        stagedWorking,
+                        verifyEncoder = true,
+                        savedEncoder =
+                            metadata?.let {
+                                it.embeddingProvider to
+                                    it.embeddingModelName
+                            },
+                    )
                 val sourceOpenie =
                     when {
                         metadata?.hasOpenie == true -> {
@@ -196,27 +205,6 @@ class HippoRAG(
             }
         }
 
-    private fun legacyOpenieFile(
-        source: Path,
-        expectedName: Path,
-    ): Path? {
-        source.resolve(expectedName).takeIf(Files::isRegularFile)?.let { return it }
-        return Files.newDirectoryStream(source, "openie_results_ner_*.json").use { files ->
-            val matches = files.filter(Files::isRegularFile)
-            require(matches.size <= 1) { "Ambiguous OpenIE files in legacy HippoRAG snapshot: $source" }
-            matches.singleOrNull()
-        }
-    }
-
-    private fun validateOpenie(
-        path: Path,
-        chunks: Set<String>,
-    ) {
-        val results = jsonWithDefaults { ignoreUnknownKeys = true }.decodeFromString(OpenieResults.serializer(), Files.readString(path))
-        val covered = results.docs.mapTo(mutableSetOf()) { computeMdHashId(it.passage, "chunk-") }
-        require(covered.containsAll(chunks)) { "Incomplete OpenIE provenance for snapshot passages: $path" }
-    }
-
     private fun requireDisjoint(
         first: Path,
         second: Path,
@@ -224,45 +212,6 @@ class HippoRAG(
         val a = first.toFile().canonicalFile.toPath()
         val b = second.toFile().canonicalFile.toPath()
         require(!a.startsWith(b) && !b.startsWith(a)) { "HippoRAG snapshot overlaps the live index: $first" }
-    }
-
-    private fun validateSnapshot(
-        path: Path,
-        verifyEncoder: Boolean = false,
-        metadata: SnapshotMetadata? = null,
-    ): Set<String> {
-        val graph = SimpleGraph.load(path.resolve("graph.json").toFile(), strict = true)
-        val (chunks, chunkDimension) = EmbeddingStore.validateFile(path.resolve("chunk_embeddings/vdb_chunk.json").toFile(), "chunk")
-        val (entities, entityDimension) = EmbeddingStore.validateFile(path.resolve("entity_embeddings/vdb_entity.json").toFile(), "entity")
-        val (facts, factDimension) = EmbeddingStore.validateFile(path.resolve("fact_embeddings/vdb_fact.json").toFile(), "fact")
-        val dimensions = listOfNotNull(chunkDimension, entityDimension, factDimension).toSet()
-        require(dimensions.size <= 1) { "HippoRAG snapshot has inconsistent embedding dimensions: $path" }
-        if (verifyEncoder && dimensions.isNotEmpty()) {
-            val compatible =
-                when {
-                    metadata == null -> {
-                        true
-                    }
-
-                    metadata.embeddingProvider == null -> {
-                        metadata.embeddingModelName == config.embeddingModelName
-                    }
-
-                    else -> {
-                        (metadata.embeddingProvider to metadata.embeddingModelName) ==
-                            LangChainEmbeddingFactory.embeddingIdentity(config)
-                    }
-                }
-            require(compatible) {
-                "HippoRAG snapshot embedding model differs from the active model"
-            }
-            val expected = hippoRag.checkpointEmbeddingDimension()
-            require(expected == null || dimensions.single() == expected) {
-                "HippoRAG snapshot embeddings are incompatible with the active encoder: $path"
-            }
-        }
-        graph.validateEmbeddingIds(chunks, entities, facts.isNotEmpty())
-        return chunks
     }
 
     private fun withSnapshotStaging(
@@ -440,4 +389,55 @@ class HippoRAG(
                     "directed" to config.isDirectedGraph,
                 ),
         )
+}
+
+internal fun legacyOpenieFile(
+    source: Path,
+    expectedName: Path,
+): Path? {
+    source.resolve(expectedName).takeIf(Files::isRegularFile)?.let { return it }
+    return Files.newDirectoryStream(source, "openie_results_ner_*.json").use { files ->
+        val matches = files.filter(Files::isRegularFile)
+        require(matches.size <= 1) { "Ambiguous OpenIE files in legacy HippoRAG snapshot: $source" }
+        matches.singleOrNull()
+    }
+}
+
+internal fun validateOpenie(
+    path: Path,
+    chunks: Set<String>,
+) {
+    val results = jsonWithDefaults { ignoreUnknownKeys = true }.decodeFromString(OpenieResults.serializer(), Files.readString(path))
+    val covered = results.docs.mapTo(mutableSetOf()) { computeMdHashId(it.passage, "chunk-") }
+    require(covered.containsAll(chunks)) { "Incomplete OpenIE provenance for snapshot passages: $path" }
+}
+
+internal fun HippoRag.validateSnapshot(
+    path: Path,
+    verifyEncoder: Boolean = false,
+    savedEncoder: Pair<String?, String>? = null,
+): Set<String> {
+    val graph = SimpleGraph.load(path.resolve("graph.json").toFile(), strict = true)
+    val (chunks, chunkDimension) = EmbeddingStore.validateFile(path.resolve("chunk_embeddings/vdb_chunk.json").toFile(), "chunk")
+    val (entities, entityDimension) = EmbeddingStore.validateFile(path.resolve("entity_embeddings/vdb_entity.json").toFile(), "entity")
+    val (facts, factDimension) = EmbeddingStore.validateFile(path.resolve("fact_embeddings/vdb_fact.json").toFile(), "fact")
+    val dimensions = listOfNotNull(chunkDimension, entityDimension, factDimension).toSet()
+    require(dimensions.size <= 1) { "HippoRAG snapshot has inconsistent embedding dimensions: $path" }
+    if (verifyEncoder && dimensions.isNotEmpty()) {
+        val compatible =
+            when {
+                savedEncoder == null -> true
+                savedEncoder.first == null -> savedEncoder.second == globalConfig.embeddingModelName
+                else -> savedEncoder == LangChainEmbeddingFactory.embeddingIdentity(globalConfig)
+            }
+        require(compatible) {
+            "HippoRAG snapshot embedding model differs from the active model"
+        }
+        val expected = checkpointEmbeddingDimension()
+        require(expected == null || dimensions.single() == expected) {
+            "HippoRAG snapshot embeddings are incompatible with the active encoder: $path"
+        }
+    }
+    graph.validateEmbeddingIds(chunks, entities, facts.isNotEmpty())
+    return chunks
 }
