@@ -114,7 +114,7 @@ class CausalHippoPipeline(
     )
 
     private val causalEncoder by lazy {
-        val config = liveFiles.config
+        val config = liveFiles.config.forEmbedding()
         val model = getEmbeddingModel().create(config, config.embeddingModelName)
         object : EmbeddingModel {
             override fun encode(text: String): DoubleArray = model.batchEncode(listOf(text), norm = true).single()
@@ -131,8 +131,7 @@ class CausalHippoPipeline(
             ingestChunkOverlapTokenSize = effectiveIngestChunkOverlapTokenSize,
         ).apply {
             extractionTemperature = 0.0
-            val config = liveFiles.config
-            embeddingSpace = listOf(config.embeddingProvider, config.embeddingModelName, config.ollamaEmbeddingModelName).joinToString("|")
+            embeddingSpace = liveFiles.embeddingSpace
         }
 
     private fun readGraph(path: Path?): CausalGraphBuilder =
@@ -164,7 +163,7 @@ class CausalHippoPipeline(
                 dynamicWeightingEnabled = dynamicWeightingEnabled,
                 twoPassAdaptiveEnabled = twoPassAdaptiveEnabled,
                 confidenceBasedSwitchEnabled = confidenceBasedSwitchEnabled,
-                pathEvidenceMatcher = ::supportsDirectedRelation,
+                predicateEvidenceMatcher = ::supportsDirectedRelation,
                 nodeMentionPattern = ::nodeMentionPattern,
                 causalDiscovery = paths::discoverForWeighting,
             )
@@ -215,6 +214,7 @@ class CausalHippoPipeline(
                     else -> createGraph().also { it.restoreState(current.graph.snapshotState()) }
                 }
             stagedHippo.indexPreparedChunks(prepared)
+            staged.syncRestoredOpenie(stagedHippo)
             val allPassages = stagedHippo.indexedPassages()
             check(allPassages.toSet() == oldPassages + prepared) { "HippoRAG did not index the complete corpus" }
             val causalInputs = allPassages.filterNot(graph::hasCompletedPassage)
@@ -271,11 +271,19 @@ class CausalHippoPipeline(
         topK: Int,
         maxPaths: Int,
         summarize: Boolean,
+        rerank: Boolean = true,
     ): PromptBuilder.BudgetedPrompt {
         if (query.isBlank()) return PromptBuilder.BudgetedPrompt("", emptyList(), emptyList())
         return promptBuilder.buildCausalHippoPrompt(
             query,
-            current.hybrid.retrieve(query, topK = topK.coerceAtLeast(1)),
+            if (rerank) {
+                current.hybrid.retrieve(query, topK = topK.coerceAtLeast(1))
+            } else {
+                HippoRagSemanticRetrieverAdapter(
+                    current.hippo,
+                    effectiveHippoSemanticMode,
+                ).searchWithScores(query, topK.coerceAtLeast(1)).map { it.first }
+            },
             current.paths.retrieveContextPaths(query, maxPaths),
             effectivePromptContextTokenBudget,
             summarize,
@@ -287,8 +295,9 @@ class CausalHippoPipeline(
         query: String,
         topK: Int = 5,
         maxPaths: Int = 3,
+        rerank: Boolean = true,
     ): CausalRagRunResult {
-        val evidence = preparePrompt(query, topK, maxPaths, summarize = true)
+        val evidence = preparePrompt(query, topK, maxPaths, summarize = true, rerank = rerank)
         val answer = if (evidence.text.isEmpty()) "" else llm.generateCausalHippoAnswer(evidence.text, effectiveTemplateStyle)
         return CausalRagRunResult(answer, evidence.passages, evidence.paths)
     }
@@ -312,6 +321,7 @@ class CausalHippoPipeline(
             embeddingModelName = effectiveEmbeddingModel
             llmProvider = normalizeHippoProvider(llmProvider, effectiveLlmProvider)
             embeddingProvider = normalizeHippoProvider(embeddingProvider, effectiveLlmProvider)
+            embeddingApiKey = config?.embeddingApiKey?.takeIf { it.isNotBlank() } ?: embeddingApiKey
             if (openAiApiKey.isNullOrBlank()) {
                 openAiApiKey = effectiveLlmApiKey ?: effectiveEmbeddingApiKey
             }

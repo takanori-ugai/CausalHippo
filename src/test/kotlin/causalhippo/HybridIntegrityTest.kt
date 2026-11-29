@@ -88,7 +88,7 @@ class HybridIntegrityTest {
                     minCausalMatches = 0,
                     twoPassAdaptiveEnabled = true,
                     twoPassTopKMultiplier = sampleSize,
-                    pathEvidenceMatcher = ::supportsDirectedRelation,
+                    predicateEvidenceMatcher = ::supportsDirectedRelation,
                     causalDiscovery = { _, _ -> CausalDiscovery(nodes, paths, emptyList()) },
                 )
             val result = retriever.retrieveWithDetails("rain", 1).single()
@@ -114,7 +114,9 @@ class HybridIntegrityTest {
         effects.forEach { graph.addEdge("rainfall", it, 1.0) }
         val builder = mockk<CausalGraphBuilder>()
         val encoder = mockk<causalrag.utils.EmbeddingModel>()
+        every { builder.retrievalGraph } returns graph
         every { builder.getGraph() } returns graph
+        every { builder.edgeRelations(any(), any()) } returns emptySet()
         every { builder.getEncoder() } returns encoder
         every { encoder.encode("weather") } returns doubleArrayOf(1.0, 0.0)
         every { builder.nodeText } returns emptyMap()
@@ -247,7 +249,9 @@ class HybridIntegrityTest {
         graph.addEdge("isolated", "isolated", 1.0)
         val vector = doubleArrayOf(1.0, 0.0)
         val builder = mockk<CausalGraphBuilder>()
+        every { builder.retrievalGraph } returns graph
         every { builder.getGraph() } returns graph
+        every { builder.edgeRelations(any(), any()) } returns emptySet()
         every { builder.nodeText } returns emptyMap()
         every { builder.nodeEmbeddings } returns mapOf("rain" to vector, "isolated" to vector)
         every { builder.getEncoder() } returns mockk { every { encode("query") } returns vector }
@@ -281,7 +285,9 @@ class HybridIntegrityTest {
                 }
             }
         val builder = mockk<CausalGraphBuilder>()
+        every { builder.retrievalGraph } returns graph
         every { builder.getGraph() } returns graph
+        every { builder.edgeRelations(any(), any()) } returns emptySet()
         every { builder.nodeText } returns emptyMap()
         every { builder.nodeEmbeddings } returns embeddings
         every { builder.getEncoder() } returns mockk { every { encode("query") } returns doubleArrayOf(1.0, 1.0) }
@@ -460,6 +466,47 @@ class HybridIntegrityTest {
             target.loadSnapshot(snapshot)
             assertEquals(original, Files.readString(Path.of(hippo.saveDir).resolve("openie_results_ner_renamed.json")))
             assertEquals(listOf(first, second), target.hippoRag.indexedPassages())
+        }
+
+    @Test
+    fun restoredOpenieSurvivesAppendRestartAndSecondSnapshot() =
+        fixture { config, hippo, _ ->
+            val settings = hippo.copy(saveOpenie = false)
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = settings)
+            val snapshot = Path.of(config).resolveSibling("snapshot")
+            pipeline.index(listOf(first))
+            pipeline.saveSnapshot(snapshot)
+            pipeline.loadSnapshot(snapshot)
+            pipeline.index(listOf(second))
+            val reopened = CausalHippoPipeline(configPath = config, hippoConfig = settings)
+            reopened.saveSnapshot(snapshot)
+            reopened.loadSnapshot(snapshot)
+            assertEquals(listOf(first, second), reopened.hippoRag.indexedPassages())
+        }
+
+    @Test
+    fun endpointChangeRejectsSnapshotWithSameModelName() =
+        fixture { config, hippo, _ ->
+            val source = CausalHippoPipeline(configPath = config, hippoConfig = hippo.copy(embeddingBaseUrl = "http://first.test"))
+            source.index(listOf(first))
+            val snapshot = Path.of(config).resolveSibling("snapshot")
+            source.saveSnapshot(snapshot)
+            val other = CausalHippoPipeline(configPath = config, hippoConfig = hippo.copy(embeddingBaseUrl = "http://second.test"))
+            assertTrue(assertFails { other.loadSnapshot(snapshot) }.message.orEmpty().contains("endpoint"))
+        }
+
+    @Test
+    fun embeddingFactoryReceivesDedicatedCredential() =
+        fixture { config, hippo, encoder ->
+            val path = Path.of(config)
+            writeConfigOverride(path, path, "llmApiKey", "chat-test")
+            writeConfigOverride(path, path, "embeddingApiKey", "embedding-test")
+            val factory = getEmbeddingModel()
+            val received = mutableListOf<BaseConfig>()
+            every { factory.create(capture(received), any()) } returns encoder
+            CausalHippoPipeline(configPath = config, hippoConfig = hippo).index(listOf(first))
+            assertTrue(received.isNotEmpty())
+            assertTrue(received.all { it.openAiApiKey == "embedding-test" })
         }
 
     @Test
@@ -779,6 +826,23 @@ class HybridIntegrityTest {
             }
             val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
             pipeline.index(listOf("Drainage prevents flooding."))
+            val discovery = pipeline.graphRetriever.discoverForWeighting("drainage", 1)
+            val supportive = "Drainage prevents flooding."
+            val contradictory = "Drainage causes flooding."
+            val semantic = mockk<SemanticRetriever>()
+            every { semantic.searchWithScores(any(), any()) } returns listOf(contradictory to 1.0, supportive to 1.0)
+            val retriever =
+                HybridRetriever(
+                    semanticRetriever = semantic,
+                    graphRetriever = pipeline.graphRetriever,
+                    causalDiscovery = { _, _ -> discovery },
+                    predicateEvidenceMatcher = ::supportsDirectedRelation,
+                )
+            val ranked = retriever.retrieveWithDetails("drainage", 2)
+            assertEquals(listOf(supportive, contradictory), ranked.map { it["passage"] })
+            assertEquals(listOf(1.0, 0.0), ranked.map { (it["details"] as Map<*, *>)["path_score"] })
+            val ablation = pipeline.preparePrompt("drainage", 5, 1, summarize = false, rerank = false)
+            assertTrue("drainage —[prevents]→ flooding" in ablation.text)
             val raw = pipeline.preparePrompt("drainage", 5, 1, summarize = false)
             assertEquals(listOf(listOf("drainage", "flooding")), raw.paths)
             val edge = "drainage —[prevents]→ flooding"

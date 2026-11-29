@@ -18,6 +18,7 @@ data class CausalHippoQueryParam(
     val maxPaths: Int = 3,
     val onlyNeedContext: Boolean = false,
     val onlyNeedCausalPaths: Boolean = false,
+    val rerank: Boolean = true,
 )
 
 class CausalHippoRAG(
@@ -159,13 +160,13 @@ class CausalHippoRAG(
         val maxPaths = param.maxPaths.coerceAtLeast(0)
 
         if (param.onlyNeedContext) {
-            val evidence = pipeline.preparePrompt(query, topK, maxPaths, summarize = false)
+            val evidence = pipeline.preparePrompt(query, topK, maxPaths, summarize = false, rerank = param.rerank)
             return CausalRagRunResult("", evidence.passages, if (param.onlyNeedCausalPaths) evidence.paths else emptyList())
         }
         if (param.onlyNeedCausalPaths) {
             return CausalRagRunResult("", emptyList(), pipeline.retrieveCausalPaths(query, maxPaths))
         }
-        return pipeline.runWithContext(query, topK, maxPaths)
+        return pipeline.runWithContext(query, topK, maxPaths, rerank = param.rerank)
     }
 
     private fun createPipeline(): CausalHippoPipeline =

@@ -150,15 +150,12 @@ class CausalTripleExtractor(
                 val ruleTriples = deduplicateTriples(ruleBasedExtraction(text))
                 if (llmInterface != null) {
                     val llmTriples = llmBasedExtraction(text, onFailure)
-                    val existing = ruleTriples.map { it.cause.lowercase() to it.effect.lowercase() }.toSet()
-                    val combined = ruleTriples.toMutableList()
-                    for (triple in llmTriples) {
-                        val key = triple.cause.lowercase() to triple.effect.lowercase()
-                        if (key !in existing) {
-                            combined.add(triple)
-                        }
-                    }
-                    combined
+                    val labeled =
+                        llmTriples
+                            .filter { !it.relation.isNullOrBlank() }
+                            .map { it.cause.lowercase() to it.effect.lowercase() }
+                            .toSet()
+                    deduplicateTriples(ruleTriples.filterNot { (it.cause.lowercase() to it.effect.lowercase()) in labeled } + llmTriples)
                 } else {
                     ruleTriples
                 }
@@ -610,6 +607,9 @@ class CausalGraphBuilder(
      * @return Snapshot of the current graph state.
      */
     fun getGraph(): DirectedGraph = graph.copy()
+
+    /** Read-only access for neighborhood traversal of the published index. */
+    internal val retrievalGraph: DirectedGraph get() = graph
 
     internal val completedPassages = mutableSetOf<String>()
 

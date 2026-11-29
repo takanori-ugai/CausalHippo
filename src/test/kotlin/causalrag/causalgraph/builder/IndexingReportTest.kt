@@ -35,6 +35,15 @@ class IndexingReportTest {
     }
 
     @Test
+    fun `hybrid extraction retains the predicate for a rule match`() {
+        val llm = mockk<LLMInterface>()
+        every { llm.generate(any(), 0.1, 800, false, true, true) } returns
+            """[{"cause":"smoking","relation":"causes","effect":"lung cancer"}]"""
+        val result = CausalTripleExtractor("hybrid", llm).extract("smoking causes lung cancer.")
+        assertEquals("causes", result.single().relation)
+    }
+
+    @Test
     fun `distinct label pairs containing separators survive deduplication`() {
         val llm = mockk<LLMInterface>()
         every { llm.generate(any(), 0.1, 800, false, true, true) } returns

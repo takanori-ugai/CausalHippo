@@ -34,6 +34,18 @@ internal class HybridIndexFiles(
             action(HybridIndexFiles(config.copy(saveDir = temp.toString(), forceIndexFromScratch = false)))
         }
 
+    val embeddingSpace: String
+        get() {
+            val (provider, model) = LangChainEmbeddingFactory.embeddingIdentity(config)
+            val endpoint = if (provider == "ollama") config.ollamaBaseUrl ?: config.embeddingBaseUrl else config.embeddingBaseUrl
+            val digest = MessageDigest.getInstance("SHA-256").digest(endpoint.orEmpty().trimEnd('/').toByteArray())
+            return "v2|$provider|$model|${HexFormat.of().formatHex(digest)}"
+        }
+
+    fun syncRestoredOpenie(engine: HippoRagEngine) {
+        if (Files.isRegularFile(openie)) engine.checkpointOpenie()?.let { Files.writeString(openie, it) }
+    }
+
     fun copyTo(destination: HybridIndexFiles) {
         copyTree(workingDir, destination.workingDir)
         copyOptional(openie, destination.openie)
@@ -93,7 +105,8 @@ internal class HybridIndexFiles(
         copyTree(hippo, staged.workingDir)
         val metadata = metadataPath.takeIf(Files::isRegularFile)?.let { Json.decodeFromString<SnapshotMetadata>(Files.readString(it)) }
         val causalFile = source.resolve("causal_graph.json")
-        val savedEncoder = metadata?.let { it.embeddingProvider to it.embeddingModelName } ?: legacyEmbeddingIdentity(causalFile)
+        val graphEncoder = graphEmbeddingIdentity(causalFile)
+        val savedEncoder = metadata?.let { it.embeddingProvider to it.embeddingModelName } ?: graphEncoder
         val chunks = hippoRag.validateSnapshot(staged.workingDir, verifyEncoder = true, savedEncoder = savedEncoder)
         Files.copy(causalFile, staged.causalGraph, StandardCopyOption.REPLACE_EXISTING)
         val provenance =
@@ -118,10 +131,14 @@ internal class HybridIndexFiles(
         }
     }
 
-    private fun legacyEmbeddingIdentity(graph: Path): Pair<String, String>? {
+    private fun graphEmbeddingIdentity(graph: Path): Pair<String, String>? {
         // Earlier hybrid snapshots recorded the shared encoder only in the causal graph.
         val saved = Json.parseToJsonElement(Files.readString(graph)).jsonObject["embeddingSpace"] as? JsonPrimitive ?: return null
         val parts = saved.content.split('|')
+        if (parts.size == 4 && parts.first() == "v2") {
+            require(saved.content == embeddingSpace) { "Snapshot embedding endpoint or model differs" }
+            return parts[1] to parts[2]
+        }
         if (parts.size != 3) return null
         val (provider, model, ollamaModel) = parts
         val encoder =

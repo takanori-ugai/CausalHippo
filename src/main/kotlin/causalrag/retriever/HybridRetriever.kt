@@ -66,6 +66,7 @@ class HybridRetriever(
     private val pathEvidenceMatcher: ((String, String, String) -> Boolean)? = null,
     private val causalDiscovery: ((String, Int) -> CausalDiscovery)? = null,
     private val nodeMentionPattern: ((String) -> Regex)? = null,
+    private val predicateEvidenceMatcher: ((String, String, String, Set<String>) -> Boolean)? = null,
 ) {
     private data class QueryWeights(
         val semantic: Double,
@@ -113,7 +114,7 @@ class HybridRetriever(
         passage: String,
         matchedNodes: List<String>,
         nodeCount: Int,
-        causalPairs: Set<Pair<String, String>>,
+        causalPairs: Map<Pair<String, String>, Set<String>>,
         semanticScore: Double = 0.0,
         bm25Score: Double = 0.0,
         semanticBlendWeight: Double = semanticWeight,
@@ -124,8 +125,9 @@ class HybridRetriever(
         val nodeMatchScore = matchedNodes.size.toDouble() / maxOf(nodeCount, 1)
 
         val pathMatches =
-            causalPairs.filter { (cause, effect) ->
-                pathEvidenceMatcher?.invoke(passageLower, cause, effect)
+            causalPairs.keys.filter { (cause, effect) ->
+                predicateEvidenceMatcher?.invoke(passageLower, cause, effect, causalPairs.getValue(cause to effect))
+                    ?: pathEvidenceMatcher?.invoke(passageLower, cause, effect)
                     ?: (passageLower.indexOf(cause).let { it >= 0 && it < passageLower.indexOf(effect) })
             }
         val overallPathScore = pathMatches.size.toDouble() / maxOf(causalPairs.size, 1)
@@ -255,9 +257,10 @@ class HybridRetriever(
                     emptyList()
                 }
         val causalPairs =
-            causalPaths.flatMapTo(linkedSetOf()) { path ->
-                path.zipWithNext { cause, effect -> cause.lowercase() to effect.lowercase() }
-            }
+            causalPaths
+                .flatMapTo(linkedSetOf()) { path ->
+                    path.zipWithNext { cause, effect -> cause.lowercase() to effect.lowercase() }
+                }.associateWith { discovery?.predicates?.get(it).orEmpty() }
         val nodePatterns = pathNodes.associateWith { node -> nodeMentionPattern?.invoke(node.lowercase()) }
         val matchesByPassage =
             candidates.keys.associateWith { passage ->
@@ -458,7 +461,7 @@ class HybridRetriever(
         bm25Scores: Map<String, Double>,
         matchesByPassage: Map<String, List<String>>,
         nodeCount: Int,
-        causalPairs: Set<Pair<String, String>>,
+        causalPairs: Map<Pair<String, String>, Set<String>>,
     ): QueryWeights {
         if (!twoPassAdaptiveEnabled || candidates.isEmpty()) return current
         val nonBm25Budget = (1.0 - current.bm25).coerceIn(0.0, 1.0)

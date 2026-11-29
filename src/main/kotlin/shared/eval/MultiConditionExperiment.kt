@@ -2,13 +2,8 @@ package shared.eval
 
 import causalhippo.CausalHippoQueryParam
 import causalhippo.CausalHippoRAG
-import causalhippo.buildCausalHippoPrompt
-import causalhippo.generateCausalHippoAnswer
 import causalrag.CausalRAG
-import causalrag.causalgraph.retriever.CausalContextPath
 import causalrag.examples.CliUtils
-import causalrag.generator.llm.LLMInterface
-import causalrag.generator.promptbuilder.PromptBuilder
 import hipporag.HippoRAG
 import hipporag.config.BaseConfig
 import io.github.ugaikit.bertscore.BertScore
@@ -538,17 +533,6 @@ private fun createUnifiedConditionRunner(
             overrides = buildUnifiedOverrides(condition, config, workdirRoot),
         )
     val rag = handle.rag
-    val ablationLlm =
-        if (condition == Condition.CAUSALHIPPO_ABLATION_NO_RERANK) {
-            LLMInterface(
-                modelName = config.llmModel,
-                provider = config.llmProvider,
-                baseUrl = config.llmBaseUrl,
-            )
-        } else {
-            null
-        }
-
     return object : ConditionRunner {
         override val id: String = condition.id
 
@@ -568,13 +552,7 @@ private fun createUnifiedConditionRunner(
                     .map { it.text.trim() }
                     .filter { it.isNotBlank() }
                     .take(config.topK)
-            val prediction =
-                if (condition == Condition.CAUSALHIPPO_ABLATION_NO_RERANK) {
-                    val llm = requireNotNull(ablationLlm) { "Ablation LLM must be initialized." }
-                    generateAblationAnswer(llm, config.templateStyle, sample.question, context, queryResult.graphPaths)
-                } else {
-                    queryResult.answer.orEmpty().trim()
-                }
+            val prediction = queryResult.answer.orEmpty().trim()
             val queryMs = elapsedMs(queryStart)
 
             return RetrievalAndAnswer(
@@ -730,11 +708,11 @@ private fun buildUnifiedQuery(
             UnifiedQuery(
                 mode = UnifiedMode.CAUSAL,
                 topK = config.topK,
-                includeAnswer = false,
+                includeAnswer = true,
                 includeContext = true,
                 includeReferences = false,
                 includeGraphPaths = true,
-                extras = mapOf("maxPaths" to 3),
+                extras = mapOf("maxPaths" to 3, "rerank" to false),
             )
         }
 
@@ -962,12 +940,6 @@ private fun createCausalHippoAblationRunner(
             twoPassAdaptiveEnabled = true,
             confidenceBasedSwitchEnabled = true,
         )
-    val llm =
-        LLMInterface(
-            modelName = config.llmModel,
-            provider = config.llmProvider,
-            baseUrl = config.llmBaseUrl,
-        )
     return object : ConditionRunner {
         override val id: String = Condition.CAUSALHIPPO_ABLATION_NO_RERANK.id
 
@@ -981,24 +953,9 @@ private fun createCausalHippoAblationRunner(
             val indexMs = elapsedMs(indexStart)
 
             val queryStart = System.nanoTime()
-            val contextResult =
-                rag.query(
-                    sample.question,
-                    CausalHippoQueryParam(
-                        topK = config.topK,
-                        onlyNeedContext = true,
-                    ),
-                )
-            val pathsResult =
-                rag.query(
-                    sample.question,
-                    CausalHippoQueryParam(
-                        maxPaths = 3,
-                        onlyNeedCausalPaths = true,
-                    ),
-                )
-            val context = contextResult.context.take(config.topK)
-            val prediction = generateAblationAnswer(llm, config.templateStyle, sample.question, context, pathsResult.causalPaths)
+            val result = rag.query(sample.question, CausalHippoQueryParam(topK = config.topK, rerank = false))
+            val context = result.context
+            val prediction = result.answer
             val queryMs = elapsedMs(queryStart)
 
             return RetrievalAndAnswer(
@@ -1392,17 +1349,4 @@ private fun extractFirstJsonObject(text: String): String? {
         }
     }
     return null
-}
-
-private fun generateAblationAnswer(
-    llm: LLMInterface,
-    style: String,
-    question: String,
-    passages: List<String>,
-    paths: List<List<String>>,
-): String {
-    val prompt =
-        PromptBuilder(templateStyle = style, llmInterface = llm)
-            .buildCausalHippoPrompt(question, passages, paths.map(::CausalContextPath), budget = Int.MAX_VALUE, summarize = true)
-    return llm.generateCausalHippoAnswer(prompt.text, style)
 }

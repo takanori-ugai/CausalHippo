@@ -107,14 +107,11 @@ class DirectedGraph {
      */
     fun subgraph(nodeSet: Set<String>): DirectedGraph {
         val sub = DirectedGraph()
-        val retained = nodeSet.intersect(nodes())
-        for (node in retained) {
-            sub.outEdges.getOrPut(node) { mutableMapOf() }
-            sub.inEdges.getOrPut(node) { mutableSetOf() }
-        }
-        for (edge in edges()) {
-            if (edge.from in retained && edge.to in retained) {
-                sub.addEdge(edge.from, edge.to, edge.weight)
+        for (from in nodeSet) {
+            val neighbors = outEdges[from] ?: continue
+            sub.addNode(from)
+            for ((to, weight) in neighbors) {
+                if (to in nodeSet) sub.addEdge(from, to, weight)
             }
         }
         return sub

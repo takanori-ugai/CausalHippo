@@ -187,7 +187,7 @@ class HippoRagEngine(
             if (openieMode == "offline") {
                 null
             } else {
-                getEmbeddingModel().create(globalConfig, globalConfig.embeddingModelName)
+                getEmbeddingModel().create(globalConfig.forEmbedding(), globalConfig.embeddingModelName)
             }
 
         chunkEmbeddingStore =

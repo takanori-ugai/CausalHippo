@@ -13,6 +13,7 @@ data class CausalDiscovery(
     val nodeLabels: List<String>,
     val paths: List<List<String>>,
     val closestScores: List<Double>,
+    val predicates: Map<Pair<String, String>, Set<String>> = emptyMap(),
 )
 
 /** Public-facing node labels and the directed edge predicates available for generation. */
@@ -36,7 +37,7 @@ class CausalPathRetriever(
     private val discoveryHops: Int = 2,
 ) {
     private val graph: DirectedGraph
-        get() = builder.getGraph()
+        get() = if (restrictToExpandedSubgraph) builder.retrievalGraph else builder.getGraph()
     private val nodeText = builder.nodeText
     private val encoder: EmbeddingModel? = builder.getEncoder()
 
@@ -125,7 +126,7 @@ class CausalPathRetriever(
         maxHops: Int,
         embeddings: Map<String, DoubleArray>,
     ): Neighborhood {
-        if (restrictToExpandedSubgraph && maxHops == 0) return Neighborhood(snapshot, emptySet(), emptyList())
+        if (seeds.isEmpty() || (restrictToExpandedSubgraph && maxHops == 0)) return Neighborhood(snapshot, emptySet(), emptyList())
         val nodes = expandPathNodes(snapshot, seeds, maxHops, embeddings, similarNodeThreshold)
         if (!restrictToExpandedSubgraph) return Neighborhood(snapshot, seeds.toSet(), nodes)
         val seedSet = seeds.toSet()
@@ -200,10 +201,16 @@ class CausalPathRetriever(
         val ranked = retrieveNodes(query, 5, 0.0, embeddings)
         val seeds = ranked.filter { it.second >= 0.5 }.map { it.first }
         val region = neighborhood(graph, seeds, discoveryHops, embeddings)
+        val paths = pathsIn(region, maxPaths, 2, discoveryHops)
+        val predicates =
+            paths.flatMap { it.zipWithNext() }.distinct().associate { (from, to) ->
+                ((nodeText[from] ?: from).lowercase() to (nodeText[to] ?: to).lowercase()) to builder.edgeRelations(from, to)
+            }
         return CausalDiscovery(
             region.nodes.map { nodeText[it] ?: it },
-            pathsIn(region, maxPaths, 2, discoveryHops).map(::pathLabels),
+            paths.map(::pathLabels),
             ranked.take(2).map { it.second },
+            predicates,
         )
     }
 

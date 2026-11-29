@@ -64,6 +64,7 @@ class CausalHippoRagUnifiedAdapter(
         CausalHippoQueryParam(
             topK = query.coercedTopK(),
             maxPaths = query.intExtra("maxPaths", 3).coerceAtLeast(0),
+            rerank = query.extras["rerank"] != false,
             onlyNeedContext = !query.includeAnswer && (query.includeContext || query.includeReferences),
             onlyNeedCausalPaths = !query.includeAnswer && query.includeGraphPaths,
         )
