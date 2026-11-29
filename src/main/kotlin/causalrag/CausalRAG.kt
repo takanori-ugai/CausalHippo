@@ -27,13 +27,18 @@ import shared.config.CommonRagConfigLoader
 import shared.rag.CommonRag
 import shared.rag.CommonVectorStorage
 import shared.rag.IndexingReport
+import shared.rag.publishSnapshotFiles
 import shared.rag.spi.persistence.GraphEdgeRecord
 import shared.rag.spi.persistence.GraphNodeRecord
 import shared.rag.spi.persistence.GraphSnapshot
 import shared.rag.spi.persistence.KvSnapshot
+import shared.rag.spi.persistence.PersistenceManifest
 import shared.rag.spi.persistence.PersistenceSession
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
+import shared.rag.spi.persistence.isolatedCheckpointSession
+import shared.rag.spi.persistence.saveSpiCheckpoint
+import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -423,11 +428,12 @@ class CausalRAG(
 
     private fun saveLocalSnapshot(dir: String): Boolean =
         try {
-            val path = Path.of(dir)
-            Files.createDirectories(path)
-            val graphSaved = graphBuilder.save(path.resolve("graph.json").toString())
-            val vectorsSaved = vectorRetriever.saveIndex(path.resolve("vector_cache").toString())
-            graphSaved && vectorsSaved
+            val names = listOf("graph.json", "vector_cache/vectors.json", "vector_cache/metadata.json")
+            publishSnapshotFiles(Path.of(dir), names) { staging ->
+                check(graphBuilder.save(staging.resolve("graph.json").toString()))
+                check(vectorRetriever.saveIndex(staging.resolve("vector_cache").toString()))
+            }
+            true
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to save pipeline data to $dir" }
             false
@@ -439,7 +445,10 @@ class CausalRAG(
     private fun saveUnifiedSpiCheckpoint(dir: String): Boolean {
         val session = unifiedSpiSession ?: return false
         return try {
-            runBlocking { session.checkpoint(dir) }
+            session.isolatedCheckpointSession().use { isolated ->
+                copyCheckpointNamespaces(session, isolated)
+                runBlocking { saveSpiCheckpoint(isolated, session.resolveCheckpointPath(dir).toString(), "causalrag-objects") }
+            }
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to save unified SPI checkpoint to $dir" }
@@ -474,7 +483,18 @@ class CausalRAG(
     private fun loadUnifiedSpiCheckpoint(dir: String): Boolean {
         val session = unifiedSpiSession ?: return false
         return try {
-            runBlocking { session.restore(dir) }
+            val root = session.resolveCheckpointPath(dir)
+            val manifest = jacksonObjectMapper().readValue(root.resolve("manifest.json").toFile(), PersistenceManifest::class.java)
+            require(
+                manifest.graph.any { it.namespace == unifiedSpiGraphNamespace } &&
+                    manifest.vector.any { it.namespace == unifiedSpiVectorNamespace },
+            ) {
+                "Checkpoint is missing the CausalRAG graph or vector namespace"
+            }
+            session.isolatedCheckpointSession().use { isolated ->
+                runBlocking { isolated.restore(root.toString()) }
+                copyCheckpointNamespaces(isolated, session)
+            }
             hydrateLocalIndexFromUnifiedSpi()
             true
         } catch (ex: IOException) {
@@ -484,6 +504,15 @@ class CausalRAG(
             logger.error(ex) { "Failed to restore unified SPI checkpoint from $dir" }
             false
         }
+    }
+
+    private fun copyCheckpointNamespaces(
+        from: PersistenceSession,
+        to: PersistenceSession,
+    ) {
+        to.graph(unifiedSpiGraphNamespace).restore(from.graph(unifiedSpiGraphNamespace).snapshot())
+        to.vector(unifiedSpiVectorNamespace).restore(from.vector(unifiedSpiVectorNamespace).snapshot())
+        to.kv(unifiedSpiMetadataNamespace).restore(from.kv(unifiedSpiMetadataNamespace).snapshot())
     }
 
     private fun normalizeDocuments(data: Collection<String>): List<String> =

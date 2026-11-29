@@ -15,6 +15,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
+import lightrag.utils.writeStorageFileAtomically
 import shared.chunking.DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE
 import shared.chunking.DEFAULT_INGEST_CHUNK_TOKEN_SIZE
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
@@ -725,7 +726,7 @@ class CausalGraphBuilder(
                         )
                     }
                 }
-            Files.writeString(Path.of(filepath), json.encodeToString(JsonElement.serializer(), root))
+            writeStorageFileAtomically(Path.of(filepath).toFile(), json.encodeToString(JsonElement.serializer(), root))
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Error saving graph to $filepath" }
@@ -747,15 +748,20 @@ class CausalGraphBuilder(
             logger.error { "Graph file not found: $filepath" }
             return false
         }
+        val previous = snapshotState()
         return try {
             val json = Json { ignoreUnknownKeys = true }
             val root = json.parseToJsonElement(Files.readString(path)) as? JsonObject ?: return false
+            require(
+                root["nodes"] is JsonObject || root["vertices"] is JsonArray || root["edges"] is JsonArray ||
+                    root["completedPassages"] is JsonArray,
+            ) { "Missing graph data" }
             val nodesObj = root["nodes"] as? JsonObject ?: JsonObject(emptyMap())
             completedPassages.clear()
             (root["completedPassages"] as? JsonArray)?.forEach { (it as? JsonPrimitive)?.content?.let(completedPassages::add) }
             val verticesArray = root["vertices"] as? JsonArray ?: JsonArray(emptyList())
             val variantsObj = root["variants"] as? JsonObject ?: JsonObject(emptyMap())
-            val edgesArray = root["edges"] as? JsonArray ?: JsonArray(emptyList())
+            val edgesArray = root["edges"]?.let { it as JsonArray } ?: JsonArray(emptyList())
             val embeddingsObj = root["embeddings"] as? JsonObject
 
             graph.clear()
@@ -803,19 +809,27 @@ class CausalGraphBuilder(
                 nodeVariants[k] = list
             }
 
+            _nodeText.keys.forEach(graph::addNode)
             for (edge in edgesArray) {
-                if (edge !is JsonObject) continue
-                val from =
-                    resolveEdgeEndpoint(
-                        edge["from"] ?: edge["source"],
-                        vertexIndexToNodeId,
-                    ) ?: continue
-                val to =
-                    resolveEdgeEndpoint(
-                        edge["to"] ?: edge["target"],
-                        vertexIndexToNodeId,
-                    ) ?: continue
-                val weight = (edge["weight"] as? JsonPrimitive)?.content?.toDoubleOrNull() ?: 1.0
+                val (source, target, attributes) =
+                    when (edge) {
+                        is JsonObject -> {
+                            Triple(edge["from"] ?: edge["source"], edge["to"] ?: edge["target"], edge)
+                        }
+
+                        is JsonArray -> {
+                            require(edge.size == 3) { "Invalid Python graph edge" }
+                            Triple(edge[0], edge[1], edge[2] as JsonObject)
+                        }
+
+                        else -> {
+                            error("Invalid graph edge")
+                        }
+                    }
+                val from = requireNotNull(resolveEdgeEndpoint(source, vertexIndexToNodeId))
+                val to = requireNotNull(resolveEdgeEndpoint(target, vertexIndexToNodeId))
+                val weight = attributes["weight"]?.let { (it as JsonPrimitive).content.toDouble() } ?: 1.0
+                require(weight.isFinite()) { "Invalid weight for edge $from -> $to" }
                 _nodeText.putIfAbsent(from, from)
                 _nodeText.putIfAbsent(to, to)
                 graph.addEdge(from, to, weight)
@@ -826,8 +840,9 @@ class CausalGraphBuilder(
                     val arr = value as? JsonArray ?: continue
                     val vector =
                         arr
-                            .mapNotNull { (it as? JsonPrimitive)?.content?.toDoubleOrNull() }
+                            .map { (it as JsonPrimitive).content.toDouble() }
                             .toDoubleArray()
+                    require(vector.all(Double::isFinite)) { "Invalid embedding for node $nodeId" }
                     if (vector.isNotEmpty()) {
                         _nodeEmbeddings[nodeId] =
                             if (encoder is SimpleHashEmbedding && root["hashTokenizer"] == null) {
@@ -839,16 +854,18 @@ class CausalGraphBuilder(
                 }
             }
 
-            if (_nodeEmbeddings.isEmpty() && encoder != null) {
+            if (encoder != null) {
                 for ((nodeId, text) in _nodeText) {
-                    _nodeEmbeddings[nodeId] = encoder.encode(text)
+                    _nodeEmbeddings.getOrPut(nodeId) { encoder.encode(text) }
                 }
             }
             true
         } catch (ex: IOException) {
+            restoreState(previous)
             logger.error(ex) { "Error loading graph from $filepath" }
             false
         } catch (ex: RuntimeException) {
+            restoreState(previous)
             logger.error(ex) { "Error loading graph from $filepath" }
             false
         }

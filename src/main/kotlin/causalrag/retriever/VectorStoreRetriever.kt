@@ -13,6 +13,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import shared.rag.publishSnapshotFiles
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -126,20 +128,10 @@ class VectorStoreRetriever(
                     metadata
                 }
             }
-        val normalizedIds =
-            when {
-                ids == null -> {
-                    texts.indices.map { it.toString() }
-                }
-
-                ids.size != texts.size -> {
-                    logger.warn { "IDs length (${ids.size}) doesn't match texts (${texts.size})" }
-                    texts.indices.map { it.toString() }
-                }
-
-                else -> {
-                    ids
-                }
+        val explicitIds = ids?.takeIf { it.size == texts.size }
+        val rows =
+            normalizedMetadata.mapIndexed { index, row ->
+                row + ("id" to (explicitIds?.get(index) ?: row["id"]?.toString() ?: index.toString()))
             }
 
         if (!storeOriginal) {
@@ -148,10 +140,10 @@ class VectorStoreRetriever(
                     "retaining passages to keep hits aligned with vectors."
             }
         }
-        restoreState(IndexState(texts, normalizedMetadata, embed(texts)))
+        restoreState(IndexState(texts, rows, embed(texts)))
 
         if (cacheDir != null) {
-            cacheVectors(cacheDir, normalizedIds, normalizedMetadata)
+            cacheVectors(cacheDir)
         }
 
         logger.info { "Indexed ${texts.size} passages" }
@@ -308,13 +300,8 @@ class VectorStoreRetriever(
         return output
     }
 
-    private fun cacheVectors(
-        dir: String,
-        ids: List<String>,
-        metadata: List<Map<String, Any>>,
-    ): Boolean =
+    private fun cacheVectors(dir: String): Boolean =
         try {
-            Files.createDirectories(Path.of(dir))
             val json = Json { prettyPrint = true }
             val vectorsJson =
                 buildJsonArray {
@@ -324,7 +311,9 @@ class VectorStoreRetriever(
                 }
             val metaJson =
                 buildJsonObject {
-                    put("ids", buildJsonArray { ids.forEach { add(JsonPrimitive(it)) } })
+                    putJsonArray("ids") {
+                        metadata.forEachIndexed { index, row -> add(JsonPrimitive(row["id"]?.toString() ?: index.toString())) }
+                    }
                     put("metadata", buildJsonArray { metadata.forEach { add(mapToJson(it)) } })
                     put("passages", buildJsonArray { passages.forEach { add(JsonPrimitive(it)) } })
                     put("backend", JsonPrimitive(backend))
@@ -332,8 +321,10 @@ class VectorStoreRetriever(
                     put("embedding_provider", JsonPrimitive(embeddingProvider))
                     put("vector_dimension", JsonPrimitive(vectors.firstOrNull()?.size ?: 0))
                 }
-            Files.writeString(Path.of(dir, "vectors.json"), json.encodeToString(JsonElement.serializer(), vectorsJson))
-            Files.writeString(Path.of(dir, "metadata.json"), json.encodeToString(JsonElement.serializer(), metaJson))
+            publishSnapshotFiles(Path.of(dir), listOf("vectors.json", "metadata.json")) { staging ->
+                Files.writeString(staging.resolve("vectors.json"), json.encodeToString(JsonElement.serializer(), vectorsJson))
+                Files.writeString(staging.resolve("metadata.json"), json.encodeToString(JsonElement.serializer(), metaJson))
+            }
             logger.info { "Cached vectors to $dir" }
             true
         } catch (ex: IOException) {
@@ -393,7 +384,8 @@ class VectorStoreRetriever(
                 loadedPassages.indices.map { position ->
                     val row = (metadataRows?.getOrNull(position) as? JsonObject)?.let(::jsonObjectToMap).orEmpty()
                     val id = (ids?.getOrNull(position) as? JsonPrimitive)?.content ?: position.toString()
-                    mapOf("id" to id, "position" to position) + row
+                    val restoredId = if (id == position.toString()) row["id"]?.toString() ?: id else id
+                    mapOf("position" to position) + row + ("id" to restoredId)
                 }
             val compatibleVectors =
                 if (legacyHash) {
@@ -421,13 +413,7 @@ class VectorStoreRetriever(
      */
     fun saveIndex(dir: String): Boolean =
         try {
-            if (vectors.isEmpty() || passages.isEmpty()) {
-                logger.warn { "No vectors to save" }
-                false
-            } else {
-                val ids = passages.indices.map { it.toString() }
-                cacheVectors(dir, ids, metadata)
-            }
+            cacheVectors(dir)
         } catch (ex: IOException) {
             logger.error(ex) { "Error saving index" }
             false

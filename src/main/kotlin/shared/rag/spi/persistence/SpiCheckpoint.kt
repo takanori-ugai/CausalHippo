@@ -1,7 +1,6 @@
-package lightrag.services
+package shared.rag.spi.persistence
 
 import lightrag.utils.writeStorageFileAtomically
-import shared.rag.spi.persistence.PersistenceSession
 import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
@@ -13,13 +12,14 @@ import java.util.HexFormat
 internal suspend fun saveSpiCheckpoint(
     session: PersistenceSession,
     path: String,
+    objectsDirectory: String,
 ) {
     val root = session.resolveCheckpointPath(path)
     Files.createDirectories(root)
     val staged = Files.createTempDirectory(root, ".staging-")
     try {
         val snapshot = session.checkpoint(staged.toString())
-        val objects = Files.createDirectories(root.resolve("lightrag-objects"))
+        val objects = Files.createDirectories(root.resolve(objectsDirectory))
 
         fun publish(relative: String): String {
             val file = staged.resolve(relative)
@@ -28,7 +28,7 @@ internal suspend fun saveSpiCheckpoint(
             val name = HexFormat.of().formatHex(digest.digest()) + ".json"
             val target = objects.resolve(name)
             Files.move(file, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            return "lightrag-objects/$name"
+            return "$objectsDirectory/$name"
         }
 
         val manifest =

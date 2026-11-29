@@ -136,6 +136,17 @@ class TestVectorStoreRetriever {
     }
 
     @Test
+    fun explicitIdsSurviveLocalCheckpointAndOverridePositionalDefaults() {
+        val writer = VectorStoreRetriever(dimension = 16)
+        writer.indexCorpus(listOf("first", "second"), ids = listOf("doc-a", "doc-b"))
+        assertTrue(writer.saveIndex(tempDir.toString()))
+        val reader = VectorStoreRetriever(dimension = 16)
+        assertTrue(reader.loadIndex(tempDir.toString()))
+        assertEquals(listOf("doc-a", "doc-b"), reader.getMetadata().map { it["id"] })
+        assertEquals(listOf("first", "second"), reader.getPassages())
+    }
+
+    @Test
     fun corruptAndForeignProviderCachesPreserveTheLiveIndex() {
         val cache = Files.createDirectory(tempDir.resolve("corrupt-cache"))
         val metadata = cache.resolve("metadata.json")

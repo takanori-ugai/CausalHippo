@@ -146,6 +146,30 @@ class TestCausalGraph {
     }
 
     @Test
+    fun pythonSnapshotRestoresWeightedDirectedEdgesVariantsAndIsolatedNodes() {
+        Files.writeString(
+            tempFile,
+            """{"nodes":{"1":"rain","2":"flood","3":"heat"},"variants":{"1":["rainfall"]},"edges":[["1","2",{"weight":0.75}]]}""",
+        )
+        val graph = CausalGraphBuilder(extractorMethod = "rule", embeddingApiKey = "")
+        assertTrue(graph.load(tempFile.toString()))
+        assertEquals(setOf("1", "2", "3"), graph.getGraph().nodes())
+        assertEquals(
+            0.75,
+            graph
+                .getGraph()
+                .edges()
+                .single()
+                .weight,
+        )
+        assertEquals(setOf("2"), graph.getGraph().successors("1"))
+        assertEquals(listOf("rain", "rainfall"), graph.getNodeVariants("1"))
+        Files.writeString(tempFile, """{"nodes":{},"edges":[["broken"]]}""")
+        assertTrue(!graph.load(tempFile.toString()))
+        assertEquals(setOf("2"), graph.getGraph().successors("1"))
+    }
+
+    @Test
     fun shortestPathsAreSelectedAcrossAllRelevantPairs() {
         val graph = DirectedGraph()
         for (via in listOf("one", "two", "three")) {

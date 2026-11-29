@@ -544,6 +544,63 @@ class TestPipeline {
         }
 
     @Test
+    fun failedReplacementKeepsPreviousLocalSnapshotAndEmptyIndexCanReplaceIt() {
+        val path = tempDir.resolve("snapshot")
+        val rag = CausalRAG(configPath = configPath.toString())
+        rag.upsert(testDocs.first())
+        rag.saveGraph(path.toString())
+        Files.writeString(path.resolve("notes"), "retain")
+        rag.reindex(testDocs.last())
+        mockkConstructor(VectorStoreRetriever::class)
+        try {
+            every { anyConstructed<VectorStoreRetriever>().saveIndex(any()) } returns false
+            val replacement = CausalRAG(configPath = configPath.toString())
+            replacement.upsert(testDocs.last())
+            assertFailsWith<IllegalStateException> { replacement.saveGraph(path.toString()) }
+        } finally {
+            unmockkConstructor(VectorStoreRetriever::class)
+        }
+        rag.loadGraph(path.toString())
+        assertEquals(listOf(testDocs.first()), rag.retrieveContext("climate change"))
+        assertTrue(rag.retrieveCausalPaths("climate change").isNotEmpty())
+        rag.drop()
+        rag.saveGraph(path.toString())
+        rag.upsert(testDocs.last())
+        rag.loadGraph(path.toString())
+        assertTrue(rag.retrieveContext("coastal flooding").isEmpty())
+        assertTrue(rag.retrieveCausalPaths("coastal flooding").isEmpty())
+        assertEquals("retain", Files.readString(path.resolve("notes")))
+    }
+
+    @Test
+    fun spiCheckpointOnlyPublishesAndRestoresTheRequestedRag() {
+        InMemoryPersistenceBackend().open(emptyMap()).use { session ->
+            val rag = CausalRAG(configPath = configPath.toString(), persistenceSession = session, useUnifiedSpiForRetrievalAndIndex = true)
+            val snapshot = Files.createDirectory(tempDir.resolve("checkpoint"))
+            Files.writeString(snapshot.resolve("notes"), "retain")
+            session.kv("other").put("value", "original")
+            rag.upsert(testDocs.first())
+            rag.saveGraph(snapshot.toString())
+            assertTrue("other" !in Files.readString(snapshot.resolve("manifest.json")))
+            rag.reindex(testDocs.last())
+            session.kv("other").put("value", "updated")
+            rag.loadGraph(snapshot.toString())
+            assertEquals(listOf(testDocs.first()), rag.retrieveContext("climate change"))
+            assertEquals("updated", session.kv("other").get("value"))
+            assertEquals("retain", Files.readString(snapshot.resolve("notes")))
+            val incompatible =
+                CausalRAG(
+                    configPath = configPath.toString(),
+                    persistenceSession = session,
+                    useUnifiedSpiForRetrievalAndIndex = true,
+                    persistenceNamespacePrefix = "another",
+                )
+            assertFailsWith<IllegalStateException> { incompatible.loadGraph(snapshot.toString()) }
+            assertEquals(listOf(testDocs.first()), rag.retrieveContext("climate change"))
+        }
+    }
+
+    @Test
     fun testCorruptSnapshotPreservesLiveIndex() {
         val rag = CausalRAG(configPath = configPath.toString())
         rag.upsert(testDocs)
