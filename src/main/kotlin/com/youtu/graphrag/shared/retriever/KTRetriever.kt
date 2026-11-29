@@ -34,6 +34,8 @@ private data class NodeKey(
     val communityId: String = "",
 )
 
+private val NON_DISPLAY_PROPERTIES = setOf("name", "description", "properties", "label", "chunk id", "level")
+
 private data class TripleRecord(
     val source: String,
     val relation: String,
@@ -56,12 +58,16 @@ private data class TripleRecord(
                 .joinToString(" ")
 
     val contextFormat: String
-        get() = "(${source}${formatProps(sourceProperties)}, $relation, ${target}${formatProps(targetProperties)})"
+        get() = "(${formatEndpoint(source, sourceProperties)}, $relation, ${formatEndpoint(target, targetProperties)})"
 
-    private fun formatProps(props: Map<String, String>): String {
-        val filtered = props.filterKeys { it != "name" && it != "chunk id" }
-        if (filtered.isEmpty()) return ""
-        return " " + filtered.toString()
+    private fun formatEndpoint(
+        name: String,
+        props: Map<String, String>,
+    ): String {
+        val text = listOf(name, props["description"].orEmpty()).filter { it.isNotBlank() }.joinToString(" ")
+        val attributes = props.entries.filter { it.key !in NON_DISPLAY_PROPERTIES }
+        if (attributes.isEmpty()) return text
+        return text + attributes.joinToString(prefix = " [", postfix = "]") { (key, value) -> "$key: $value" }
     }
 
     val searchableText: String
@@ -470,15 +476,22 @@ class KTRetriever private constructor(
         chunks: List<String>,
         tripleLimit: Int = 20,
         chunkLimit: Int = 10,
+        promptSource: IrcotPromptSource = IrcotPromptSource.MAIN,
+        final: Boolean = false,
+        emptyRetrieval: Boolean = false,
     ): String {
-        val tripleSection = triples.take(tripleLimit).joinToString("\n")
-        val chunkSection = chunks.take(chunkLimit).joinToString("\n")
-        return buildString {
-            append("=== Triples ===\n")
-            append(tripleSection)
-            append("\n=== Chunks ===\n")
-            append(chunkSection)
-        }
+        val backend = promptSource == IrcotPromptSource.BACKEND
+        val prefix = if (final) "Final " else ""
+        val empty = emptyRetrieval && !backend
+        val facts = if (empty) "No relevant information found" else triples.take(tripleLimit).joinToString("\n")
+        val passages = chunks.take(chunkLimit)
+        val text =
+            when {
+                empty -> "No relevant chunks found"
+                backend -> passages.mapIndexed { index, passage -> "[Chunk ${index + 1}] $passage" }.joinToString("\n---\n")
+                else -> passages.joinToString("\n")
+            }
+        return "=== ${prefix}Triples ===\n$facts\n=== ${prefix}Chunks ===\n$text"
     }
 
     fun generatePrompt(

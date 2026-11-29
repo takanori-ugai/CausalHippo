@@ -194,11 +194,32 @@ class QuestionAnsweringService(
 
         val initialTriplesFormatted = tripleEntriesByRaw.values.toList()
         val initialChunks = chunkById.values.toList()
-        val initialPrompt =
-            buildBoundedPrompt(initialTriplesFormatted, initialChunks, config.retrieval.maxPromptTokens) { triples, chunks ->
-                val context = ktRetriever.buildKnowledgeContext(triples, chunks, tripleLimit = triples.size, chunkLimit = chunks.size)
-                ktRetriever.generatePrompt(originalQuestion, context)
+        val backendContext = ircotPromptSource == IrcotPromptSource.BACKEND
+
+        fun evidencePrompt(
+            facts: List<String>,
+            passages: List<String>,
+            final: Boolean = false,
+            render: (String) -> String,
+        ): BoundedPrompt? {
+            val triples = if (backendContext) facts.take(20) else facts
+            val chunks = if (backendContext) passages.take(10) else passages
+            return buildBoundedPrompt(triples, chunks, config.retrieval.maxPromptTokens) { selectedFacts, selectedPassages ->
+                val context =
+                    ktRetriever.buildKnowledgeContext(
+                        selectedFacts,
+                        selectedPassages,
+                        tripleLimit = selectedFacts.size,
+                        chunkLimit = selectedPassages.size,
+                        promptSource = ircotPromptSource,
+                        final = final,
+                        emptyRetrieval = facts.isEmpty() && passages.isEmpty(),
+                    )
+                render(context)
             }
+        }
+
+        val initialPrompt = evidencePrompt(initialTriplesFormatted, initialChunks) { ktRetriever.generatePrompt(originalQuestion, it) }
         val initialAnswer = generateAnswer(initialPrompt?.text).orEmpty()
         var finalAnswer = initialAnswer
         var answerEvidence = initialPrompt
@@ -223,7 +244,10 @@ class QuestionAnsweringService(
                 ),
             )
 
-            val thoughts = mutableListOf("Initial analysis (noagent mode): $initialAnswer")
+            val thoughts =
+                mutableListOf(
+                    if (backendContext) "Initial: ${initialAnswer.take(200)}" else "Initial analysis (noagent mode): $initialAnswer",
+                )
             val seenQueries = mutableSetOf(normalizeQuery(originalQuestion))
             var currentQuery = originalQuestion
             val maxSteps =
@@ -240,21 +264,11 @@ class QuestionAnsweringService(
                     measureTimeMillis {
                         val previousThoughts = thoughts.joinToString(" | ").ifBlank { "None" }
                         val ircotPrompt =
-                            buildBoundedPrompt(
-                                triplesSnapshotBefore,
-                                chunksSnapshotBefore,
-                                config.retrieval.maxPromptTokens,
-                            ) { triples, chunks ->
+                            evidencePrompt(triplesSnapshotBefore, chunksSnapshotBefore) { context ->
                                 ktRetriever.generateIrcotPrompt(
                                     currentQuery = currentQuery,
                                     originalQuestion = originalQuestion,
-                                    context =
-                                        ktRetriever.buildKnowledgeContext(
-                                            triples,
-                                            chunks,
-                                            tripleLimit = triples.size,
-                                            chunkLimit = chunks.size,
-                                        ),
+                                    context = context,
                                     previousThoughts = previousThoughts,
                                     step = stepIndex,
                                     promptSource = ircotPromptSource,
@@ -264,7 +278,7 @@ class QuestionAnsweringService(
                         thought = generateAnswer(ircotPrompt?.text).orEmpty()
                     }
 
-                thoughts.add(thought)
+                thoughts.add(if (backendContext) thought.take(400) else thought)
 
                 val stepTriples = stepPrompt?.triples.orEmpty()
                 val stepChunks = stepPrompt?.chunks.orEmpty()
@@ -323,17 +337,18 @@ class QuestionAnsweringService(
             }
         }
 
+        val synthesizeFinal = !backendContext && config.triggers.mode == "agent"
         val finalPrompt =
-            buildBoundedPrompt(
-                tripleEntriesByRaw.values.toList(),
-                chunkById.values.toList(),
-                config.retrieval.maxPromptTokens,
-            ) { triples, chunks ->
-                ktRetriever.generatePrompt(originalQuestion, buildFinalKnowledgeContext(triples, chunks))
+            if (synthesizeFinal) {
+                evidencePrompt(tripleEntriesByRaw.values.toList(), chunkById.values.toList(), final = true) {
+                    ktRetriever.generatePrompt(originalQuestion, it)
+                }
+            } else {
+                answerEvidence
             }
-        val generated = generateAnswer(finalPrompt?.text)
+        val generated = if (synthesizeFinal || finalAnswer.isBlank()) generateAnswer(finalPrompt?.text) else finalAnswer
         val responseAnswer = generated ?: finalAnswer
-        val evidence = if (generated != null) finalPrompt else answerEvidence.takeIf { finalAnswer.isNotBlank() } ?: finalPrompt
+        val evidence = if (generated != null || responseAnswer.isBlank()) finalPrompt else answerEvidence
         val finalTriples = evidence?.triples.orEmpty().map(::tripleIdentity)
         val finalChunks = evidence?.chunks.orEmpty()
         val answerStatus =
@@ -539,17 +554,6 @@ class QuestionAnsweringService(
             }
         }
     }
-
-    private fun buildFinalKnowledgeContext(
-        triples: List<String>,
-        chunks: List<String>,
-    ): String =
-        buildString {
-            append("=== Final Triples ===\n")
-            append(triples.joinToString("\n"))
-            append("\n=== Final Chunks ===\n")
-            append(chunks.joinToString("\n"))
-        }
 
     internal fun selectTopTriplesForQuestion(
         entries: List<TripleEntry>,

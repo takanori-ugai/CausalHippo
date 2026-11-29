@@ -1254,6 +1254,7 @@ class KTRetrieverTest {
                 mapOf(
                     "name" to "Ada",
                     "description" to "mathematician",
+                    "level" to "2",
                     "schema_type" to "person",
                     "chunk id" to "c1",
                 ),
@@ -1272,7 +1273,8 @@ class KTRetrieverTest {
                     "mathematician",
                     mapOf("nodes" to listOf("person")),
                 ).first
-        assertTrue((result["triples"] as List<*>).single().toString().contains("honors"))
+        val fact = (result["triples"] as List<*>).single().toString()
+        assertTrue(fact.startsWith("(Club [schema_type: organization], honors, Ada mathematician [schema_type: person]) [score: "), fact)
         assertEquals(listOf("c1"), result["chunk_ids"])
         assertEquals(emptyList<String>(), result["chunk_retrieval_results"])
     }
