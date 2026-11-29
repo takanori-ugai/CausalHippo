@@ -32,9 +32,8 @@ class IndexingReportTest {
         server.createContext("/v1/chat/completions") { exchange ->
             requestBody.set(exchange.requestBody.bufferedReader().use { it.readText() })
             val response =
-                """{"id":"test","model":"gpt-4o-mini",
-                    "choices":[{"index":0,"message":{"role":"assistant","content":"[]"},"finish_reason":"stop"}]}"""
-                    .toByteArray()
+                """{"id":"test","created":1,"object":"chat.completion","model":"gpt-4o-mini",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"[]"},"finish_reason":"stop"}]}""".toByteArray()
             exchange.responseHeaders.set("Content-Type", "application/json")
             exchange.sendResponseHeaders(200, response.size.toLong())
             exchange.responseBody.use { it.write(response) }
