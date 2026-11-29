@@ -141,7 +141,7 @@ class LightRagUnifiedAdapter(
         val data = asStringMap(raw["data"])
 
         val contextList = asStringList(data["context"])
-        if (data["context"] is List<*>) return textContextItems(contextList)
+        if (data["context"] is List<*> && data["chunks"] !is List<*>) return textContextItems(contextList)
 
         val contextText = (data["context"] as? String)?.trim().orEmpty()
         if (contextText.isNotBlank()) return textContextItems(listOf(contextText))

@@ -269,7 +269,7 @@ class UnifiedRagFactoryTest {
                 ),
             )
 
-            handle.persistence.kv("lightrag_chunks").put("chunk-2", mapOf("content" to "Indirect evidence"))
+            handle.persistence.kv("lightrag_chunks").put("chunk-2", mapOf("content" to "Indirect evidence", "file_path" to "indirect.txt"))
             val contextOnly =
                 handle.rag.query(
                     "How does Alpha relate to Gamma?",
@@ -282,6 +282,11 @@ class UnifiedRagFactoryTest {
                 )
 
             assertEquals(listOf("Indirect evidence"), contextOnly.context.map { it.text })
+            assertEquals("chunk-2", contextOnly.context.single().metadata["chunk_id"])
+            assertEquals("indirect.txt", contextOnly.references.single().title)
+            val noBudget = handle.rag.query("Alpha", UnifiedQuery(includeAnswer = false, maxContextTokens = 0))
+            assertTrue(noBudget.context.isEmpty())
+            assertTrue(noBudget.references.isEmpty())
             val disabled =
                 handle.rag.query(
                     "Alpha",

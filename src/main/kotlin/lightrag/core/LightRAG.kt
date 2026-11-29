@@ -6,7 +6,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import lightrag.operate.rankChunks
+import lightrag.operate.generateReferenceListFromChunks
+import lightrag.operate.rankAndLimitChunks
 import lightrag.operate.relationKey
 import lightrag.services.IngestionService
 import lightrag.services.QueryService
@@ -235,16 +236,19 @@ class LightRAG(
                 }
                 if (param.onlyNeedContext && (param.mode == "naive" || (graph.nodes.isEmpty() && graph.edges.isEmpty()))) {
                     val candidates = retrieveContextFromUnifiedSpi(query, maxOf(param.topK, param.chunkTopK, 1))
-                    val contextItems =
-                        rankChunks(
+                    val retained =
+                        rankAndLimitChunks(
                             query,
-                            candidates.distinct().map { mapOf("content" to it) },
+                            candidates,
                             param.copy(chunkTopK = param.chunkTopK.coerceAtLeast(1)),
                             storageManager.chunksVdb.globalConfig,
-                        ).map { it.getValue("content").toString() }
+                            param.maxTotalTokens,
+                        )
+                    val (references, chunks) = generateReferenceListFromChunks(retained)
+                    val texts = chunks.map { it.getValue("content").toString() }
                     return@withLock QueryResult(
-                        content = contextItems.joinToString(separator = "\n\n"),
-                        rawData = mapOf("data" to mapOf("context" to contextItems)),
+                        content = texts.joinToString(separator = "\n\n"),
+                        rawData = mapOf("data" to mapOf("context" to texts, "chunks" to chunks, "references" to references)),
                     )
                 }
             }
@@ -658,18 +662,19 @@ class LightRAG(
     private suspend fun retrieveContextFromUnifiedSpi(
         query: String,
         topK: Int,
-    ): List<String> {
+    ): List<Map<String, Any?>> {
         val session = unifiedSpiSession ?: return emptyList()
         val chunkSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
         val lexicalCandidates =
             chunkSnapshot.entries
-                .mapNotNull { (_, payload) ->
-                    asStringMap(payload)["content"]?.toString()?.trim()?.takeIf { it.isNotBlank() }
+                .mapNotNull { (id, payload) ->
+                    val row = asStringMap(payload)
+                    row.takeUnless { it["content"]?.toString().isNullOrBlank() }?.plus("chunk_id" to id)
                 }
 
         if (lexicalCandidates.isNotEmpty()) {
             return lexicalCandidates
-                .map { candidate -> candidate to lexicalMatchScore(query, candidate) }
+                .map { candidate -> candidate to lexicalMatchScore(query, candidate.getValue("content").toString()) }
                 .sortedByDescending { it.second }
                 .take(topK)
                 .map { it.first }
@@ -681,10 +686,12 @@ class LightRAG(
                 .vector(unifiedSpiVectorNamespace, dimensions = queryEmbedding.size, metric = "cosine")
                 .query(queryEmbedding, topK = topK.coerceAtLeast(1))
                 .mapNotNull { record ->
-                    record.metadata["content"]
-                        ?.toString()
-                        ?.trim()
-                        ?.takeIf { it.isNotBlank() }
+                    val row = record.metadata
+                    if ((row["kind"] == null || row["kind"] == "chunk") && !row["content"]?.toString().isNullOrBlank()) {
+                        row + ("chunk_id" to (row["chunk_id"] ?: record.id))
+                    } else {
+                        null
+                    }
                 }
         } catch (ex: RuntimeException) {
             logger.warn(ex) { "Unified SPI vector retrieval failed for LightRAG." }

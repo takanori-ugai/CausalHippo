@@ -159,6 +159,14 @@ fun processChunksUnified(
     chunkTokenLimit: Int,
     tokenizer: ((String) -> List<Int>),
     decoder: ((List<Int>) -> String),
+): List<Map<String, Any?>> = rankAndLimitChunks(query, uniqueChunks, queryParam, globalConfig, chunkTokenLimit)
+
+internal fun rankAndLimitChunks(
+    query: String,
+    uniqueChunks: List<Map<String, Any?>>,
+    queryParam: QueryParam,
+    globalConfig: Map<String, Any?>,
+    chunkTokenLimit: Int,
 ): List<Map<String, Any?>> {
     val resultChunks = mutableListOf<Map<String, Any?>>()
     var currentTokens = 0
