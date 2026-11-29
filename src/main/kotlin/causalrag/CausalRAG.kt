@@ -1,7 +1,6 @@
 package causalrag
 
 import causalrag.causalgraph.builder.CausalGraphBuilder
-import causalrag.causalgraph.builder.CausalTriple
 import causalrag.causalgraph.graph.DirectedGraph
 import causalrag.causalgraph.retriever.CausalPathRetriever
 import causalrag.causalgraph.retriever.expandPathNodes
@@ -14,6 +13,7 @@ import causalrag.retriever.SemanticRetriever
 import causalrag.retriever.VectorStoreRetriever
 import causalrag.utils.cosineSimilarity
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import shared.chunking.DEFAULT_INGEST_CHUNK_OVERLAP_TOKEN_SIZE
@@ -40,7 +40,6 @@ import java.time.Instant
 
 private val logger = KotlinLogging.logger("CausalRAG")
 private val caualRagConfigJson = Json { ignoreUnknownKeys = true }
-private val wordRegex = Regex("\\w+")
 
 /**
  * Output produced by CausalRAG query execution.
@@ -598,11 +597,15 @@ class CausalRAG(
                 nodes =
                     graph
                         .nodes()
-                        .sorted()
                         .map { nodeId ->
                             GraphNodeRecord(
                                 id = nodeId,
-                                data = mapOf("text" to (nodeText[nodeId] ?: nodeId)),
+                                data =
+                                    mapOf(
+                                        "text" to (nodeText[nodeId] ?: nodeId),
+                                        "embedding" to graphBuilder.getEmbedding(nodeId)?.toList().orEmpty(),
+                                        "variants" to graphBuilder.getNodeVariants(nodeId).drop(1),
+                                    ),
                             )
                         },
                 edges =
@@ -673,22 +676,22 @@ class CausalRAG(
     private fun hydrateLocalIndexFromUnifiedSpi() {
         val session = unifiedSpiSession ?: return
         val graphSnapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
-        graphBuilder.clear()
         val metadataSnapshot = session.kv(unifiedSpiMetadataNamespace).snapshot()
         val complete = metadataSnapshot.entries["completedPassages"] as? List<*>
-        graphBuilder.completedPassages.addAll(complete.orEmpty().filterIsInstance<String>())
-        if (graphSnapshot.edges.isNotEmpty()) {
-            val nodeLabels = graphSnapshot.nodes.associate { node -> node.id to (node.data["text"]?.toString() ?: node.id) }
-            val triples =
-                graphSnapshot.edges.map { edge ->
-                    CausalTriple(
-                        cause = nodeLabels[edge.source] ?: edge.source,
-                        effect = nodeLabels[edge.target] ?: edge.target,
-                        confidence = (edge.data["weight"] as? Number)?.toDouble(),
-                    )
-                }
-            graphBuilder.addTriples(triples)
-        }
+        val (graph, labels) = graphFromSnapshot(graphSnapshot)
+        graphBuilder.restoreState(
+            CausalGraphBuilder.IndexState(
+                graph = graph,
+                labels = labels,
+                variants =
+                    graphSnapshot.nodes.associate {
+                        it.id to (it.data["variants"] as? List<*>).orEmpty().filterIsInstance<String>()
+                    },
+                embeddings = graphEmbeddings(graphSnapshot, labels),
+                report = IndexingReport(),
+                completedPassages = complete.orEmpty().filterIsInstance<String>().toSet(),
+            ),
+        )
 
         val vectorSnapshot = session.vector(unifiedSpiVectorNamespace).snapshot()
         val records = vectorSnapshot.records.sortedBy { it.id }
@@ -750,34 +753,34 @@ class CausalRAG(
         }
     }
 
-    private fun retrievePathNodesFromUnifiedSpi(
-        graph: DirectedGraph,
-        nodeText: Map<String, String>,
-        query: String,
-        topK: Int = 5,
-        maxHops: Int = 2,
-    ): List<String> {
-        if (nodeText.isEmpty()) return emptyList()
-
-        val queryEmbedding = vectorRetriever.encodeForQuery(query)
-        val embeddings = mutableMapOf<String, DoubleArray>()
-        val seeds =
-            nodeText
-                .map { (id, label) ->
-                    val vector = queryEmbedding?.let { vectorRetriever.encodeForQuery(label) }
-                    val score =
-                        if (queryEmbedding != null && vector != null && vector.size == queryEmbedding.size) {
-                            embeddings[id] = vector
-                            cosineSimilarity(queryEmbedding, vector)
-                        } else {
-                            lexicalMatchScore(query, label)
+    private fun graphEmbeddings(
+        snapshot: GraphSnapshot,
+        labels: Map<String, String>,
+    ): Map<String, DoubleArray> {
+        val records = snapshot.nodes.associateBy { it.id }
+        val encoder = graphBuilder.getEncoder()
+        return buildMap {
+            for ((id, label) in labels) {
+                val data = records[id]?.data.orEmpty()
+                val embedding =
+                    if ("embedding" in data) {
+                        val values = data["embedding"] as? List<*> ?: continue
+                        if (values.isEmpty() || values.any { it !is Number || !it.toDouble().isFinite() }) continue
+                        DoubleArray(values.size) { (values[it] as Number).toDouble() }
+                    } else {
+                        // Legacy graph snapshots stored only labels.
+                        try {
+                            encoder?.encode(label) ?: continue
+                        } catch (ex: CancellationException) {
+                            throw ex
+                        } catch (ex: RuntimeException) {
+                            logger.warn(ex) { "Could not embed legacy graph node $id" }
+                            continue
                         }
-                    id to score
-                }.filter { it.second >= 0.5 }
-                .sortedByDescending { it.second }
-                .take(topK)
-                .map { it.first }
-        return expandPathNodes(graph, seeds, maxHops, embeddings)
+                    }
+                put(id, embedding)
+            }
+        }
     }
 
     private fun retrieveCausalPathsFromUnifiedSpi(
@@ -787,7 +790,9 @@ class CausalRAG(
         val session = unifiedSpiSession ?: return emptyList()
         val snapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
         val (graph, nodeText) = graphFromSnapshot(snapshot)
-        val relevantNodes = retrievePathNodesFromUnifiedSpi(graph, nodeText, query, topK = 5, maxHops = 1)
+        val embeddings = graphEmbeddings(snapshot, nodeText)
+        val seeds = graphRetriever.retrieveNodes(query, 5, 0.5, embeddings).map { it.first }
+        val relevantNodes = expandPathNodes(graph, seeds, 1, embeddings)
         return graph.shortestRelevantPaths(relevantNodes, maxPaths).map { path -> path.map { nodeText[it] ?: it } }
     }
 
@@ -795,6 +800,7 @@ class CausalRAG(
         val graph = DirectedGraph()
         val nodeText = mutableMapOf<String, String>()
         snapshot.nodes.forEach { node ->
+            graph.addNode(node.id)
             nodeText[node.id] = node.data["text"]?.toString() ?: node.id
         }
         snapshot.edges.forEach { edge ->
@@ -805,17 +811,4 @@ class CausalRAG(
         }
         return graph to nodeText
     }
-
-    private fun lexicalMatchScore(
-        query: String,
-        candidate: String,
-    ): Double {
-        val q = tokenizeForMatch(query)
-        if (q.isEmpty()) return 0.0
-        val c = tokenizeForMatch(candidate)
-        if (c.isEmpty()) return 0.0
-        return q.intersect(c).size.toDouble() / q.size.toDouble()
-    }
-
-    private fun tokenizeForMatch(text: String): Set<String> = wordRegex.findAll(text.lowercase()).map { it.value }.toSet()
 }

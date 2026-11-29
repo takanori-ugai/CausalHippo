@@ -38,7 +38,7 @@ class CausalPathRetriever(
         threshold: Double = 0.5,
     ): List<Pair<String, Double>> = retrieveNodes(query, topK, threshold, builder.nodeEmbeddings)
 
-    private fun retrieveNodes(
+    internal fun retrieveNodes(
         query: String,
         topK: Int,
         threshold: Double,
@@ -52,6 +52,7 @@ class CausalPathRetriever(
             val qEmb = encoder.encode(query)
             val scores = mutableMapOf<String, Double>()
             for ((nodeId, emb) in nodeEmbeddings) {
+                if (emb.isEmpty() || emb.size != qEmb.size) continue
                 val sim = cosineSimilarity(qEmb, emb)
                 if (sim >= threshold) {
                     scores[nodeId] = sim
@@ -61,6 +62,8 @@ class CausalPathRetriever(
                 .sortedByDescending { it.value }
                 .take(topK)
                 .map { it.key to it.value }
+        } catch (ex: java.util.concurrent.CancellationException) {
+            throw ex
         } catch (ex: RuntimeException) {
             logger.error(ex) { "Error retrieving nodes" }
             emptyList()

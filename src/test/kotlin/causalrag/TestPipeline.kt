@@ -2,9 +2,15 @@ package causalrag
 
 import causalrag.generator.llm.LLMInterface
 import causalrag.retriever.VectorStoreRetriever
+import causalrag.utils.EmbeddingModel
+import causalrag.utils.EmbeddingModelFactory
 import io.mockk.every
+import io.mockk.mockk
 import io.mockk.mockkConstructor
+import io.mockk.mockkObject
 import io.mockk.unmockkConstructor
+import io.mockk.unmockkObject
+import io.mockk.verify
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -321,7 +327,7 @@ class TestPipeline {
 
     @Test
     fun unifiedPathSearchRequiresARelevantSeedAndExpandsSimilarNodes() {
-        mockkConstructor(VectorStoreRetriever::class)
+        mockkObject(EmbeddingModelFactory)
         try {
             val vectors =
                 mapOf(
@@ -331,7 +337,9 @@ class TestPipeline {
                     "similar" to doubleArrayOf(0.4, 0.92),
                     "effect" to doubleArrayOf(0.0, -1.0),
                 )
-            every { anyConstructed<VectorStoreRetriever>().encodeForQuery(any()) } answers { vectors[firstArg<String>()] }
+            val encoder = mockk<EmbeddingModel>()
+            every { encoder.encode(any()) } answers { vectors.getValue(firstArg<String>()) }
+            every { EmbeddingModelFactory.createDefault(any(), any()) } returns encoder
             InMemoryPersistenceBackend().open(emptyMap()).use { session ->
                 val rag =
                     CausalRAG(
@@ -341,16 +349,41 @@ class TestPipeline {
                     )
                 session.graph("causalrag_graph").restore(
                     GraphSnapshot(
-                        nodes = listOf("seed", "effect", "similar").map { GraphNodeRecord(it) },
-                        edges = listOf(GraphEdgeRecord("seed", "effect"), GraphEdgeRecord("similar", "effect")),
+                        nodes =
+                            listOf(
+                                GraphNodeRecord("seed", data = mapOf("embedding" to vectors.getValue("seed").toList())),
+                                GraphNodeRecord("effect", data = mapOf("embedding" to vectors.getValue("effect").toList())),
+                                GraphNodeRecord("similar"), // Legacy label-only node.
+                                GraphNodeRecord("invalid", data = mapOf("text" to "query", "embedding" to listOf("bad"))),
+                            ),
+                        edges =
+                            listOf(
+                                GraphEdgeRecord("seed", "effect"),
+                                GraphEdgeRecord("similar", "effect"),
+                                GraphEdgeRecord("invalid", "effect"),
+                            ),
                     ),
                 )
                 assertEquals(setOf(listOf("seed", "effect"), listOf("similar", "effect")), rag.retrieveCausalPaths("query").toSet())
                 assertTrue(rag.retrieveCausalPaths("unrelated").isEmpty())
                 assertTrue(rag.retrieveCausalPaths("query", maxPaths = 0).isEmpty())
+                val reopened =
+                    CausalRAG(configPath = configPath.toString(), persistenceSession = session, useUnifiedSpiForRetrievalAndIndex = true)
+                reopened.upsert("rainfall")
+                val saved =
+                    session
+                        .graph("causalrag_graph")
+                        .snapshot()
+                        .nodes
+                        .associateBy { it.id }
+                assertEquals(vectors.getValue("seed").toList(), saved.getValue("seed").data["embedding"])
+                assertEquals(vectors.getValue("similar").toList(), saved.getValue("similar").data["embedding"])
+                verify(exactly = 0) { encoder.encode("seed") }
+                verify(exactly = 0) { encoder.encode("effect") }
+                verify(atLeast = 1) { encoder.encode("similar") }
             }
         } finally {
-            unmockkConstructor(VectorStoreRetriever::class)
+            unmockkObject(EmbeddingModelFactory)
         }
     }
 

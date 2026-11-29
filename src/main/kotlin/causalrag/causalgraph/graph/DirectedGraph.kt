@@ -7,6 +7,11 @@ class DirectedGraph {
     private val outEdges: MutableMap<String, MutableMap<String, Double>> = mutableMapOf()
     private val inEdges: MutableMap<String, MutableSet<String>> = mutableMapOf()
 
+    internal fun addNode(node: String) {
+        outEdges.getOrPut(node) { mutableMapOf() }
+        inEdges.getOrPut(node) { mutableSetOf() }
+    }
+
     /**
      * Adds or updates a directed edge.
      *
