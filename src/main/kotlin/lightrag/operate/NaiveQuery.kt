@@ -12,7 +12,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
-import kotlinx.serialization.json.Json
 import lightrag.core.CacheData
 import lightrag.core.QueryParam
 import lightrag.core.QueryParamCache
@@ -98,7 +97,7 @@ private suspend fun getVectorContext(
                         "source_type" to "vector",
                         "chunk_id" to (result["id"] ?: result["chunk_id"]),
                     )
-                validChunks.add(chunkWithMetadata)
+                validChunks.add(chunkWithMetadata + result.filterKeys { it == "content_headings" })
             }
         }
 
@@ -410,7 +409,6 @@ private fun buildNaivePromptContext(
     chunks: List<Map<String, Any?>>,
 ): PromptContext? {
     val tokenizer = params.tokenizer
-    val decoder = params.decoder
     val maxTotalTokens = maxTokens(params)
     val userPromptStr = buildUserPromptStr(params.queryParam)
     val responseType = params.queryParam.responseType ?: "Multiple Paragraphs"
@@ -426,26 +424,19 @@ private fun buildNaivePromptContext(
             userQuery = params.query,
         )
 
+    val candidates = chunks.distinctBy { it["chunk_id"] ?: it["id"] ?: it["content"] }
+    val ranked = rankChunks(params.query, candidates, params.queryParam, params.globalConfig)
     val processedChunks =
-        processChunksUnified(
-            query = params.query,
-            uniqueChunks = chunks,
-            queryParam = params.queryParam,
-            globalConfig = params.globalConfig,
-            sourceType = "vector",
-            chunkTokenLimit = availableChunkTokens,
-            tokenizer = tokenizer,
-            decoder = decoder,
-        )
+        fittingPrefix(ranked) { rows ->
+            val (references, cited) = generateReferenceListFromChunks(rows)
+            tokenizer(buildContextContent(cited, references)).size <= availableChunkTokens
+        }
     val (referenceList, processedChunksWithRefIds) = generateReferenceListFromChunks(processedChunks)
     val rawData = buildRawData(chunks, processedChunksWithRefIds, referenceList)
-    val contextContent = buildContextContent(processedChunksWithRefIds, referenceList)
+    val contextContent = if (processedChunks.isEmpty()) "" else buildContextContent(processedChunksWithRefIds, referenceList)
 
     val sysPrompt =
-        sysPromptTemplate
-            .replace("{response_type}", responseType)
-            .replace("{user_prompt}", userPromptStr)
-            .replace("{content_data}", contextContent)
+        renderSlots(sysPromptTemplate, "response_type" to responseType, "user_prompt" to userPromptStr, "content_data" to contextContent)
 
     val promptContent = listOf(sysPrompt, "---User Query---", params.query).joinToString("\n\n")
     val argsHash = computeArgsHash(params, maxTotalTokens, promptContent)
@@ -470,10 +461,7 @@ private fun calculateAvailableChunkTokens(
     userQuery: String,
 ): Int {
     val preSysPrompt =
-        sysPromptTemplate
-            .replace("{response_type}", responseType)
-            .replace("{user_prompt}", userPromptStr)
-            .replace("{content_data}", "")
+        renderSlots(sysPromptTemplate, "response_type" to responseType, "user_prompt" to userPromptStr, "content_data" to "")
     val sysPromptTokens = tokenizer(preSysPrompt).size
     val queryTokens = tokenizer(userQuery).size
     val bufferTokens = 200
@@ -513,26 +501,12 @@ private fun buildRawData(
 private fun buildContextContent(
     processedChunksWithRefIds: List<Map<String, Any?>>,
     referenceList: List<Map<String, String>>,
-): String {
-    val chunksContext =
-        processedChunksWithRefIds.map {
-            ChunkContext(
-                referenceId = it["reference_id"] as? String,
-                content = it["content"] as? String,
-            )
-        }
-
-    val textUnitsStr = Json.encodeToString(chunksContext)
-    val referenceListStr =
-        referenceList.joinToString("\n") { ref ->
-            "[${ref["reference_id"]}] ${ref["file_path"]}"
-        }
-
-    val naiveContextTemplate = Prompts.NAIVE_QUERY_CONTEXT
-    return naiveContextTemplate
-        .replace("{text_chunks_str}", textUnitsStr)
-        .replace("{reference_list_str}", referenceListStr)
-}
+): String =
+    renderSlots(
+        Prompts.NAIVE_QUERY_CONTEXT,
+        "text_chunks_str" to chunkLines(processedChunksWithRefIds),
+        "reference_list_str" to referenceLines(referenceList),
+    )
 
 private fun computeArgsHash(
     params: NaiveQueryParams,

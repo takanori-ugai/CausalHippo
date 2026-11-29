@@ -30,6 +30,44 @@ class QueryProcessorTest {
     private val processor = QueryProcessor(graph, entities, relations, textChunks, chat, null, emptyMap())
 
     @Test
+    fun `context uses source references and never expands placeholders in evidence`() =
+        runBlocking {
+            val ids = listOf("single", "one", "two", "unknown")
+            coEvery { entities.query("term", any()) } returns listOf(mapOf("entity_name" to "A"))
+            coEvery { graph.getNodesBatch(listOf("A")) } returns
+                mapOf(
+                    "A" to
+                        mapOf(
+                            "description" to "{text_chunks_str}",
+                            "entity_type" to "Person",
+                            "source_id" to ids.joinToString(Constants.GRAPH_FIELD_SEP),
+                        ),
+                )
+            coEvery { textChunks.getById(any()) } answers {
+                val id = firstArg<String>()
+                mapOf(
+                    "content" to "$id {reference_list_str}",
+                    "file_path" to
+                        when (id) {
+                            "single" -> "first.txt"
+                            "unknown" -> "unknown_source"
+                            else -> "second.txt"
+                        },
+                )
+            }
+            val params = QueryParam(mode = "local", onlyNeedContext = true, llKeywords = listOf("term"))
+            val result = assertNotNull(processor.kgQuery("question", params))
+            assertEquals(listOf("second.txt", "first.txt"), result.referenceList.map { it["file_path"] })
+            val rows = result.rawData?.get("chunks") as List<*>
+            assertEquals(listOf("2", "1", "1", ""), rows.map { (it as Map<*, *>)["reference_id"] })
+            assertTrue(result.content.orEmpty().contains(""""type":"Person""""))
+            assertTrue(result.content.orEmpty().contains("{text_chunks_str}"))
+            assertTrue(result.content.orEmpty().contains("single {reference_list_str}"))
+            val oversized = "template ".repeat(1000) + "{context_data}"
+            assertEquals("", processor.kgQuery("question", params.copy(maxTotalTokens = 700), oversized)?.content)
+        }
+
+    @Test
     fun `mix reranks all combined sources before the final chunk limit and builds matching references`() =
         runBlocking {
             val vectors = mockk<BaseVectorStorage>()
@@ -104,7 +142,7 @@ class QueryProcessorTest {
                 listOf(mapOf("src_id" to "Y", "tgt_id" to "X"), mapOf("src_id" to "B", "tgt_id" to "A"))
             coEvery { graph.getEdgesBatch(any()) } returns
                 (local + listOf("Y" to "X", "B" to "A")).associateWith { (_, target) -> mapOf("source_id" to target) }
-            coEvery { textChunks.getById(any()) } answers { mapOf("content" to firstArg<String>()) }
+            coEvery { textChunks.getById(any()) } answers { mapOf("content" to firstArg<String>(), "file_path" to "doc.txt") }
             val params = QueryParam(mode = "hybrid", onlyNeedContext = true, llKeywords = listOf("term"), hlKeywords = listOf("theme"))
             val capped = assertNotNull(processor.kgQuery("question", params.copy(topK = 1, chunkTopK = 1)))
             assertEquals(3, (capped.rawData?.get("relations") as List<*>).size)

@@ -15,6 +15,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
 import lightrag.core.CacheData
 import lightrag.core.QueryParam
 import lightrag.core.QueryParamCache
@@ -23,7 +24,6 @@ import lightrag.core.types.BaseGraphStorage
 import lightrag.core.types.BaseKVStorage
 import lightrag.core.types.BaseVectorStorage
 import lightrag.llm.KeywordExtractor
-import lightrag.utils.JsonUtils
 import lightrag.utils.Prompts
 import lightrag.utils.computeMd5
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
@@ -162,7 +162,7 @@ class QueryProcessor(
                     rawData = retainedData(emptyList(), emptyList(), emptyList()),
                 )
 
-        val contextResult = getContextStrForQuery(query, effectiveParam, chunksVdb)
+        val contextResult = getContextStrForQuery(query, effectiveParam, chunksVdb, systemPrompt)
         val sysPrompt = buildSystemPrompt(systemPrompt, effectiveParam, contextResult.contextStr)
         if (effectiveParam.onlyNeedContext) return QueryResult(content = contextResult.contextStr, rawData = contextResult.rawData)
         if (effectiveParam.onlyNeedPrompt) return QueryResult(content = "$sysPrompt\n\n---\n\n$query", rawData = contextResult.rawData)
@@ -215,10 +215,12 @@ class QueryProcessor(
     ): String {
         val sysPromptTemplate = systemPrompt ?: Prompts.RAG_RESPONSE
         val userPromptStr = queryParam.userPrompt?.let { "\n\n$it" } ?: "n/a"
-        return sysPromptTemplate
-            .replace("{response_type}", queryParam.responseType ?: "Multiple Paragraphs")
-            .replace("{user_prompt}", userPromptStr)
-            .replace("{context_data}", contextStr)
+        return renderSlots(
+            sysPromptTemplate,
+            "response_type" to (queryParam.responseType ?: "Multiple Paragraphs"),
+            "user_prompt" to userPromptStr,
+            "context_data" to contextStr,
+        )
     }
 
     private data class CacheKeys(
@@ -423,22 +425,30 @@ class QueryProcessor(
         query: String,
         queryParam: QueryParam,
         chunksVdb: BaseVectorStorage?,
+        systemPrompt: String?,
     ): ContextResult {
         val searchResult = performKgSearch(query, queryParam, chunksVdb)
         val model = (globalConfig["tiktoken_model"] as? String)?.ifBlank { DEFAULT_TIKTOKEN_MODEL } ?: DEFAULT_TIKTOKEN_MODEL
+
+        val available =
+            queryParam.maxTotalTokens.toLong() - countTokensWithJTokKit(query, model) -
+                countTokensWithJTokKit(buildSystemPrompt(systemPrompt, queryParam, ""), model) - 200
 
         fun render(
             entities: String = "",
             relations: String = "",
             chunks: List<Map<String, Any?>> = emptyList(),
-        ): String =
-            Prompts.KG_QUERY_CONTEXT
-                .replace("{entities_str}", entities)
-                .replace("{relations_str}", relations)
-                .replace("{text_chunks_str}", buildTextChunksStr(chunks))
-                .replace("{reference_list_str}", buildReferenceListStr(chunks))
-
-        if (countTokensWithJTokKit(render(), model) > queryParam.maxTotalTokens) {
+        ): String {
+            val (refs, rows) = generateReferenceListFromChunks(chunks)
+            return renderSlots(
+                Prompts.KG_QUERY_CONTEXT,
+                "entities_str" to entities,
+                "relations_str" to relations,
+                "text_chunks_str" to chunkLines(rows),
+                "reference_list_str" to referenceLines(refs),
+            )
+        }
+        if (countTokensWithJTokKit(render(), model) > available) {
             val emptyRows = emptyList<Map<String, Any>>()
             return ContextResult("", retainedData(emptyRows, emptyRows, emptyRows))
         }
@@ -446,14 +456,14 @@ class QueryProcessor(
             fittingPrefix(searchResult.finalEntities) { rows ->
                 val text = buildEntitiesStr(rows)
                 countTokensWithJTokKit(text, model) <= queryParam.maxEntityTokens &&
-                    countTokensWithJTokKit(render(entities = text), model) <= queryParam.maxTotalTokens
+                    countTokensWithJTokKit(render(entities = text), model) <= available
             }
         val entitiesStr = buildEntitiesStr(entities)
         val relations =
             fittingPrefix(searchResult.finalRelations) { rows ->
                 val text = buildRelationsStr(rows)
                 countTokensWithJTokKit(text, model) <= queryParam.maxRelationTokens &&
-                    countTokensWithJTokKit(render(entitiesStr, text), model) <= queryParam.maxTotalTokens
+                    countTokensWithJTokKit(render(entitiesStr, text), model) <= available
             }
         val relationsStr = buildRelationsStr(relations)
 
@@ -469,7 +479,7 @@ class QueryProcessor(
                 .let { rankChunks(query, it, queryParam, globalConfig) }
         val allChunks =
             fittingPrefix(chunks) { rows ->
-                countTokensWithJTokKit(render(entitiesStr, relationsStr, rows), model) <= queryParam.maxTotalTokens
+                countTokensWithJTokKit(render(entitiesStr, relationsStr, rows), model) <= available
             }
         val contextContent =
             if (entities.isEmpty() && relations.isEmpty() &&
@@ -488,58 +498,32 @@ class QueryProcessor(
         relations: List<Map<String, Any>>,
         chunks: List<Map<String, Any?>>,
     ): Map<String, Any> {
-        val records = mapOf("entities" to entities, "relations" to relations, "chunks" to chunks)
-        val references =
-            chunks.mapIndexed { index, chunk ->
-                mapOf("reference_id" to (index + 1).toString(), "file_path" to (chunk["file_path"] ?: "unknown_source"))
-            }
+        val (references, rows) = generateReferenceListFromChunks(chunks)
+        val records = mapOf("entities" to entities, "relations" to relations, "chunks" to rows)
         return records + ("data" to mapOf("context_records" to records, "references" to references))
     }
 
-    private fun <T> fittingPrefix(
-        rows: List<T>,
-        fits: (List<T>) -> Boolean,
-    ): List<T> {
-        if (rows.isEmpty() || fits(rows)) return rows
-        var low = 0
-        var high = rows.lastIndex
-        while (low < high) {
-            val mid = low + (high - low + 1) / 2
-            if (fits(rows.subList(0, mid))) low = mid else high = mid - 1
-        }
-        return rows.subList(0, low)
-    }
-
     private fun buildEntitiesStr(entities: List<Map<String, Any>>): String =
-        entities.joinToString("\n") { entity ->
-            val content = (entity["content"] ?: entity["description"] ?: "").toString()
-            """{ "entity_name": "${JsonUtils.escape(entity["entity_name"].toString())}", "content": "${
-                JsonUtils.escape(content)
-            }" }"""
+        entities.joinToString("\n") { row ->
+            Json.encodeToString(
+                mapOf(
+                    "entity" to row["entity_name"].toString(),
+                    "type" to (row["entity_type"] ?: "UNKNOWN").toString(),
+                    "description" to (row["description"] ?: row["content"] ?: "UNKNOWN").toString(),
+                ),
+            )
         }
 
     private fun buildRelationsStr(relations: List<Map<String, Any>>): String =
-        relations.joinToString("\n") { relation ->
-            """{ "src_id": "${JsonUtils.escape(
-                relation["src_id"].toString(),
-            )}", "tgt_id": "${JsonUtils.escape(relation["tgt_id"].toString())}", "content": "${
-                JsonUtils.escape((relation["description"] ?: "").toString())
-            }" }"""
+        relations.joinToString("\n") { row ->
+            Json.encodeToString(
+                mapOf(
+                    "entity1" to row["src_id"].toString(),
+                    "entity2" to row["tgt_id"].toString(),
+                    "description" to (row["description"] ?: "UNKNOWN").toString(),
+                ),
+            )
         }
-
-    private fun buildTextChunksStr(allChunks: List<Map<String, Any?>>): String =
-        allChunks
-            .mapIndexed { index, chunk ->
-                val content = chunk["content"]?.toString() ?: ""
-                """{ "reference_id": "${index + 1}", "content": "${JsonUtils.escape(content)}" }"""
-            }.joinToString("\n")
-
-    private fun buildReferenceListStr(allChunks: List<Map<String, Any?>>): String =
-        allChunks
-            .mapIndexed { index, chunk ->
-                val filePath = chunk["file_path"] ?: "unknown_source"
-                "[${index + 1}] $filePath"
-            }.joinToString("\n")
 
     private fun <T> interleave(
         local: List<T>,
