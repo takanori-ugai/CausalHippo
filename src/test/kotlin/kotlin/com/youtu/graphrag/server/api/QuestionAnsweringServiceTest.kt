@@ -2,6 +2,7 @@ package com.youtu.graphrag.server.api
 
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.llm.LlmClient
+import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
@@ -358,6 +359,7 @@ class QuestionAnsweringServiceTest {
 
         var retrievalPromptCalls = 0
         var ircotCalls = 0
+        var synthesis = ""
         val qaService =
             QuestionAnsweringService(
                 config = config,
@@ -393,6 +395,7 @@ class QuestionAnsweringServiceTest {
                                     if (retrievalPromptCalls == 1) {
                                         "Initial fallback answer"
                                     } else {
+                                        synthesis = prompt
                                         ""
                                     }
                                 }
@@ -408,6 +411,7 @@ class QuestionAnsweringServiceTest {
                 )
             }
 
+        assertTrue("Question: Who leads Project Alpha?" in synthesis && "=== Final Chunks ===" in synthesis, synthesis)
         assertEquals("Tokyo", response.answer)
         assertTrue(ircotCalls >= 2)
         assertEquals(2, response.reasoningSteps.count { it.type == "ircot_step" })
@@ -417,6 +421,7 @@ class QuestionAnsweringServiceTest {
     fun `answer question terminates ircot on repeated query after normalization`() {
         val root = createRootDir()
         val config = createTestConfig(root)
+        config.overrideConfig(mapOf("retrieval" to mapOf("agent" to mapOf("max_steps" to 4))))
 
         writeCorpus(
             root = root,
@@ -454,7 +459,13 @@ class QuestionAnsweringServiceTest {
 
                                 prompt.contains("Previous Thoughts") -> {
                                     ircotCalls += 1
-                                    "The new query is: who leads project alpha?   "
+                                    if (ircotCalls ==
+                                        1
+                                    ) {
+                                        "The new query is: Who wrote `Project Alpha`?"
+                                    } else {
+                                        "The new query is: who leads project alpha?   "
+                                    }
                                 }
 
                                 else -> {
@@ -478,8 +489,41 @@ class QuestionAnsweringServiceTest {
             }
 
         assertEquals("Seed answer from initial context.", response.answer)
-        assertEquals(1, ircotCalls)
-        assertEquals(1, response.reasoningSteps.count { it.type == "ircot_step" })
+        assertEquals(2, ircotCalls)
+        assertEquals(
+            listOf("Who leads Project Alpha?", "Who wrote `Project Alpha`?"),
+            response.reasoningSteps
+                .filter {
+                    it.type ==
+                        "ircot_step"
+                }.map { it.question },
+        )
+    }
+
+    @Test
+    fun `question decomposition reads the configured dataset ontology and retains literal input`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        val schema = root.resolve("custom-ontology.json")
+        Files.writeString(schema, """{"Nodes":["CustomType"]}""")
+        config.overrideConfig(mapOf("datasets" to mapOf("custom" to mapOf("schema_path" to schema.fileName.toString()))))
+        val graph = root.resolve("output/graphs/custom_new.json")
+        Files.createDirectories(graph.parent)
+        Files.writeString(graph, "[]")
+        val prompts = mutableListOf<String>()
+        val model =
+            object : LlmClient {
+                override fun complete(prompt: String): String {
+                    prompts += prompt
+                    return ""
+                }
+            }
+        val service = QuestionAnsweringService(config, root, model)
+        runBlocking {
+            assertFailsWith<IllegalArgumentException> { service.answerQuestion("absent", "  ") }
+            service.answerQuestion("custom", "  Who is {context}?  ")
+        }
+        assertTrue("CustomType" in prompts.first() && "Who is {context}?" in prompts.first())
     }
 
     @Test
@@ -532,7 +576,7 @@ class QuestionAnsweringServiceTest {
     fun `initial answer remains available when final generation fails`() {
         val root = createRootDir()
         val config = createTestConfig(root)
-        config.overrideConfig(mapOf("triggers" to mapOf("mode" to "noagent")))
+        config.overrideConfig(mapOf("triggers" to mapOf("mode" to "agent")))
         writeCorpus(root, "fallback_ds", listOf(mapOf("title" to "A", "text" to "Evidence for this question.")))
         GraphConstructionService(config = config, rootDir = root).constructGraph("fallback_ds")
 
@@ -548,6 +592,65 @@ class QuestionAnsweringServiceTest {
         assertEquals("fallback", response.answerStatus)
         assertEquals("Initial grounded answer", response.answer)
         assertTrue(response.retrievedChunks.isNotEmpty())
+    }
+
+    @Test
+    fun `backend context numbers and separates ten chunks and returns the evidence used by reflection`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("triggers" to mapOf("mode" to "agent"), "retrieval" to mapOf("agent" to mapOf("enableIrcot" to true))))
+        val graph = root.resolve("output/graphs/sample_new.json")
+        graph.parent.createDirectories()
+        Files.writeString(graph, "[]")
+        val chunks = root.resolve("output/chunks/sample.txt")
+        chunks.parent.createDirectories()
+        Files.writeString(chunks, (1..12).joinToString("\n") { "id: c$it\tChunk: Project evidence $it" })
+        val prompts = mutableListOf<String>()
+        val client =
+            object : LlmClient {
+                override fun complete(prompt: String): String = ""
+
+                override fun completeStrict(prompt: String): String {
+                    prompts += prompt
+                    return if (prompts.size == 1) "Initial answer" else "So the answer is: Verified answer"
+                }
+            }
+        val response =
+            runBlocking {
+                QuestionAnsweringService(config, root, client, IrcotPromptSource.BACKEND).answerQuestion("sample", "Project evidence")
+            }
+        assertEquals("Verified answer", response.answer)
+        assertEquals(2, prompts.size)
+        assertEquals(10, response.retrievedChunks.size)
+        val expected = response.retrievedChunks.mapIndexed { i, text -> "[Chunk ${i + 1}] $text" }.joinToString("\n---\n")
+        for (prompt in prompts) {
+            assertTrue("=== Chunks ===\n$expected" in prompt && "[Chunk 11]" !in prompt)
+        }
+    }
+
+    @Test
+    fun `noagent uses the initial context once and keeps empty retrieval notices out of evidence`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        config.overrideConfig(mapOf("triggers" to mapOf("mode" to "noagent")))
+        val graph = root.resolve("output/graphs/sample_new.json")
+        graph.parent.createDirectories()
+        Files.writeString(graph, "[]")
+        val prompts = mutableListOf<String>()
+        val client =
+            object : LlmClient {
+                override fun complete(prompt: String): String = ""
+
+                override fun completeStrict(prompt: String): String {
+                    prompts += prompt
+                    return "Unknown"
+                }
+            }
+        val response = runBlocking { QuestionAnsweringService(config, root, client).answerQuestion("sample", "Who leads Project Alpha?") }
+        assertTrue("=== Triples ===\nNo relevant information found\n=== Chunks ===\nNo relevant chunks found" in prompts.single())
+        assertEquals("generated", response.answerStatus)
+        assertEquals("Unknown", response.answer)
+        assertTrue(response.retrievedChunks.isEmpty() && response.retrievedTriples.isEmpty())
     }
 
     @Test

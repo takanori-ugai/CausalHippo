@@ -36,6 +36,31 @@ class EvidenceIntegrityTest {
     }
 
     @Test
+    fun `failed graph commit restores schema corpus and chunks from the same generation`() {
+        val root = Files.createTempDirectory("youtu-artifact-generation")
+        try {
+            val graph = root.resolve("graph.json")
+            val corpus = root.resolve("corpus.json")
+            val schema = root.resolve("schema.json")
+            val chunks = root.resolve("chunks.txt")
+            for (file in listOf(graph, schema, chunks)) Files.writeString(file, "old")
+            val replacement = listOf(graph, schema, chunks, corpus).associateWith { "new".encodeToByteArray() }
+            assertFailsWith<IOException> {
+                DatasetArtifacts.publishFiles(graph, replacement, move = { from, to ->
+                    if (to == graph) throw IOException("injected graph commit failure")
+                    Files.move(from, to, ATOMIC_MOVE, REPLACE_EXISTING)
+                })
+            }
+            DatasetArtifacts.read(graph) {
+                for (file in listOf(graph, schema, chunks)) assertEquals("old", Files.readString(file))
+                assertTrue(Files.notExists(corpus))
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
     fun `failed first graph publication leaves no chunk file`() {
         val root = Files.createTempDirectory("youtu-artifact-first-publication")
         try {
@@ -187,6 +212,13 @@ class EvidenceIntegrityTest {
     fun `retrieved triples skip blank entries and retain the display score`() {
         val entries = toTripleEntries(listOf("  ", " (A, relates_to, B) [score: 0.900] "))
         assertEquals(listOf(TripleEntry("(A, relates_to, B)", "(A, relates_to, B) [score: 0.900]")), entries)
+    }
+
+    @Test
+    fun `original question ranking ignores the display score annotation`() {
+        val service = QuestionAnsweringService(ConfigManager("config/base_config.json"))
+        val entries = toTripleEntries(listOf("(Ada, visits, Oslo) [score: 0.999]", "(Ada, score, 12) [score: 0.200]"))
+        assertEquals(listOf(entries.last()), service.selectTopTriplesForQuestion(entries, "score", 1))
     }
 
     @Test

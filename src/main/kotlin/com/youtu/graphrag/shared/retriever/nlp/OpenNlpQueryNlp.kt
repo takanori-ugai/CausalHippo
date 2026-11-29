@@ -24,6 +24,7 @@ class OpenNlpQueryNlp private constructor(
             .filter { word -> word.isNotBlank() }
             .toSet()
 
+    @Synchronized
     override fun analyze(question: String): QueryNlpAnalysis {
         val normalizedQuestion = question.trim()
         if (normalizedQuestion.isBlank()) {

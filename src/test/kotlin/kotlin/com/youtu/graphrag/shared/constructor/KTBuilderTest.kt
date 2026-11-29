@@ -215,6 +215,39 @@ class KTBuilderTest {
     }
 
     @Test
+    fun `later chunks use discovered types and a failed build leaves the seed schema intact`() {
+        val root = Files.createTempDirectory("youtu-schema-turns")
+        val schemaPath = root.resolve("schema.json")
+        val seed = """{"Nodes":["Seed"]}"""
+        schemaPath.writeText(seed)
+        val corpus = root.resolve("corpus.json")
+        mapper.writeValue(corpus.toFile(), listOf(mapOf("title" to "{schema}", "text" to "word ".repeat(25))))
+        val config = createTestConfig(root, "agent")
+        config.overrideConfig(mapOf("construction" to mapOf("chunk_size" to 8, "overlap" to 0, "min_tail_tokens" to 1)))
+        val prompts = mutableListOf<String>()
+        var fail = true
+        val model =
+            object : LlmClient {
+                override fun complete(prompt: String): String {
+                    prompts += prompt
+                    if (prompts.size == 2 && fail) error("extraction failed")
+                    return """{"new_schema_types":{"nodes":["Discovered"]}}"""
+                }
+            }
+        val builder = KTBuilder("demo", schemaPath.pathString, "agent", config, root, model)
+        assertFailsWith<IllegalStateException> { builder.buildKnowledgeGraph(corpus.pathString) }
+        assertEquals(seed, schemaPath.readText())
+        assertTrue("{schema}" in prompts.first())
+        assertTrue("Discovered" !in prompts.first())
+        assertTrue("Discovered" in prompts[1])
+        fail = false
+        prompts.clear()
+        builder.buildKnowledgeGraph(corpus.pathString)
+        assertTrue("Discovered" !in prompts.first())
+        assertTrue("Discovered" in schemaPath.readText())
+    }
+
+    @Test
     fun `construction prompt uses novel alias for anony_chs dataset`() {
         val root = Files.createTempDirectory("youtu-graphrag-ktbuilder-prompt-alias-test")
         val schemaPath = root.resolve("schemas/demo.json").also { it.parent.createDirectories() }
@@ -383,7 +416,7 @@ class KTBuilderTest {
             object : LlmClient {
                 override fun complete(prompt: String): String {
                     if (prompt.startsWith("Summarize this graph community")) {
-                        return ""
+                        return """{"name":"Tokyo employers","summary":"Acme employs Alice in Tokyo."}"""
                     }
                     return """
                         {
@@ -430,7 +463,8 @@ class KTBuilderTest {
                 ?.get("description")
                 ?.toString()
                 .orEmpty()
-        assertTrue(description.startsWith("Community centered on"))
+        assertEquals("Acme employs Alice in Tokyo.", description)
+        assertEquals("Tokyo employers", communityNode?.properties?.get("name"))
         val members = communityNode?.properties?.get("members") as? List<*>
         assertTrue(members != null)
         assertTrue(members.contains("Alice"))

@@ -4,6 +4,7 @@ import com.youtu.graphrag.server.api.QuestionAnsweringService
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.config.ConfigProvider
 import com.youtu.graphrag.shared.constructor.KTBuilder
+import com.youtu.graphrag.shared.graph.DatasetArtifacts
 import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
@@ -125,7 +126,6 @@ class MainCommand(
             try {
                 val datasetConfig = config.getDatasetConfig(datasetName)
                 logger.info { "Building knowledge graph for dataset: $datasetName" }
-                clearCacheFiles(datasetName, config)
 
                 val builder =
                     KTBuilder(
@@ -135,6 +135,13 @@ class MainCommand(
                         config = config,
                     )
                 builder.buildKnowledgeGraph(datasetConfig.corpusPath)
+                DatasetArtifacts.invalidateCaches(
+                    sanitizeDatasetName(datasetName),
+                    resolvePath(config.retrieval.cacheDir),
+                    resolvePath(config.output.logsDir),
+                    resolvePath(config.output.graphsDir),
+                    resolvePath(config.output.chunksDir),
+                )
                 logger.info { "Successfully built knowledge graph for dataset: $datasetName" }
             } catch (error: Exception) {
                 logger.error(error) { "Failed to build knowledge graph for dataset: $datasetName" }
@@ -331,56 +338,12 @@ class MainCommand(
         }
     }
 
-    private fun clearCacheFiles(
-        datasetName: String,
-        config: ConfigManager,
-    ) {
-        val sanitizedName = sanitizeDatasetName(datasetName)
-        deleteRecursivelyIfExists(resolvePath(config.retrieval.cacheDir).resolve(sanitizedName))
-        deleteRecursivelyIfExists(resolvePath(config.output.chunksDir).resolve("$sanitizedName.txt"))
-        deleteRecursivelyIfExists(resolvePath(config.output.graphsDir).resolve("${sanitizedName}_new.json"))
-
-        deleteDatasetPrefixEntries(resolvePath(config.output.logsDir), datasetName)
-        deleteDatasetPrefixEntries(resolvePath(config.output.chunksDir), datasetName)
-        deleteDatasetPrefixEntries(resolvePath(config.output.graphsDir), datasetName)
-    }
-
-    private fun deleteDatasetPrefixEntries(
-        directory: Path,
-        datasetName: String,
-    ) {
-        if (!directory.exists() || !directory.isDirectory()) {
-            return
-        }
-
-        val prefix = "${sanitizeDatasetName(datasetName)}_"
-        directory.listDirectoryEntries().forEach { entry ->
-            if (entry.fileName.toString().startsWith(prefix)) {
-                deleteRecursivelyIfExists(entry)
-            }
-        }
-    }
-
     private fun sanitizeDatasetName(name: String): String =
         name
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
             .replace(Regex("\\.+"), ".")
             .trim { it == '.' || it == '_' || it == '-' }
             .ifBlank { "default_dataset" }
-
-    private fun deleteRecursivelyIfExists(path: Path) {
-        if (!path.exists()) {
-            return
-        }
-
-        if (path.isDirectory()) {
-            path.listDirectoryEntries().forEach { child ->
-                deleteRecursivelyIfExists(child)
-            }
-        }
-
-        path.deleteIfExists()
-    }
 
     private fun resolvePath(path: String): Path {
         val candidate = Path.of(path)
