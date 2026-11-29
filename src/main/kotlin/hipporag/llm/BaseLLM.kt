@@ -12,3 +12,11 @@ interface BaseLLM {
      */
     fun infer(messages: List<Message>): LlmResult
 }
+
+/** A chat provider that supports an output budget on a single request. */
+interface TokenLimitedLLM : BaseLLM {
+    fun inferWithMaxTokens(
+        messages: List<Message>,
+        maxTokens: Int,
+    ): LlmResult
+}

@@ -5,6 +5,10 @@ import dev.langchain4j.data.message.ChatMessage
 import dev.langchain4j.data.message.SystemMessage
 import dev.langchain4j.data.message.UserMessage
 import dev.langchain4j.model.chat.ChatModel
+import dev.langchain4j.model.chat.request.ChatRequest
+import dev.langchain4j.model.chat.response.ChatResponse
+import dev.langchain4j.model.openai.OpenAiChatRequestParameters
+import dev.langchain4j.model.openaiofficial.OpenAiOfficialChatModel
 import hipporag.utils.LlmResult
 import hipporag.utils.Message
 
@@ -13,13 +17,23 @@ import hipporag.utils.Message
  */
 class LangChainChatLLM(
     private val model: ChatModel,
-) : BaseLLM {
-    /**
-     * Sends [messages] to the underlying LangChain4j model.
-     */
-    override fun infer(messages: List<Message>): LlmResult {
-        val chatMessages = messages.map { toChatMessage(it) }
-        val response = chat(chatMessages)
+) : TokenLimitedLLM {
+    override fun infer(messages: List<Message>): LlmResult = toResult(model.chat(messages.map(::toChatMessage)))
+
+    override fun inferWithMaxTokens(
+        messages: List<Message>,
+        maxTokens: Int,
+    ): LlmResult {
+        val request = ChatRequest.builder().messages(messages.map(::toChatMessage))
+        if (model is OpenAiOfficialChatModel) {
+            request.parameters(OpenAiChatRequestParameters.builder().maxCompletionTokens(maxTokens).build())
+        } else {
+            request.maxOutputTokens(maxTokens)
+        }
+        return toResult(model.chat(request.build()))
+    }
+
+    private fun toResult(response: ChatResponse): LlmResult {
         val aiMessage = response.aiMessage()
         val responseText = aiMessage.text()
 
@@ -34,8 +48,6 @@ class LangChainChatLLM(
 
         return LlmResult(response = responseText ?: "", metadata = metadata)
     }
-
-    private fun chat(chatMessages: List<ChatMessage>) = model.chat(chatMessages)
 
     private fun toChatMessage(message: Message): ChatMessage =
         when (message.role.lowercase()) {

@@ -1,6 +1,7 @@
 package hipporag.rerank
 
 import hipporag.llm.BaseLLM
+import hipporag.llm.TokenLimitedLLM
 import hipporag.utils.LlmResult
 import io.mockk.every
 import io.mockk.mockk
@@ -9,6 +10,56 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class DSPyFilterTest {
+    @Test
+    fun candidateJsonMatchesPythonFormattingAndPreservesLiteralQuestionText() {
+        val model = mockk<BaseLLM>()
+        var prompt = ""
+        every { model.infer(any()) } answers {
+            prompt = firstArg<List<hipporag.utils.Message>>().last().content
+            LlmResult("""{"fact":[]}""", emptyMap())
+        }
+        DSPyFilter(model).rerank("Who is {fact_before_filter}?", listOf(listOf("東京", "is", "a city")), listOf(0), 1)
+        assertTrue("Who is {fact_before_filter}?" in prompt)
+        assertTrue("""{"fact": [["\u6771\u4eac", "is", "a city"]]}""" in prompt, prompt)
+    }
+
+    @Test
+    fun selectsTheLastValidOutputSectionAndAcceptsSingleQuotedFacts() {
+        val model = mockk<TokenLimitedLLM>()
+        every { model.inferWithMaxTokens(any(), 512) } returns
+            LlmResult(
+                """
+                [[ ## fact_before_filter ## ]]
+                {"fact":[["Noise","visits","Rome"]]}
+                [[ ## fact_after_filter ## ]]
+                {"fact":[]}
+                [[ ## fact_after_filter ## ]]
+                {'fact': [('alce', 'vists', 'pariss'),],}
+                [[ ## completed ## ]]
+                """.trimIndent(),
+                emptyMap(),
+            )
+        val candidates = listOf(listOf("noise", "visits", "rome"), listOf("alice", "visits", "paris"))
+        val (ids, facts) = DSPyFilter(model).rerank("Where?", candidates, listOf(27, 9), 1)
+        assertEquals(listOf(9), ids)
+        assertEquals(listOf(candidates.last()), facts)
+    }
+
+    @Test
+    fun anEchoedInputWithoutAnOutputSectionDoesNotRecognizeAnyFact() {
+        val model = mockk<BaseLLM>()
+        every { model.infer(any()) } returns LlmResult("[[ ## fact_before_filter ## ]]\n{\"fact\":[[\"a\",\"b\",\"c\"]]}", emptyMap())
+        val (ids, _) = DSPyFilter(model).rerank("query", listOf(listOf("a", "b", "c")), listOf(7), 1)
+        assertTrue(ids.isEmpty())
+    }
+
+    @Test
+    fun sequenceScoresMatchPythonDifflibIncludingPopularCharacters() {
+        assertEquals(0.7878787878787878, FactSequenceMatcher("['az', 'bb', 'c']").ratio("('a', 'b', 'cc')"), 1e-14)
+        val matcher = FactSequenceMatcher("ba".repeat(80) + "!" + "b".repeat(50))
+        assertEquals(0.0, matcher.ratio("ab".repeat(80) + "?" + "b".repeat(50)))
+    }
+
     @Test
     fun fuzzyRecognitionPreservesSubjectAndObjectRoles() {
         val llm = mockk<BaseLLM>()

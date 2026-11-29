@@ -1,9 +1,9 @@
 package hipporag.rerank
 
 import hipporag.llm.BaseLLM
+import hipporag.llm.TokenLimitedLLM
 import hipporag.prompts.BEST_DSPY_PROMPT_JSON
 import hipporag.utils.Message
-import hipporag.utils.extractJsonObjectWithKey
 import hipporag.utils.jsonWithDefaults
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.json.JsonArray
@@ -13,6 +13,9 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import tools.jackson.core.json.JsonReadFeature
+import tools.jackson.databind.DeserializationFeature
+import tools.jackson.databind.json.JsonMapper
 import java.io.File
 
 /**
@@ -25,6 +28,14 @@ class DSPyFilter(
     private val logger = KotlinLogging.logger {}
     private val json = jsonWithDefaults { ignoreUnknownKeys = true }
 
+    private val factReader =
+        JsonMapper
+            .builder()
+            .enable(JsonReadFeature.ALLOW_SINGLE_QUOTES, JsonReadFeature.ALLOW_TRAILING_COMMA)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build()
+    private val fieldHeader = Regex("""(?m)^[ \t]*\[\[ ## (\w+) ## \]\][ \t]*\r?$""")
+
     private val oneInputTemplate =
         """
         [[ ## question ## ]]
@@ -33,7 +44,7 @@ class DSPyFilter(
         [[ ## fact_before_filter ## ]]
         {fact_before_filter}
 
-        Respond with the corresponding output fields, starting with the field `[[ ## fact_after_filter ## ]]` (must be formatted as a valid JSON), and then ending with the marker for `[[ ## completed ## ]]`.
+        Respond with the corresponding output fields, starting with the field `[[ ## fact_after_filter ## ]]` (must be formatted as a valid Python Fact), and then ending with the marker for `[[ ## completed ## ]]`.
         """.trimIndent()
 
     private val oneOutputTemplate =
@@ -62,35 +73,36 @@ class DSPyFilter(
         candidateFactIndices: List<Int>,
         lenAfterRerank: Int,
     ): Triple<List<Int>, List<List<String>>, Map<String, Any?>> {
-        if (candidateFacts.isEmpty()) {
+        require(candidateFactIndices.size == candidateFacts.size) { "A fact index is required for every candidate" }
+        if (candidateFacts.isEmpty() || lenAfterRerank <= 0) {
             return Triple(emptyList(), emptyList(), mapOf("facts_after_rerank" to emptyList<List<String>>()))
         }
 
         val factBeforeFilter =
-            JsonObject(
-                mapOf(
-                    "fact" to
-                        JsonArray(
-                            candidateFacts.map { fact ->
-                                JsonArray(fact.map { JsonPrimitive(it) })
-                            },
-                        ),
-                ),
-            )
+            candidateFacts.joinToString(prefix = "{\"fact\": [", postfix = "]}") { fact ->
+                fact.joinToString(prefix = "[", postfix = "]") { field ->
+                    // json.dumps uses ASCII escapes and a space after each separator by default.
+                    buildString {
+                        for (char in JsonPrimitive(field).toString()) {
+                            if (char.code in 32..126) append(char) else append("\\u" + char.code.toString(16).padStart(4, '0'))
+                        }
+                    }
+                }
+            }
 
         val userPrompt =
             fillTemplate(
                 oneInputTemplate,
                 mapOf(
                     "question" to query,
-                    "fact_before_filter" to json.encodeToString(JsonObject.serializer(), factBeforeFilter),
+                    "fact_before_filter" to factBeforeFilter,
                 ),
             )
 
         val messages = messageTemplate + Message(role = "user", content = userPrompt)
 
         return runCatching {
-            val result = llmModel.infer(messages)
+            val result = if (llmModel is TokenLimitedLLM) llmModel.inferWithMaxTokens(messages, 512) else llmModel.infer(messages)
             val filteredFacts = parseFacts(result.response)
             val (sortedIndices, sortedFacts) =
                 matchFactsToCandidates(filteredFacts, candidateFacts, candidateFactIndices)
@@ -110,19 +122,58 @@ class DSPyFilter(
     }
 
     private fun parseFacts(response: String): List<List<String>> {
-        val answer = response.substringAfter("[[ ## fact_after_filter ## ]]", response).substringBefore("[[ ## completed ## ]]")
-        val jsonObj = extractJsonObjectWithKey(answer, "fact", json) ?: return emptyList()
-        val factArray = jsonObj["fact"]?.jsonArray ?: return emptyList()
-        val result = mutableListOf<List<String>>()
-        for (factEl in factArray) {
-            val triple = runCatching { factEl.jsonArray }.getOrNull() ?: continue
-            if (triple.size != 3) continue
-            val tripleList = triple.map { (it as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
-            if (tripleList.all { it.isNotEmpty() }) {
-                result.add(tripleList)
+        val headers = fieldHeader.findAll(response).toList()
+        val answers =
+            if (headers.isEmpty()) {
+                listOf(response)
+            } else {
+                headers.mapIndexedNotNull { index, header ->
+                    if (header.groupValues[1] != "fact_after_filter") return@mapIndexedNotNull null
+                    response.substring(header.range.last + 1, headers.getOrNull(index + 1)?.range?.first ?: response.length)
+                }
+            }
+        for (answer in answers.asReversed()) {
+            val text =
+                answer
+                    .trim()
+                    .removePrefix("```json")
+                    .removePrefix("```python")
+                    .removePrefix("```")
+                    .removeSuffix("```")
+                    .trim()
+            val rows = runCatching { factReader.readTree(tupleDelimitersToArrays(text))?.get("fact") }.getOrNull() ?: continue
+            if (!rows.isArray) continue
+            return rows.mapNotNull { row ->
+                if (!row.isArray || row.size() != 3 || row.any { !it.isString || it.asString().isBlank() }) return@mapNotNull null
+                row.toList().map { it.asString().trim() }
             }
         }
-        return result
+        return emptyList()
+    }
+
+    // Python Fact literals may contain tuples. Convert only delimiters outside quoted field values.
+    private fun tupleDelimitersToArrays(text: String): String {
+        if ('(' !in text) return text
+        var quote: Char? = null
+        var escaped = false
+        return buildString {
+            for (char in text) {
+                if (quote != null) {
+                    append(char)
+                    if (!escaped && char == quote) quote = null
+                    escaped = !escaped && char == '\\'
+                } else {
+                    if (char == '\'' || char == '"') quote = char
+                    val delimiter =
+                        when (char) {
+                            '(' -> '['
+                            ')' -> ']'
+                            else -> char
+                        }
+                    append(delimiter)
+                }
+            }
+        }
     }
 
     private fun fillTemplate(
@@ -168,33 +219,20 @@ class DSPyFilter(
         fact: List<String>,
         candidates: List<List<String>>,
     ): Int {
-        val target = normalizeFact(fact)
-        var bestIdx = -1
-        var bestScore = 0.0
-        for ((idx, candidate) in candidates.withIndex()) {
-            val score = jaccardSimilarity(target, normalizeFact(candidate))
-            if (score > bestScore) {
+        val matcher = FactSequenceMatcher(pythonFactText(fact, tuple = false))
+        var best = -1
+        var bestScore = -1.0
+        var bestText = ""
+        for ((index, candidate) in candidates.withIndex()) {
+            val text = pythonFactText(candidate, tuple = true)
+            val score = matcher.ratio(text)
+            if (score > bestScore || (score == bestScore && text > bestText)) {
+                best = index
                 bestScore = score
-                bestIdx = idx
+                bestText = text
             }
         }
-        return if (bestScore >= 0.2) bestIdx else -1
-    }
-
-    private fun normalizeFact(fact: List<String>): Set<Pair<Int, String>> =
-        fact
-            .flatMapIndexed { field, text ->
-                Regex("[a-z0-9]+").findAll(text.lowercase()).map { token -> field to token.value }.toList()
-            }.toSet()
-
-    private fun jaccardSimilarity(
-        a: Set<Pair<Int, String>>,
-        b: Set<Pair<Int, String>>,
-    ): Double {
-        if (a.isEmpty() || b.isEmpty()) return 0.0
-        val intersect = a.intersect(b).size.toDouble()
-        val union = (a.size + b.size - intersect)
-        return if (union == 0.0) 0.0 else intersect / union
+        return best
     }
 
     private fun buildTemplate(): List<Message> {
@@ -227,9 +265,7 @@ class DSPyFilter(
             if (question == null || factBefore == null || factAfter == null) continue
 
             val userMsg =
-                oneInputTemplate
-                    .replace("{question}", question)
-                    .replace("{fact_before_filter}", factBefore)
+                fillTemplate(oneInputTemplate, mapOf("question" to question, "fact_before_filter" to factBefore))
             val assistantMsg =
                 oneOutputTemplate
                     .replace("{fact_after_filter}", factAfter)
