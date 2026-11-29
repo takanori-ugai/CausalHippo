@@ -14,6 +14,9 @@ import lightrag.kg.mongo.MongoGraphStorage
 import lightrag.kg.neo4j.Neo4jEmbeddingStoreVectorStorage
 import lightrag.kg.neo4j.Neo4jGraphStorage
 import lightrag.kg.neo4j.Neo4jVectorStorage
+import lightrag.utils.writeStorageFileAtomically
+import java.io.File
+import java.nio.file.Files
 
 /**
  * Central factory/wrapper that builds and exposes the configured storage implementations (KV, vector, and graph).
@@ -247,7 +250,11 @@ class StorageManager(
 
     val graphStorage: BaseGraphStorage = chunkEntityRelationGraph
 
+    private val graphOnlyMarker = File(workingDir, "lightrag-graph-only")
+    internal var graphOnlyImport: Boolean = false
+
     suspend fun initialize() {
+        graphOnlyImport = graphOnlyMarker.exists()
         docStatusStorage.initialize()
 
         fullDocs.initialize()
@@ -285,6 +292,11 @@ class StorageManager(
         entitiesVdb.indexDoneCallback()
 
         relationshipsVdb.indexDoneCallback()
+        if (graphOnlyImport) {
+            writeStorageFileAtomically(graphOnlyMarker, "Graph imported without source documents.")
+        } else {
+            Files.deleteIfExists(graphOnlyMarker.toPath())
+        }
     }
 
     suspend fun drop(): Map<String, Map<String, String>> =
@@ -298,5 +310,8 @@ class StorageManager(
             "chunks_vdb" to chunksVdb.drop(),
             "entities_vdb" to entitiesVdb.drop(),
             "relationships_vdb" to relationshipsVdb.drop(),
-        )
+        ).also {
+            graphOnlyImport = false
+            Files.deleteIfExists(graphOnlyMarker.toPath())
+        }
 }

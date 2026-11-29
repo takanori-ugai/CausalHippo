@@ -352,7 +352,7 @@ class InMemoryGraphStorage(
      * Gets all nodes.
      * @return A list of all nodes.
      */
-    override suspend fun getAllNodes(): List<Map<String, Any>> = nodes.values.map { it as Map<String, Any> }
+    override suspend fun getAllNodes(): List<Map<String, Any>> = nodes.map { (id, row) -> row + ("entity_id" to id) }
 
     /**
      * Gets all edges.

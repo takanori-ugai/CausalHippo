@@ -97,6 +97,8 @@ class LightRagUnifiedAdapter(
             llKeywords = query.listStringExtra("llKeywords"),
             conversationHistory = defaultHistory,
             userPrompt = query.stringExtra("userPrompt"),
+            systemPrompt = query.stringExtra("systemPrompt"),
+            disableUserPromptPrefix = query.extras["disableUserPromptPrefix"] == true,
             enableRerank = (query.extras["enableRerank"] as? Boolean) ?: true,
             includeReferences = query.includeReferences,
         )
@@ -107,6 +109,7 @@ class LightRagUnifiedAdapter(
             UnifiedMode.LOCAL -> "local"
             UnifiedMode.GLOBAL -> "global"
             UnifiedMode.NAIVE -> "naive"
+            UnifiedMode.MIX -> "mix"
             UnifiedMode.BYPASS -> "bypass"
             else -> "hybrid"
         }
@@ -141,12 +144,12 @@ class LightRagUnifiedAdapter(
         val data = asStringMap(raw["data"])
 
         val contextList = asStringList(data["context"])
-        if (contextList.isNotEmpty()) return textContextItems(contextList)
+        if (data["context"] is List<*> && data["chunks"] !is List<*>) return textContextItems(contextList)
 
-        val contextText = data["context"]?.toString()?.trim().orEmpty()
+        val contextText = (data["context"] as? String)?.trim().orEmpty()
         if (contextText.isNotBlank()) return textContextItems(listOf(contextText))
 
-        val records = asStringMap(data["context_records"])
+        val records = asStringMap(data["context_records"]).ifEmpty { data.filterKeys { it == "chunks" } }
         if (records.isNotEmpty()) {
             val rows = mutableListOf<ContextItem>()
             records.forEach { (group, value) ->
@@ -166,7 +169,7 @@ class LightRagUnifiedAdapter(
                         )
                 }
             }
-            if (rows.isNotEmpty()) return rows
+            return rows
         }
 
         return result.content?.let { textContextItems(listOf(it)) } ?: emptyList()
@@ -174,8 +177,8 @@ class LightRagUnifiedAdapter(
 
     private fun Map<String, String>.toReferenceItem(): ReferenceItem =
         ReferenceItem(
-            id = this["id"],
-            title = this["title"],
+            id = this["id"] ?: this["reference_id"],
+            title = this["title"] ?: this["file_path"],
             url = this["url"],
             snippet = this["content"] ?: this["snippet"] ?: this.toString(),
             metadata = this,
@@ -197,6 +200,7 @@ class LightRagUnifiedAdapter(
                         UnifiedMode.GLOBAL,
                         UnifiedMode.HYBRID,
                         UnifiedMode.NAIVE,
+                        UnifiedMode.MIX,
                         UnifiedMode.BYPASS,
                     ),
                 supportsStreaming = true,
