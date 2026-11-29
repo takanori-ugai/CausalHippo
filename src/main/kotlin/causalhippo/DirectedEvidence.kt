@@ -22,3 +22,14 @@ private val uncertainty = Regex("""\b(?:no|not|never|false|denies?|neither|canno
 
 private fun phrasePattern(phrase: String): String =
     phrase.trim().split(Regex("\\s+")).joinToString("\\s+", "(?<![\\p{L}\\p{N}_])", "(?![\\p{L}\\p{N}_])", transform = Regex::escape)
+
+// Latin-script labels need word boundaries. Labels in unsegmented text can occur next to other characters.
+private val wordCharacter = Regex("""[\p{IsLatin}\p{M}\p{N}_]""")
+
+internal fun nodeMentionPattern(label: String): Regex {
+    val phrase = label.trim()
+    if (phrase.isEmpty()) return Regex("(?!)")
+    val prefix = if (wordCharacter.matches(phrase.first().toString())) "(?<!$wordCharacter)" else ""
+    val suffix = if (wordCharacter.matches(phrase.last().toString())) "(?!$wordCharacter)" else ""
+    return Regex(phrase.split(Regex("\\s+")).joinToString("\\s+", prefix, suffix, transform = Regex::escape))
+}

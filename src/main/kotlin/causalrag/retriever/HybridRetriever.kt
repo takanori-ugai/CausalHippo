@@ -34,6 +34,7 @@ private val logger = KotlinLogging.logger {}
  * @param confidenceNodeTarget Target node count used to normalize causal node confidence.
  * @param confidencePathTarget Target path count used to normalize causal path confidence.
  * @param causalDiscovery Optional shared discovery pass for node labels, paths and ranked cosine scores.
+ * @param nodeMentionPattern Optional pattern for matching a lowercase node label in a lowercase passage.
  * @param cacheResults Whether query results should be cached in memory.
  * @param cacheMaxEntries Maximum number of cached query entries when caching is enabled.
  */
@@ -64,6 +65,7 @@ class HybridRetriever(
     private val cacheMaxEntries: Int = 1000,
     private val pathEvidenceMatcher: ((String, String, String) -> Boolean)? = null,
     private val causalDiscovery: ((String, Int) -> CausalDiscovery)? = null,
+    private val nodeMentionPattern: ((String) -> Regex)? = null,
 ) {
     private data class QueryWeights(
         val semantic: Double,
@@ -109,7 +111,8 @@ class HybridRetriever(
 
     private fun scorePassage(
         passage: String,
-        pathNodes: List<String>,
+        matchedNodes: List<String>,
+        nodeCount: Int,
         causalPairs: Set<Pair<String, String>>,
         semanticScore: Double = 0.0,
         bm25Score: Double = 0.0,
@@ -118,8 +121,7 @@ class HybridRetriever(
         bm25BlendWeight: Double = bm25Weight,
     ): Pair<Double, Map<String, Any>> {
         val passageLower = passage.lowercase()
-        val matchedNodes = pathNodes.filter { passageLower.contains(it.lowercase()) }
-        val nodeMatchScore = matchedNodes.size.toDouble() / maxOf(pathNodes.size, 1)
+        val nodeMatchScore = matchedNodes.size.toDouble() / maxOf(nodeCount, 1)
 
         val pathMatches =
             causalPairs.filter { (cause, effect) ->
@@ -256,7 +258,13 @@ class HybridRetriever(
             causalPaths.flatMapTo(linkedSetOf()) { path ->
                 path.zipWithNext { cause, effect -> cause.lowercase() to effect.lowercase() }
             }
-        var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, candidates.keys, discovery?.closestScores)
+        val nodePatterns = pathNodes.associateWith { node -> nodeMentionPattern?.invoke(node.lowercase()) }
+        val matchesByPassage =
+            candidates.keys.associateWith { passage ->
+                val lower = passage.lowercase()
+                pathNodes.filter { node -> nodePatterns[node]?.containsMatchIn(lower) ?: lower.contains(node.lowercase()) }
+            }
+        var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, matchesByPassage, discovery?.closestScores)
         queryWeights = applyConfidenceBasedSwitch(queryWeights, pathNodes, causalPaths)
         queryWeights =
             applyTwoPassAdaptiveWeights(
@@ -264,7 +272,8 @@ class HybridRetriever(
                 topK = topK,
                 candidates = candidates,
                 bm25Scores = bm25Scores,
-                pathNodes = pathNodes,
+                matchesByPassage = matchesByPassage,
+                nodeCount = pathNodes.size,
                 causalPairs = causalPairs,
             )
 
@@ -274,7 +283,8 @@ class HybridRetriever(
             val (score, details) =
                 scorePassage(
                     passage = passage,
-                    pathNodes = pathNodes,
+                    matchedNodes = matchesByPassage.getValue(passage),
+                    nodeCount = pathNodes.size,
                     causalPairs = causalPairs,
                     semanticScore = semanticScore,
                     bm25Score = keywordScore,
@@ -371,7 +381,7 @@ class HybridRetriever(
         query: String,
         pathNodes: List<String>,
         causalPaths: List<List<String>>,
-        candidatePassages: Set<String>,
+        matchesByPassage: Map<String, List<String>>,
         closestScores: List<Double>?,
     ): QueryWeights {
         if (!dynamicWeightingEnabled) {
@@ -384,7 +394,8 @@ class HybridRetriever(
         }
 
         val pathCountNorm = (causalPaths.size.toDouble() / gatingPathScale).coerceIn(0.0, 1.0)
-        val nodeCoverage = calculateCandidateNodeCoverage(pathNodes, candidatePassages)
+        val coveredNodes = matchesByPassage.values.asSequence().flatten().toSet()
+        val nodeCoverage = pathNodes.count { it in coveredNodes }.toDouble() / maxOf(pathNodes.size, 1)
         val ambiguity =
             estimateQueryAmbiguity(closestScores ?: graphRetriever.retrieveNodes(query, topK = 2, threshold = 0.0).map { it.second })
         val logit =
@@ -445,7 +456,8 @@ class HybridRetriever(
         topK: Int,
         candidates: Map<String, Double>,
         bm25Scores: Map<String, Double>,
-        pathNodes: List<String>,
+        matchesByPassage: Map<String, List<String>>,
+        nodeCount: Int,
         causalPairs: Set<Pair<String, String>>,
     ): QueryWeights {
         if (!twoPassAdaptiveEnabled || candidates.isEmpty()) return current
@@ -461,7 +473,8 @@ class HybridRetriever(
                     val (score, details) =
                         scorePassage(
                             passage = passage,
-                            pathNodes = pathNodes,
+                            matchedNodes = matchesByPassage.getValue(passage),
+                            nodeCount = nodeCount,
                             causalPairs = causalPairs,
                             semanticScore = semanticScore,
                             bm25Score = bm25Score,
@@ -509,20 +522,6 @@ class HybridRetriever(
         to: Double,
         t: Double,
     ): Double = from + (to - from) * t
-
-    private fun calculateCandidateNodeCoverage(
-        pathNodes: List<String>,
-        candidatePassages: Set<String>,
-    ): Double {
-        if (pathNodes.isEmpty() || candidatePassages.isEmpty()) return 0.0
-        val lowerPassages = candidatePassages.map { it.lowercase() }
-        val coveredNodes =
-            pathNodes.count { node ->
-                val nodeLower = node.lowercase()
-                lowerPassages.any { passage -> passage.contains(nodeLower) }
-            }
-        return coveredNodes.toDouble() / pathNodes.size.toDouble()
-    }
 
     private fun estimateQueryAmbiguity(scores: List<Double>): Double {
         val top1 = scores.firstOrNull() ?: return 1.0

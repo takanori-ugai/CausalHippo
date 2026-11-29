@@ -538,6 +538,41 @@ class HybridIntegrityTest {
         }
 
     @Test
+    fun nodeMentionMatchesPhraseWhitespaceAndUnsegmentedJapaneseText() {
+        assertTrue(nodeMentionPattern("river flooding").containsMatchIn("recorded (river\nflooding)."))
+        assertFalse(nodeMentionPattern("river flooding").containsMatchIn("driver flooding records"))
+        assertTrue(nodeMentionPattern("豪雨").containsMatchIn("昨夜の豪雨で増水した"))
+    }
+
+    @Test
+    fun rerankingDoesNotCountNodeLabelsInsideUnrelatedWords() =
+        fixture { config, hippo, _ ->
+            val fact = "Rain causes heat."
+            val mention = "RAIN was recorded."
+            val distractor = "Train timetables at the theater."
+            every { anyConstructed<LLMInterface>().generate(any(), any(), any(), any(), any(), any()) } answers {
+                if ("TEXT:\n$fact" in firstArg<String>()) """[{"cause":"rain","relation":"causes","effect":"heat"}]""" else "[]"
+            }
+            val pipeline =
+                CausalHippoPipeline(
+                    configPath = config,
+                    hippoConfig = hippo,
+                    semanticWeight = 0.0,
+                    causalWeight = 1.0,
+                    bm25Weight = 0.0,
+                    dynamicWeightingEnabled = false,
+                    confidenceBasedSwitchEnabled = false,
+                    twoPassAdaptiveEnabled = false,
+                )
+            pipeline.index(listOf(fact, distractor, mention))
+            assertEquals(listOf(fact, mention, distractor), pipeline.retrieveContext("rain", 3))
+            val scores = pipeline.hybridRetriever.retrieveWithScores("rain", 3).toMap()
+            assertEquals(1.0, scores[fact])
+            assertEquals(0.35, scores[mention])
+            assertEquals(0.0, scores[distractor])
+        }
+
+    @Test
     fun finalRetrievalPreservesAdaptiveRankingAndRespectsTopKAndUpdates() =
         fixture { config, hippo, _ ->
             val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)

@@ -136,6 +136,7 @@ class CausalHippoPipeline(
                 twoPassAdaptiveEnabled = twoPassAdaptiveEnabled,
                 confidenceBasedSwitchEnabled = confidenceBasedSwitchEnabled,
                 pathEvidenceMatcher = ::supportsDirectedRelation,
+                nodeMentionPattern = ::nodeMentionPattern,
                 causalDiscovery = paths::discoverForWeighting,
             )
         return Index(hippo, graph, bm25, paths, hybrid)
