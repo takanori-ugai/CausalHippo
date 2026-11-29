@@ -58,6 +58,28 @@ class TestReranker {
         reranker = CausalPathReranker(mockRetriever)
     }
 
+    @Test
+    fun explanationReportsOnlyMatchableLabelsAndFullyMentionedPairs() {
+        val nodes = listOf("rainfall", "flooding", "erosion", "UV", "🌧🌧")
+        every { mockRetriever.retrievePathNodeLabels("query") } returns nodes
+        every { mockRetriever.retrievePaths("query", any(), any(), any()) } returns
+            listOf(listOf("UV", "rainfall", "flooding", "erosion"), listOf("rainfall", "🌧🌧"))
+        val explanation = reranker.getExplanation("query", "Rainfall and FLOODING under UV and 🌧🌧.", null)
+        assertEquals(
+            listOf(
+                "Causal ranking explanation for passage:",
+                "",
+                "Matched concepts (2/5):",
+                "- rainfall",
+                "- flooding",
+                "",
+                "Preserved causal relationships:",
+                "- rainfall -> flooding",
+            ),
+            explanation.lines(),
+        )
+    }
+
     /**
      * Verifies baseline reranking behavior for a simple overlap scorer.
      */

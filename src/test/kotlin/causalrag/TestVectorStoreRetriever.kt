@@ -236,4 +236,18 @@ class TestVectorStoreRetriever {
         assertEquals(listOf("existing"), retriever.getPassages())
         assertEquals(listOf("existing"), retriever.search("query"))
     }
+
+    @Test
+    fun automaticCacheRetainsRowIdsWhenExplicitIdsHaveTheWrongLength() {
+        val writer = VectorStoreRetriever(cacheDir = tempDir.toString(), embeddingApiKey = "")
+        writer.indexCorpus(
+            listOf("first passage", "second passage"),
+            metadata = listOf(mapOf("id" to 42), mapOf("source" to "archive")),
+            ids = listOf("incomplete"),
+        )
+        val reader = VectorStoreRetriever(indexPath = tempDir.toString(), embeddingApiKey = "")
+        assertEquals(listOf("first passage", "second passage"), reader.getPassages())
+        assertEquals(listOf("42", "1"), reader.getMetadata().map { it["id"] })
+        assertEquals("archive", reader.getMetadata().last()["source"])
+    }
 }

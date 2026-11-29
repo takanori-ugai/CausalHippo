@@ -14,6 +14,27 @@ import kotlin.test.assertTrue
 
 class IndexingReportTest {
     @Test
+    fun `extracts supported response envelopes and reports unrecognized objects`() {
+        val llm = mockk<LLMInterface>()
+        val payload = """{"CAUSE":"rain","EFFECT":"flood","Confidence":0.91}"""
+        val builder =
+            CausalGraphBuilder(normalizeNodes = false, extractorMethod = "llm", llmInterface = llm, embeddingModel = SimpleHashEmbedding())
+        for (response in listOf("""{"data":[$payload]}""", """{"results":[$payload]}""", "Model output: [$payload]")) {
+            builder.clear()
+            every { llm.generate(any(), 0.1, 800, false, true, true) } returns response
+            builder.indexDocuments(listOf("Rain causes floods downstream."))
+            assertEquals(0, builder.lastIndexingReport.failedChunkCount)
+            assertEquals(0.91, builder.getGraph().edgeWeight("rain", "flood"))
+        }
+        every { llm.generate(any(), 0.1, 800, false, true, true) } returns """{"cause":"rain","metadata":[]}"""
+        val passage = "This document must be eligible for retry."
+        builder.indexDocuments(listOf(passage))
+        assertEquals(1, builder.lastIndexingReport.failedChunkCount)
+        assertTrue(!builder.hasCompletedPassage(passage))
+        assertEquals(0.91, builder.getGraph().edgeWeight("rain", "flood"))
+    }
+
+    @Test
     fun `distinct label pairs containing separators survive deduplication`() {
         val llm = mockk<LLMInterface>()
         every { llm.generate(any(), 0.1, 800, false, true, true) } returns

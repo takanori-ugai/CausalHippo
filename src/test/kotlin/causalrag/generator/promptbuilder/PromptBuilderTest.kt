@@ -1,6 +1,7 @@
 package causalrag.generator.promptbuilder
 
 import shared.chunking.countTokensWithJTokKit
+import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -254,5 +255,21 @@ class PromptBuilderTest {
         assertEquals(listOf(short), result.passages)
         assertEquals(listOf(usablePath), result.paths)
         assertTrue(countTokensWithJTokKit(result.text) <= budget)
+    }
+
+    @Test
+    fun emptyPathLoopInCustomTemplateKeepsThePassagesAndQuestion() {
+        val directory = Files.createTempDirectory("causal-text-template")
+        try {
+            Files.writeString(
+                directory.resolve("causal_prompt_custom.txt"),
+                "{% for path in causal_paths %}PATH: {{ path }}{% endfor %}" +
+                    "{% for passage in passages %}{{ passage }} {% endfor %}{{ query }}",
+            )
+            val prompt = buildPrompt(query, passages, emptyList(), templateStyle = "custom", templatesDir = directory.toString())
+            assertEquals((passages + query).joinToString(" "), prompt)
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 }
