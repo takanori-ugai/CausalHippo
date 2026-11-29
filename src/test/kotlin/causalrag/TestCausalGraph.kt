@@ -125,6 +125,10 @@ class TestCausalGraph {
         assertEquals(2, newBuilder.getGraph().numberOfNodes())
         assertEquals(1, newBuilder.getGraph().numberOfEdges())
         assertTrue(hasRelation("climate change", "sea level rise", newBuilder))
+        val restored = CausalPathRetriever(newBuilder)
+        val reranker = causalrag.reranker.CausalPathReranker(restored, pathMatchWeight = 0.0)
+        val ranked = reranker.rerank("climate change", listOf("entity-a", "climate change"))
+        assertEquals("climate change" to 1.0, ranked.first())
     }
 
     /**

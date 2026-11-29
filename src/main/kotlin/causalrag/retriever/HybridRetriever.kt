@@ -233,7 +233,7 @@ class HybridRetriever(
 
         val pathNodes =
             try {
-                graphRetriever.retrievePathNodes(query)
+                graphRetriever.retrievePathNodeLabels(query)
             } catch (ex: Exception) {
                 logger.error(ex) { "Error retrieving causal nodes" }
                 emptyList()

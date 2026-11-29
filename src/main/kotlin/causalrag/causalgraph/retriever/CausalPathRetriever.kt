@@ -90,6 +90,8 @@ class CausalPathRetriever(
         return expandPathNodes(graph, seeds, maxHops, if (includeSimilar) embeddings else emptyMap(), similarNodeThreshold)
     }
 
+    internal fun retrievePathNodeLabels(query: String): List<String> = retrievePathNodes(query).map { nodeText[it] ?: it }
+
     /**
      * Finds causal paths between query-relevant nodes.
      *

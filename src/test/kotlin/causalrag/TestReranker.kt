@@ -53,7 +53,7 @@ class TestReranker {
     @BeforeTest
     fun setUp() {
         mockRetriever = mockk()
-        every { mockRetriever.retrievePathNodes(any(), any(), any(), any()) } returns testNodes
+        every { mockRetriever.retrievePathNodeLabels(any()) } returns testNodes
         every { mockRetriever.retrievePaths(any(), any(), any(), any()) } returns testPaths
         reranker = CausalPathReranker(mockRetriever)
     }
@@ -143,6 +143,19 @@ class TestReranker {
         assertTrue(ranked.first().first.contains("climate change leads to rising sea levels", ignoreCase = true))
     }
 
+    @Test
+    fun shortNodesAndPairsRetainTheirWeightInTheDenominators() {
+        every { mockRetriever.retrievePathNodeLabels(any()) } returns listOf("rain", "flood", "x", "🌧🌧")
+        every { mockRetriever.retrievePaths(any(), any(), any(), any()) } returns
+            listOf(listOf("rain", "flood", "x"), listOf("x", "🌧🌧"))
+        val docs = listOf("rain then flood", "flood before rain", "semantic only", "🌧🌧")
+        val scores = reranker.rerank("rain", docs, listOf(emptyMap(), emptyMap(), mapOf("score" to 1))).toMap()
+        assertEquals(1.0, scores.getValue(docs[0]))
+        assertEquals(0.6, scores.getValue(docs[1]), 1e-9)
+        assertEquals(0.4, scores.getValue(docs[2]), 1e-9)
+        assertEquals(0.0, scores.getValue(docs[3]))
+    }
+
     /**
      * Verifies that custom weights still favor passages preserving the full chain.
      */
@@ -193,7 +206,7 @@ class TestReranker {
         bm25Retriever.indexCorpus(testDocs)
 
         every { vectorRetriever.searchWithScores(any(), any()) } returns emptyList()
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns emptyList()
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns emptyList()
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns emptyList()
 
         val retriever =
@@ -227,7 +240,7 @@ class TestReranker {
                 neutralPassage to 0.95,
                 causalPassage to 0.35,
             )
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns listOf("a", "b")
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns listOf("a", "b")
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns
             listOf(
                 listOf("a", "b"),
@@ -277,7 +290,7 @@ class TestReranker {
                 neutralPassage to 0.95,
                 causalPassage to 0.35,
             )
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns listOf("a", "b")
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns listOf("a", "b")
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns listOf(listOf("a", "b"))
 
         val retriever =
@@ -315,7 +328,7 @@ class TestReranker {
                 docA to 0.90,
                 docB to 0.70,
             )
-        every { graphRetriever.retrievePathNodes(any(), any(), any(), any()) } returns emptyList()
+        every { graphRetriever.retrievePathNodeLabels(any()) } returns emptyList()
         every { graphRetriever.retrievePaths(any(), any(), any(), any()) } returns emptyList()
 
         val retriever =
