@@ -34,6 +34,51 @@ class IndexIntegrityTest {
     private val second = "Alpha connects to Gamma."
 
     @Test
+    fun invalidQueryVectorDoesNotPoisonTheBatchCache() =
+        withRag { config, embedding ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val questions = listOf("one", "two")
+            val batch = every { embedding.batchEncode(questions, any(), any()) }
+            batch returns arrayOf(doubleArrayOf(1.0, 0.0), doubleArrayOf(Double.NaN, 0.0))
+            assertFails { rag.retrieveDpr(questions) }
+            every { embedding.batchEncode(questions, any(), any()) } returns vectors(questions)
+            assertEquals(questions, rag.retrieveDpr(questions).first.map { it.question })
+        }
+
+    @Test
+    fun graphRerankingAndQaReceiveTheOriginalQuestionForEachBatchEntry() =
+        withRag { config, _ ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first))
+            val question = "  誰が\n{fact_before_filter} を作った？  "
+            val questions = listOf(question, "Another?", question)
+            val prompts = mutableListOf<String>()
+            val llm = getLlm(config)
+            every { llm.infer(any()) } answers {
+                val prompt = firstArg<List<hipporag.utils.Message>>().last().content
+                prompts.add(prompt)
+                LlmResult(
+                    if ("fact_before_filter" in prompt &&
+                        !prompt.endsWith("Thought: ")
+                    ) {
+                        """{"fact":[]}"""
+                    } else {
+                        "Answer: ok"
+                    },
+                    emptyMap(),
+                )
+            }
+            val result = rag.ragQa(questions)
+            assertEquals(questions, result.solutions.map { it.question })
+            assertEquals(questions.size * 2, prompts.size)
+            questions.forEachIndexed { index, original ->
+                assertTrue(original in prompts[index])
+                assertTrue(prompts[questions.size + index].endsWith("Question: $original\nThought: "))
+            }
+        }
+
+    @Test
     fun restorePreservesGraphAndDenseScoresAcrossRestart() =
         withRag { config, _ ->
             val original = HippoRAG(config)

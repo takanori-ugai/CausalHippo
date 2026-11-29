@@ -973,8 +973,12 @@ class HippoRag(
         }
 
         if (passageNodeKeys.isNotEmpty() && k > 0) {
-            if (useFactRetrieval && factNodeKeys.isNotEmpty()) cacheQueryEmbeddings(queries, "triple", "query_to_fact")
-            cacheQueryEmbeddings(queries, "passage", "query_to_passage")
+            if (useFactRetrieval &&
+                factNodeKeys.isNotEmpty()
+            ) {
+                cacheQueryEmbeddings(queries, "triple", "query_to_fact", factEmbeddings.first().size)
+            }
+            cacheQueryEmbeddings(queries, "passage", "query_to_passage", passageEmbeddings.first().size)
         }
 
         val retrievalResults = mutableListOf<QuerySolution>()
@@ -1275,12 +1279,16 @@ class HippoRag(
         queries: List<String>,
         route: String,
         instruction: String,
+        dimension: Int,
     ) {
         val cache = queryToEmbedding.getValue(route)
         val missing = queries.distinct().filterNot(cache::containsKey)
         if (missing.isEmpty()) return
         val vectors = checkNotNull(embeddingModel).batchEncode(missing, instruction = getQueryInstruction(instruction), norm = true)
         check(vectors.size == missing.size) { "Expected ${missing.size} query embeddings for $route, received ${vectors.size}" }
+        check(vectors.all { it.size == dimension && it.all(Double::isFinite) }) {
+            "Expected finite $dimension-dimensional query embeddings for $route"
+        }
         missing.forEachIndexed { index, query -> cache[query] = vectors[index] }
     }
 
