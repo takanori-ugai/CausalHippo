@@ -152,9 +152,9 @@ class SimpleGraph(
             outWeight[i] = adjacency[i].sumOf { it.second }
         }
 
-        var scores = DoubleArray(n) { 1.0 / n }
-        val maxIter = 100
-        val tol = 1e-6
+        var scores = resetProb.copyOf()
+        val maxIter = 10000
+        val tol = 1e-10 * (1.0 - damping).coerceAtLeast(1e-6)
 
         repeat(maxIter) {
             var danglingMass = 0.0
@@ -174,7 +174,12 @@ class SimpleGraph(
                 }
             }
 
-            val delta = next.zip(scores).sumOf { (a, b) -> kotlin.math.abs(a - b) }
+            var delta = 0.0
+            for (i in next.indices) {
+                // Averaging successive iterates damps oscillations on bipartite graphs without changing the fixed point.
+                if (damping > 0.9) next[i] = (next[i] + scores[i]) * 0.5
+                delta += kotlin.math.abs(next[i] - scores[i])
+            }
             scores = next
             if (delta < tol) return scores
         }

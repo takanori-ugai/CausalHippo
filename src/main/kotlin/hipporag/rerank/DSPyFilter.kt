@@ -116,11 +116,9 @@ class DSPyFilter(
         val result = mutableListOf<List<String>>()
         for (factEl in factArray) {
             val triple = runCatching { factEl.jsonArray }.getOrNull() ?: continue
-            val tripleList =
-                triple
-                    .mapNotNull { runCatching { it.jsonPrimitive.contentOrNull?.trim() }.getOrNull() }
-                    .filter { it.isNotEmpty() }
-            if (tripleList.size == 3) {
+            if (triple.size != 3) continue
+            val tripleList = triple.map { (it as? JsonPrimitive)?.contentOrNull?.trim().orEmpty() }
+            if (tripleList.all { it.isNotEmpty() }) {
                 result.add(tripleList)
             }
         }
@@ -148,13 +146,13 @@ class DSPyFilter(
 
         for (fact in filteredFacts) {
             val exactIdx =
-                candidateFacts.indices.firstOrNull { it !in matched && candidateFacts[it] == fact }
+                candidateFacts.indices.firstOrNull { candidateFacts[it] == fact }
                     ?: -1
             val idx =
                 if (exactIdx >= 0) {
                     exactIdx
                 } else {
-                    bestFuzzyMatchIndex(fact, candidateFacts, matched)
+                    bestFuzzyMatchIndex(fact, candidateFacts)
                 }
             if (idx >= 0 && idx !in matched) {
                 matched.add(idx)
@@ -169,13 +167,11 @@ class DSPyFilter(
     private fun bestFuzzyMatchIndex(
         fact: List<String>,
         candidates: List<List<String>>,
-        matched: Set<Int>,
     ): Int {
         val target = normalizeFact(fact)
         var bestIdx = -1
         var bestScore = 0.0
         for ((idx, candidate) in candidates.withIndex()) {
-            if (idx in matched) continue
             val score = jaccardSimilarity(target, normalizeFact(candidate))
             if (score > bestScore) {
                 bestScore = score
@@ -185,18 +181,15 @@ class DSPyFilter(
         return if (bestScore >= 0.2) bestIdx else -1
     }
 
-    private fun normalizeFact(fact: List<String>): Set<String> =
+    private fun normalizeFact(fact: List<String>): Set<Pair<Int, String>> =
         fact
-            .joinToString(" ")
-            .lowercase()
-            .replace(Regex("[^a-z0-9 ]"), " ")
-            .split(Regex("\\s+"))
-            .filter { it.isNotEmpty() }
-            .toSet()
+            .flatMapIndexed { field, text ->
+                Regex("[a-z0-9]+").findAll(text.lowercase()).map { token -> field to token.value }.toList()
+            }.toSet()
 
     private fun jaccardSimilarity(
-        a: Set<String>,
-        b: Set<String>,
+        a: Set<Pair<Int, String>>,
+        b: Set<Pair<Int, String>>,
     ): Double {
         if (a.isEmpty() || b.isEmpty()) return 0.0
         val intersect = a.intersect(b).size.toDouble()

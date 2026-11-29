@@ -31,6 +31,7 @@ import hipporag.utils.extractEntityNodes
 import hipporag.utils.flattenFacts
 import hipporag.utils.jsonWithDefaults
 import hipporag.utils.minMaxNormalize
+import hipporag.utils.normalizeVector
 import hipporag.utils.parseTripleString
 import hipporag.utils.reformatOpenieResults
 import hipporag.utils.retrieveKnn
@@ -133,7 +134,6 @@ class HippoRag(
     private var entityNodeIdxs: IntArray = intArrayOf()
     private var passageNodeIdxs: IntArray = intArrayOf()
 
-    private var entityEmbeddings: Array<DoubleArray> = emptyArray()
     private var passageEmbeddings: Array<DoubleArray> = emptyArray()
     private var factEmbeddings: Array<DoubleArray> = emptyArray()
 
@@ -441,6 +441,7 @@ class HippoRag(
             queries = queries,
             numToRetrieve = numToRetrieve,
             goldDocs = goldDocs,
+            useFactRetrieval = true,
             perQueryRetrieval = { query ->
                 val rerankStart = nowSeconds()
                 val queryFactScores = getFactScores(query)
@@ -582,6 +583,7 @@ class HippoRag(
             queries = queries,
             numToRetrieve = numToRetrieve,
             goldDocs = goldDocs,
+            useFactRetrieval = false,
             perQueryRetrieval = { query ->
                 logger.info { "Performing DPR retrieval for query." }
                 densePassageRetrieval(query)
@@ -933,6 +935,7 @@ class HippoRag(
         queries: List<String>,
         numToRetrieve: Int?,
         goldDocs: List<List<String>>?,
+        useFactRetrieval: Boolean,
         perQueryRetrieval: (String) -> Pair<List<Int>, DoubleArray>,
         logTimings: () -> Unit,
     ): Pair<List<QuerySolution>, Map<String, Double>?> {
@@ -948,18 +951,29 @@ class HippoRag(
         }
 
         val k = numToRetrieve ?: globalConfig.retrievalTopK
+        require(k >= 0) { "numToRetrieve must be nonnegative" }
         val retrievalRecallEvaluator = if (goldDocs != null) RetrievalRecall() else null
 
         if (!readyToRetrieve) {
             prepareRetrievalObjects()
         }
 
-        getQueryEmbeddings(queries)
+        if (passageNodeKeys.isNotEmpty() && k > 0) {
+            if (useFactRetrieval && factNodeKeys.isNotEmpty()) cacheQueryEmbeddings(queries, "triple", "query_to_fact")
+            cacheQueryEmbeddings(queries, "passage", "query_to_passage")
+        }
 
         val retrievalResults = mutableListOf<QuerySolution>()
 
         for (query in queries) {
-            val (sortedDocIds, sortedDocScores) = perQueryRetrieval(query)
+            val (sortedDocIds, sortedDocScores) =
+                if (passageNodeKeys.isEmpty() ||
+                    k == 0
+                ) {
+                    emptyList<Int>() to DoubleArray(0)
+                } else {
+                    perQueryRetrieval(query)
+                }
             val docPairs = sortedDocIds.zip(sortedDocScores.toList())
             val validPairs = docPairs.filter { (idx, _) -> idx in passageNodeKeys.indices }
             if (validPairs.size < docPairs.size) {
@@ -1184,9 +1198,8 @@ class HippoRag(
                 }.toIntArray()
 
         logger.info { "Loading embeddings." }
-        entityEmbeddings = entityEmbeddingStore.getEmbeddings(entityNodeKeys)
-        passageEmbeddings = chunkEmbeddingStore.getEmbeddings(passageNodeKeys)
-        factEmbeddings = factEmbeddingStore.getEmbeddings(factNodeKeys)
+        passageEmbeddings = retrievalVectors(chunkEmbeddingStore, passageNodeKeys)
+        factEmbeddings = retrievalVectors(factEmbeddingStore, factNodeKeys)
 
         val (allOpenieInfo, _) = loadExistingOpenie(passageNodeKeys, useProvenance = true)
 
@@ -1233,52 +1246,32 @@ class HippoRag(
         readyToRetrieve = true
     }
 
-    @JvmName("getQueryEmbeddingsFromStrings")
-    private fun getQueryEmbeddings(queries: List<String>) {
-        val allQueryStrings =
-            queries.filter {
-                !queryToEmbedding.getValue("triple").containsKey(it) ||
-                    !queryToEmbedding.getValue("passage").containsKey(it)
-            }
-
-        if (allQueryStrings.isNotEmpty()) {
-            logger.info { "Encoding ${allQueryStrings.size} queries for query_to_fact." }
-            val queryEmbeddingsForTriple =
-                embeddingModel?.batchEncode(
-                    allQueryStrings,
-                    instruction = getQueryInstruction("query_to_fact"),
-                    norm = true,
-                ) ?: run {
-                    logger.warn { "Embedding model is null; cannot encode queries. Retrieval will fail." }
-                    emptyArray()
-                }
-
-            for ((query, embedding) in allQueryStrings.zip(queryEmbeddingsForTriple)) {
-                queryToEmbedding.getValue("triple")[query] = embedding
-            }
-
-            logger.info { "Encoding ${allQueryStrings.size} queries for query_to_passage." }
-            val queryEmbeddingsForPassage =
-                embeddingModel?.batchEncode(
-                    allQueryStrings,
-                    instruction = getQueryInstruction("query_to_passage"),
-                    norm = true,
-                ) ?: run {
-                    logger.warn { "Embedding model is null; cannot encode queries. Retrieval will fail." }
-                    emptyArray()
-                }
-
-            for ((query, embedding) in allQueryStrings.zip(queryEmbeddingsForPassage)) {
-                queryToEmbedding.getValue("passage")[query] = embedding
-            }
+    private fun retrievalVectors(
+        store: EmbeddingStore,
+        ids: List<String>,
+    ): Array<DoubleArray> {
+        val vectors = store.getEmbeddings(ids)
+        if (globalConfig.embeddingReturnAsNormalized) {
+            for (index in vectors.indices) vectors[index] = normalizeVector(vectors[index])
         }
+        return vectors
     }
 
-    private fun getQueryEmbeddings(queries: List<QuerySolution>) {
-        getQueryEmbeddings(queries.map { it.question })
+    private fun cacheQueryEmbeddings(
+        queries: List<String>,
+        route: String,
+        instruction: String,
+    ) {
+        val cache = queryToEmbedding.getValue(route)
+        val missing = queries.distinct().filterNot(cache::containsKey)
+        if (missing.isEmpty()) return
+        val vectors = checkNotNull(embeddingModel).batchEncode(missing, instruction = getQueryInstruction(instruction), norm = true)
+        check(vectors.size == missing.size) { "Expected ${missing.size} query embeddings for $route, received ${vectors.size}" }
+        missing.forEachIndexed { index, query -> cache[query] = vectors[index] }
     }
 
     private fun getFactScores(query: String): DoubleArray {
+        if (factEmbeddings.isEmpty()) return DoubleArray(0)
         val queryEmbedding =
             queryToEmbedding.getValue("triple")[query]
                 ?: embeddingModel
@@ -1289,11 +1282,6 @@ class HippoRag(
                     )?.firstOrNull()
 
         if (queryEmbedding == null) {
-            return DoubleArray(0)
-        }
-
-        if (factEmbeddings.isEmpty()) {
-            logger.warn { "No facts available for scoring. Returning empty array." }
             return DoubleArray(0)
         }
 
@@ -1328,36 +1316,6 @@ class HippoRag(
         return sortedDocIds to sortedScores
     }
 
-    private fun getTopKWeights(
-        linkTopK: Int,
-        allPhraseWeights: DoubleArray,
-        linkingScoreMap: MutableMap<String, Double>,
-    ): Pair<DoubleArray, MutableMap<String, Double>> {
-        val sortedMap = linkingScoreMap.entries.sortedByDescending { it.value }.take(linkTopK)
-        val filteredMap = sortedMap.associate { it.key to it.value }.toMutableMap()
-
-        val topKPhrases = filteredMap.keys.toSet()
-        val topKPhrasesKeys = topKPhrases.map { computeMdHashId(it, prefix = "entity-") }.toSet()
-
-        nodeNameToVertexIdx.keys.forEach { phraseKey ->
-            if (phraseKey !in topKPhrasesKeys) {
-                val phraseId = nodeNameToVertexIdx[phraseKey]
-                if (phraseId != null) {
-                    allPhraseWeights[phraseId] = 0.0
-                }
-            }
-        }
-
-        val nonZeroCount = allPhraseWeights.count { it != 0.0 }
-        if (nonZeroCount != filteredMap.size) {
-            logger.warn {
-                "Phrase weight count ($nonZeroCount) does not match filtered map size " +
-                    "(${filteredMap.size}). This may be due to zero-weight phrases."
-            }
-        }
-        return allPhraseWeights to filteredMap
-    }
-
     private fun graphSearchWithFactEntities(
         query: String,
         linkTopK: Int,
@@ -1366,92 +1324,28 @@ class HippoRag(
         topKFactIndices: List<Int>,
         passageNodeWeight: Double = 0.05,
     ): Pair<List<Int>, DoubleArray> {
-        val linkingScoreMap = mutableMapOf<String, Double>()
-        val phraseScores = mutableMapOf<String, MutableList<Double>>()
-
-        val phraseWeights = DoubleArray(graph.vcount())
-        val passageWeights = DoubleArray(graph.vcount())
-        val numberOfOccurs = DoubleArray(graph.vcount())
-
-        val phrasesAndIds = mutableSetOf<Pair<String, Int?>>()
-
+        val nodeWeights = DoubleArray(graph.vcount())
+        val occurrences = linkedMapOf<Int, Int>()
         for ((rank, fact) in topKFacts.withIndex()) {
-            if (fact.size < 3) continue
-            val subjectPhrase = fact[0].lowercase()
-            val objectPhrase = fact[2].lowercase()
-            val factScore = if (queryFactScores.isNotEmpty()) queryFactScores[topKFactIndices[rank]] else 0.0
-
-            for (phrase in listOf(subjectPhrase, objectPhrase)) {
-                val phraseKey = computeMdHashId(phrase, prefix = "entity-")
-                val phraseId = nodeNameToVertexIdx[phraseKey]
-
-                if (phraseId != null) {
-                    var weightedFactScore = factScore
-                    val docCount = entNodeToChunkIds?.get(phraseKey)?.size ?: 0
-                    if (docCount > 0) {
-                        weightedFactScore /= docCount.toDouble()
-                    }
-
-                    phraseWeights[phraseId] += weightedFactScore
-                    numberOfOccurs[phraseId] += 1.0
-                }
-
-                phrasesAndIds.add(phrase to phraseId)
+            val factScore = queryFactScores[topKFactIndices[rank]]
+            for (phrase in listOf(fact.first(), fact.last())) {
+                val key = computeMdHashId(phrase.lowercase(), prefix = "entity-")
+                val vertex = nodeNameToVertexIdx[key] ?: continue
+                val passageCount = entNodeToChunkIds?.get(key)?.size ?: 0
+                nodeWeights[vertex] += factScore / passageCount.coerceAtLeast(1)
+                occurrences[vertex] = occurrences.getOrDefault(vertex, 0) + 1
             }
         }
-
-        for (i in phraseWeights.indices) {
-            if (numberOfOccurs[i] != 0.0) {
-                phraseWeights[i] /= numberOfOccurs[i]
-            }
-        }
-
-        for ((phrase, phraseId) in phrasesAndIds) {
-            if (!phraseScores.containsKey(phrase)) {
-                phraseScores[phrase] = mutableListOf()
-            }
-            if (phraseId != null) {
-                phraseScores.getValue(phrase).add(phraseWeights[phraseId])
-            }
-        }
-
-        for ((phrase, scores) in phraseScores) {
-            linkingScoreMap[phrase] = scores.average()
-        }
-
-        var finalPhraseWeights = phraseWeights
-        var finalLinkingScoreMap = linkingScoreMap
-
-        if (linkTopK > 0) {
-            val (newWeights, newMap) = getTopKWeights(linkTopK, finalPhraseWeights, finalLinkingScoreMap)
-            finalPhraseWeights = newWeights
-            finalLinkingScoreMap = newMap
-        }
-
         val (dprSortedDocIds, dprSortedDocScores) = densePassageRetrieval(query)
-        val normalizedDprSortedScores = minMaxNormalize(dprSortedDocScores)
-
-        for ((i, dprSortedDocId) in dprSortedDocIds.withIndex()) {
-            val passageNodeKey = passageNodeKeys[dprSortedDocId]
-            val passageDprScore = normalizedDprSortedScores[i]
-            val passageNodeId = nodeNameToVertexIdx.getValue(passageNodeKey)
-            passageWeights[passageNodeId] = passageDprScore * passageNodeWeight
-            val passageNodeText = chunkEmbeddingStore.getRow(passageNodeKey).content
-            finalLinkingScoreMap[passageNodeText] = passageDprScore * passageNodeWeight
+        if (occurrences.isEmpty()) return dprSortedDocIds to dprSortedDocScores
+        for ((vertex, count) in occurrences) nodeWeights[vertex] /= count.toDouble()
+        if (linkTopK > 0 && occurrences.size > linkTopK) {
+            val excluded = occurrences.keys.sortedByDescending { nodeWeights[it] }.drop(linkTopK)
+            for (vertex in excluded) nodeWeights[vertex] = 0.0
         }
-
-        val nodeWeights =
-            DoubleArray(finalPhraseWeights.size) { idx ->
-                finalPhraseWeights[idx] + passageWeights[idx]
-            }
-
-        if (finalLinkingScoreMap.size > 30) {
-            finalLinkingScoreMap =
-                finalLinkingScoreMap.entries
-                    .sortedByDescending { it.value }
-                    .take(30)
-                    .associate { it.key to it.value }
-                    .toMutableMap()
+        // DPR already returned min-max normalized scores in passage-rank order.
+        for ((rank, passage) in dprSortedDocIds.withIndex()) {
+            nodeWeights[passageNodeIdxs[passage]] = dprSortedDocScores[rank] * passageNodeWeight
         }
 
         if (nodeWeights.sum() <= 0.0) {
@@ -1597,5 +1491,5 @@ class HippoRag(
         return result
     }
 
-    private fun argsortDesc(x: DoubleArray): List<Int> = x.indices.sortedByDescending { x[it] }
+    private fun argsortDesc(x: DoubleArray): List<Int> = x.indices.sortedWith(compareByDescending<Int> { x[it] }.thenByDescending { it })
 }

@@ -5,6 +5,7 @@ import hipporag.embeddingmodel.BaseEmbeddingModel
 import hipporag.embeddingmodel.EmbeddingModelFactory
 import hipporag.embeddingmodel.getEmbeddingModel
 import hipporag.embeddingstore.EmbeddingStore
+import hipporag.graph.SimpleGraph
 import hipporag.llm.BaseLLM
 import hipporag.llm.getLlm
 import hipporag.utils.LlmResult
@@ -462,6 +463,70 @@ class IndexIntegrityTest {
             val score = result.docScores!!.single()
             assertTrue(score > 0.0 && score < 1.0)
         }
+
+    @Test
+    fun denseAndFactRetrievalHonorNormalizationOnReopenedEmbeddings() =
+        withRag { config, embedding ->
+            val calls = mutableListOf<Pair<String, List<String>>>()
+            every { embedding.batchEncode(any(), any(), any()) } answers {
+                val texts = firstArg<List<String>>()
+                val instruction = secondArg<String?>()
+                if (instruction != null) calls.add(instruction to texts)
+                texts
+                    .map {
+                        when {
+                            it == first || "beta')" in it -> doubleArrayOf(8.0, 6.0)
+                            else -> doubleArrayOf(1.0, 0.0)
+                        }
+                    }.toTypedArray()
+            }
+            config.linkingTopK = 1
+            val writer = HippoRag(config)
+            writer.index(listOf(first, second))
+            val rag = HippoRag(config)
+            val (dense, _) = rag.retrieveDpr(listOf("query", "query"), numToRetrieve = 1)
+            assertTrue(dense.all { it.docs == listOf(second) })
+            assertEquals(listOf("query"), calls.single().second)
+            assertTrue("documents" in calls.single().first)
+            val llm = getLlm(config)
+            var prompt = ""
+            every { llm.infer(any()) } answers {
+                prompt = firstArg<List<hipporag.utils.Message>>().last().content
+                LlmResult("""{"fact":[]}""", emptyMap())
+            }
+            rag.retrieve(listOf("query"))
+            assertTrue("gamma" in prompt && "beta" !in prompt, prompt)
+            assertEquals(2, calls.size)
+            config.embeddingReturnAsNormalized = false
+            assertEquals(
+                listOf(first),
+                HippoRag(config)
+                    .retrieveDpr(listOf("query"), numToRetrieve = 1)
+                    .first
+                    .single()
+                    .docs,
+            )
+        }
+
+    @Test
+    fun denseTiesUseReverseIndexOrderAndKeepScoresAligned() =
+        withRag { config, _ ->
+            val rag = HippoRag(config)
+            rag.index(listOf(first, second))
+            val result = rag.retrieveDpr(listOf("tied query")).first.single()
+            assertEquals(listOf(second, first), result.docs)
+            assertEquals(listOf(1.0, 1.0), result.docScores!!.toList())
+        }
+
+    @Test
+    fun highDampingPageRankMatchesTheTwoNodeStationaryDistribution() {
+        val graph = SimpleGraph(directed = false)
+        graph.addVertices(mapOf("name" to listOf("A", "B")))
+        graph.addEdges(listOf("A" to "B"), listOf(1.0))
+        val scores = graph.personalizedPageRank(doubleArrayOf(1.0, 0.0), damping = 0.99)
+        assertEquals(1.0 / 1.99, scores[0], 1e-9)
+        assertEquals(0.99 / 1.99, scores[1], 1e-9)
+    }
 
     @Test
     fun rejectedFactsUseDensePassageScores() =

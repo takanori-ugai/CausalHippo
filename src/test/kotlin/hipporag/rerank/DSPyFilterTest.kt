@@ -5,9 +5,34 @@ import hipporag.utils.LlmResult
 import io.mockk.every
 import io.mockk.mockk
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class DSPyFilterTest {
+    @Test
+    fun fuzzyRecognitionPreservesSubjectAndObjectRoles() {
+        val llm = mockk<BaseLLM>()
+        every { llm.infer(any()) } returns LlmResult("""{"fact":[["alice","visits","bob"]]}""", emptyMap())
+        val candidates = listOf(listOf("Bob", "visits", "Alice"), listOf("Alice", "visits", "Bob"))
+        val (indices, facts) = DSPyFilter(llm).rerank("Who visits Bob?", candidates, listOf(8, 2), 1)
+        assertEquals(listOf(2), indices)
+        assertEquals(listOf(candidates[1]), facts)
+    }
+
+    @Test
+    fun duplicateOrMalformedRecognitionRowsCannotSelectADifferentCandidate() {
+        val llm = mockk<BaseLLM>()
+        every { llm.infer(any()) } returns
+            LlmResult(
+                """{"fact":[["A","visits","B"],["A","visits","B"],["C","","visits","D"]]}""",
+                emptyMap(),
+            )
+        val candidates = listOf(listOf("A", "visits", "B"), listOf("A", "visits", "C"), listOf("C", "visits", "D"))
+        val (indices, facts) = DSPyFilter(llm).rerank("Who visited B?", candidates, listOf(7, 4, 3), 3)
+        assertEquals(listOf(7), indices)
+        assertEquals(listOf(candidates.first()), facts)
+    }
+
     @Test
     fun testRerankEmptyFacts() {
         val llmModel = mockk<BaseLLM>()
