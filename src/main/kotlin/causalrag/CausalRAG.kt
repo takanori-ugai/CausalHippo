@@ -22,7 +22,7 @@ import shared.chunking.DEFAULT_INGEST_CHUNK_TOKEN_SIZE
 import shared.chunking.DEFAULT_PROMPT_CONTEXT_TOKEN_BUDGET
 import shared.chunking.DEFAULT_TIKTOKEN_MODEL
 import shared.chunking.chunkByTokenSizeWithOverlap
-import shared.config.CaualRagConfig
+import shared.config.CausalRagConfig
 import shared.config.CommonRagConfigLoader
 import shared.rag.CommonRag
 import shared.rag.CommonVectorStorage
@@ -46,7 +46,7 @@ import java.nio.file.Path
 import java.time.Instant
 
 private val logger = KotlinLogging.logger("CausalRAG")
-private val caualRagConfigJson = Json { ignoreUnknownKeys = true }
+private val causalRagConfigJson = Json { ignoreUnknownKeys = true }
 
 /**
  * Output produced by CausalRAG query execution.
@@ -84,7 +84,7 @@ class CausalRAG(
     persistenceNamespacePrefix: String = "causalrag",
 ) : CommonRag<QueryParam, CausalRagRunResult>,
     CommonVectorStorage<Any?> {
-    private val config: CaualRagConfig? = configPath?.let { loadConfig(it) }
+    private val config: CausalRagConfig? = configPath?.let { loadConfig(it) }
     private val effectiveModelName = config?.modelName ?: modelName
     private val effectiveEmbeddingModel = config?.embeddingModel ?: embeddingModel
     private val effectiveGraphPath = config?.graphPath ?: graphPath
@@ -326,13 +326,13 @@ class CausalRAG(
             .buildBudgetedPrompt(query, passages, paths, effectivePromptContextTokenBudget, summarize)
     }
 
-    private fun loadConfig(configPath: String): CaualRagConfig {
+    private fun loadConfig(configPath: String): CausalRagConfig {
         val path = Path.of(configPath)
         require(Files.exists(path)) { "Config file not found: $configPath" }
         return try {
             val content = Files.readString(path)
-            CommonRagConfigLoader.parseOrNull(content)?.toCaualRagConfig()
-                ?: caualRagConfigJson.decodeFromString(CaualRagConfig.serializer(), content)
+            CommonRagConfigLoader.parseOrNull(content)?.toCausalRagConfig()
+                ?: causalRagConfigJson.decodeFromString(CausalRagConfig.serializer(), content)
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to load config from $configPath" }
             throw ex

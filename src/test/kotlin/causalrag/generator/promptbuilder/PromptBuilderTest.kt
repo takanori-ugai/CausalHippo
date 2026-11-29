@@ -100,7 +100,7 @@ class PromptBuilderTest {
 
         assertContains(prompt, "Output requirements (strict):")
         assertContains(prompt, "\"answer\":\"<short answer span>\"")
-        assertContains(prompt, "\"explanation\":\"<causal explanation>\"")
+        assertContains(prompt, "\"explanation\":\"<brief supporting evidence>\"")
         assertContains(prompt, "JSON response:")
     }
 

@@ -107,14 +107,11 @@ class DirectedGraph {
      */
     fun subgraph(nodeSet: Set<String>): DirectedGraph {
         val sub = DirectedGraph()
-        val retained = nodeSet.intersect(nodes())
-        for (node in retained) {
-            sub.outEdges.getOrPut(node) { mutableMapOf() }
-            sub.inEdges.getOrPut(node) { mutableSetOf() }
-        }
-        for (edge in edges()) {
-            if (edge.from in retained && edge.to in retained) {
-                sub.addEdge(edge.from, edge.to, edge.weight)
+        for (from in nodeSet) {
+            val neighbors = outEdges[from] ?: continue
+            sub.addNode(from)
+            for ((to, weight) in neighbors) {
+                if (to in nodeSet) sub.addEdge(from, to, weight)
             }
         }
         return sub
@@ -235,6 +232,7 @@ class DirectedGraph {
         maxPaths: Int,
         minNodes: Int = 2,
         maxHops: Int = 4,
+        requiredEndpoints: Set<String>? = null,
     ): List<List<String>> {
         if (maxPaths <= 0 || endpoints.size < 2) return emptyList()
         val result = mutableListOf<List<String>>()
@@ -242,6 +240,7 @@ class DirectedGraph {
         for (hops in (minNodes.coerceAtLeast(2) - 1)..minOf(maxHops, numberOfNodes() - 1)) {
             for (i in nodes.indices) {
                 for (j in i + 1 until nodes.size) {
+                    if (requiredEndpoints != null && nodes[i] !in requiredEndpoints && nodes[j] !in requiredEndpoints) continue
                     for ((start, end) in listOf(nodes[i] to nodes[j], nodes[j] to nodes[i])) {
                         if (hops == 1) {
                             if (end in successors(start)) result.add(listOf(start, end))

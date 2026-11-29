@@ -1,14 +1,17 @@
 package causalhippo
 
 import causalrag.causalgraph.builder.CausalGraphBuilder
+import hipporag.HippoRagEngine
+import hipporag.SnapshotMetadata
 import hipporag.config.BaseConfig
-import hipporag.graph.SimpleGraph
+import hipporag.embeddingmodel.LangChainEmbeddingFactory
+import hipporag.legacyOpenieFile
+import hipporag.validateOpenie
+import hipporag.validateSnapshot
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.double
-import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import shared.rag.replaceSnapshotFiles
 import shared.rag.withSnapshotStaging
 import java.nio.file.Files
@@ -31,6 +34,18 @@ internal class HybridIndexFiles(
             action(HybridIndexFiles(config.copy(saveDir = temp.toString(), forceIndexFromScratch = false)))
         }
 
+    val embeddingSpace: String
+        get() {
+            val (provider, model) = LangChainEmbeddingFactory.embeddingIdentity(config)
+            val endpoint = if (provider == "ollama") config.ollamaBaseUrl ?: config.embeddingBaseUrl else config.embeddingBaseUrl
+            val digest = MessageDigest.getInstance("SHA-256").digest(endpoint.orEmpty().trimEnd('/').toByteArray())
+            return "v2|$provider|$model|${HexFormat.of().formatHex(digest)}"
+        }
+
+    fun syncRestoredOpenie(engine: HippoRagEngine) {
+        if (Files.isRegularFile(openie)) engine.checkpointOpenie()?.let { Files.writeString(openie, it) }
+    }
+
     fun copyTo(destination: HybridIndexFiles) {
         copyTree(workingDir, destination.workingDir)
         copyOptional(openie, destination.openie)
@@ -46,6 +61,7 @@ internal class HybridIndexFiles(
     fun saveSnapshot(
         rawTarget: Path,
         graph: CausalGraphBuilder,
+        hippoRag: HippoRagEngine,
     ) {
         val target = checkedPath(rawTarget)
         withSnapshotStaging(target.parent) { temp ->
@@ -53,10 +69,17 @@ internal class HybridIndexFiles(
             val hippo = snapshot.resolve("hippo_working_dir")
             copyTree(workingDir, hippo)
             if (!Files.exists(hippo.resolve("graph.json"))) {
-                SimpleGraph(config.isDirectedGraph).save(hippo.resolve("graph.json").toFile())
+                hippoRag.writeCheckpointGraph(hippo.resolve("graph.json").toFile())
             }
-            validateHippo(hippo)
-            copyOptional(openie, snapshot.resolve(openie.fileName))
+            val chunks = hippoRag.validateSnapshot(hippo)
+            val provenance = snapshot.resolve(openie.fileName)
+            val unsaved = hippoRag.checkpointOpenie()
+            if (unsaved != null) Files.writeString(provenance, unsaved) else copyOptional(openie, provenance)
+            val hasOpenie = Files.isRegularFile(provenance)
+            if (hasOpenie) validateOpenie(provenance, chunks)
+            val (provider, model) = LangChainEmbeddingFactory.embeddingIdentity(config)
+            val metadata = SnapshotMetadata(model, config.llmName, hasOpenie, provider)
+            Files.writeString(snapshot.resolve("hippo_metadata.json"), Json.encodeToString(metadata))
             check(graph.save(snapshot.resolve("causal_graph.json").toString())) { "Could not save causal graph" }
             Files.writeString(snapshot.resolve("manifest.json"), Json.encodeToString(snapshotDigests(snapshot)))
             replaceSnapshotFiles(temp, mapOf(target to snapshot))
@@ -66,9 +89,12 @@ internal class HybridIndexFiles(
     fun readSnapshot(
         rawSource: Path,
         staged: HybridIndexFiles,
+        hippoRag: HippoRagEngine,
     ) {
         val source = checkedPath(rawSource)
+        val metadataPath = source.resolve("hippo_metadata.json")
         val manifest = source.resolve("manifest.json")
+        require(!Files.exists(metadataPath) || Files.isRegularFile(manifest)) { "Missing CausalHippo snapshot manifest: $source" }
         if (Files.isRegularFile(manifest)) {
             val expected = Json.decodeFromString<Map<String, String>>(Files.readString(manifest))
             require(expected == snapshotDigests(source)) { "CausalHippo snapshot artifacts do not match the manifest: $source" }
@@ -77,16 +103,51 @@ internal class HybridIndexFiles(
         val hippo = if (Files.isDirectory(nested)) nested else source
         require(Files.isDirectory(hippo)) { "Snapshot not found: $source" }
         copyTree(hippo, staged.workingDir)
-        validateHippo(staged.workingDir)
-        Files.copy(source.resolve("causal_graph.json"), staged.causalGraph, StandardCopyOption.REPLACE_EXISTING)
-        copyOptional(source.resolve(openie.fileName), staged.openie)
-        if (Files.exists(staged.openie)) {
-            Json
-                .parseToJsonElement(Files.readString(staged.openie))
-                .jsonObject
-                .getValue("docs")
-                .jsonArray
+        val metadata = metadataPath.takeIf(Files::isRegularFile)?.let { Json.decodeFromString<SnapshotMetadata>(Files.readString(it)) }
+        val causalFile = source.resolve("causal_graph.json")
+        val graphEncoder = graphEmbeddingIdentity(causalFile)
+        val savedEncoder = metadata?.let { it.embeddingProvider to it.embeddingModelName } ?: graphEncoder
+        val chunks = hippoRag.validateSnapshot(staged.workingDir, verifyEncoder = true, savedEncoder = savedEncoder)
+        Files.copy(causalFile, staged.causalGraph, StandardCopyOption.REPLACE_EXISTING)
+        val provenance =
+            when {
+                metadata == null -> {
+                    legacyOpenieFile(source, openie.fileName)
+                }
+
+                metadata.hasOpenie -> {
+                    source.resolve("openie_results_ner_${metadata.llmName.replace('/', '_')}.json").also {
+                        require(it.parent == source) { "Invalid snapshot OpenIE file name" }
+                    }
+                }
+
+                else -> {
+                    null
+                }
+            }
+        if (provenance != null) {
+            validateOpenie(provenance, chunks)
+            Files.copy(provenance, staged.openie, StandardCopyOption.REPLACE_EXISTING)
         }
+    }
+
+    private fun graphEmbeddingIdentity(graph: Path): Pair<String, String>? {
+        // Earlier hybrid snapshots recorded the shared encoder only in the causal graph.
+        val saved = Json.parseToJsonElement(Files.readString(graph)).jsonObject["embeddingSpace"] as? JsonPrimitive ?: return null
+        val parts = saved.content.split('|')
+        if (parts.size == 4 && parts.first() == "v2") {
+            require(saved.content == embeddingSpace) { "Snapshot embedding endpoint or model differs" }
+            return parts[1] to parts[2]
+        }
+        if (parts.size != 3) return null
+        val (provider, model, ollamaModel) = parts
+        val encoder =
+            config.copy(
+                embeddingProvider = provider,
+                embeddingModelName = model,
+                ollamaEmbeddingModelName = ollamaModel.takeUnless { it == "null" },
+            )
+        return LangChainEmbeddingFactory.embeddingIdentity(encoder)
     }
 
     private fun snapshotDigests(snapshot: Path): Map<String, String> =
@@ -119,32 +180,6 @@ internal class HybridIndexFiles(
             }
         }
         return canonical
-    }
-
-    private fun validateHippo(dir: Path) {
-        val graph = SimpleGraph.load(dir.resolve("graph.json").toFile())
-        val chunks = vectorIds(dir.resolve("chunk_embeddings/vdb_chunk.json"))
-        val entities = vectorIds(dir.resolve("entity_embeddings/vdb_entity.json"))
-        val facts = vectorIds(dir.resolve("fact_embeddings/vdb_fact.json"))
-        require(graph.vertexNames().toSet() == chunks + entities && (entities.isEmpty() || facts.isNotEmpty())) {
-            "HippoRAG graph and embedding artifacts are inconsistent: $dir"
-        }
-    }
-
-    private fun vectorIds(path: Path): Set<String> {
-        if (!Files.exists(path)) return emptySet()
-        val store = Json.parseToJsonElement(Files.readString(path)).jsonObject
-        val ids = store.getValue("hashIds").jsonArray.map { it.jsonPrimitive.content }
-        val texts = store.getValue("texts").jsonArray
-        val vectors = store.getValue("embeddings").jsonArray
-        val dimension = vectors.firstOrNull()?.jsonArray?.size ?: 0
-        require(
-            ids.distinct().size == ids.size && ids.size == texts.size && ids.size == vectors.size &&
-                vectors.all { row ->
-                    dimension > 0 && row.jsonArray.size == dimension && row.jsonArray.all { it.jsonPrimitive.double.isFinite() }
-                },
-        ) { "Invalid embedding artifacts: $path" }
-        return ids.toSet()
     }
 
     private fun copyTree(

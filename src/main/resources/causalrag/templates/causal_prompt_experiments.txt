@@ -5,10 +5,10 @@ Output requirements (strict):
 1. Return a single JSON object only.
 2. Do not wrap the JSON in markdown or code fences.
 3. The JSON schema must be:
-   {"answer":"<short answer span>","explanation":"<causal explanation>"}
+   {"answer":"<short answer span>","explanation":"<brief supporting evidence>"}
 4. The "answer" field must be the shortest possible answer span.
-5. If no cause is supported by context, set "answer" to "unknown".
-6. The "explanation" field must briefly explain the causal relationships that support the conclusion.
+5. If the context does not support an answer to the question, set "answer" to "unknown".
+6. The "explanation" field must cite the supporting passage for a factual answer, explain the supporting directed relationship for a causal answer, or identify the missing evidence for an unknown answer.
 
 {% if path_summaries and path_summaries|length > 0 %}
 Causal overview: {{ path_summaries[0] }}

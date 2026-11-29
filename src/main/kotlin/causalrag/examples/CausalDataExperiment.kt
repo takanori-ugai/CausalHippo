@@ -5,7 +5,7 @@ import causalrag.CausalRAG
 import causalrag.QueryParam
 import causalrag.generator.promptbuilder.buildPrompt
 import causalrag.retriever.HippoRagSemanticMode
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 import hipporag.config.BaseConfig
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
@@ -367,7 +367,7 @@ private fun createHippoRunner(
     workdirSuffix: String,
 ): CausalConditionRunner {
     val hippo =
-        HippoRag(
+        HippoRagEngine(
             BaseConfig(
                 llmName = config.llmModel,
                 embeddingModelName = config.embeddingModel,

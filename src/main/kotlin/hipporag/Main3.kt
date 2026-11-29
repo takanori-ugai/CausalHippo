@@ -32,7 +32,7 @@ fun main(args: Array<String>) {
                     async(Dispatchers.IO) {
                         semaphore.withPermit {
                             val config = buildMusiqueConfig(parsed, sample.id)
-                            val hipporag = HippoRag(config = config)
+                            val hipporag = HippoRagEngine(config = config)
                             val docs =
                                 sample.paragraphs
                                     .map { paragraph ->

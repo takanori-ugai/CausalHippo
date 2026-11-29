@@ -180,6 +180,29 @@ class UnifiedModeMappingTest {
         }
 
     @Test
+    fun `causal hippo routes references paths and metadata consistently for the original question`() =
+        runBlocking {
+            val delegate = mockk<CausalHippoRAG>()
+            val adapter = CausalHippoRagUnifiedAdapter(delegate)
+            val question = "  なぜ洪水？\nWhy café?  "
+            val request = UnifiedQuery(text = "legacy text", includeAnswer = false, includeContext = false, includeReferences = true)
+            val paths = listOf(listOf("rain", "flood"))
+            for (includePaths in listOf(false, true)) {
+                val params = CausalHippoQueryParam(onlyNeedContext = true, onlyNeedCausalPaths = includePaths)
+                coEvery { delegate.aquery(question, params) } returns CausalRagRunResult("", listOf("source"), paths)
+                val options = request.copy(includeGraphPaths = includePaths)
+                val result = adapter.aquery(question, options)
+                assertEquals(listOf("source"), result.references.map { it.snippet })
+                assertEquals(emptyList(), result.context)
+                assertEquals(if (includePaths) paths else emptyList(), result.graphPaths)
+                assertEquals(result, adapter.query(question, options))
+            }
+            val metadataOnly = request.copy(includeReferences = false)
+            assertEquals(adapter.aquery(question, metadataOnly), adapter.query(question, metadataOnly))
+            coVerify(exactly = 4) { delegate.aquery(any(), any()) }
+        }
+
+    @Test
     fun `causal hippo adapter maps maxPaths extra`() =
         runBlocking {
             val delegate = mockk<CausalHippoRAG>()

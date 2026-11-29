@@ -18,6 +18,7 @@ data class CausalHippoQueryParam(
     val maxPaths: Int = 3,
     val onlyNeedContext: Boolean = false,
     val onlyNeedCausalPaths: Boolean = false,
+    val rerank: Boolean = true,
 )
 
 class CausalHippoRAG(
@@ -74,7 +75,7 @@ class CausalHippoRAG(
     companion object {
         fun fromCommonConfig(configPath: String): CausalHippoRAG {
             val commonConfig = CommonRagConfigLoader.load(configPath)
-            val causalConfig = commonConfig.toCaualRagConfig()
+            val causalConfig = commonConfig.toCausalRagConfig()
             val hippoConfig = commonConfig.toHippoBaseConfig()
             return CausalHippoRAG(
                 modelName = causalConfig.modelName ?: "gpt-4o-mini",
@@ -156,16 +157,16 @@ class CausalHippoRAG(
         param: CausalHippoQueryParam,
     ): CausalRagRunResult {
         val topK = param.topK.coerceAtLeast(1)
-        val maxPaths = param.maxPaths.coerceAtLeast(1)
+        val maxPaths = param.maxPaths.coerceAtLeast(0)
 
         if (param.onlyNeedContext) {
-            val evidence = pipeline.preparePrompt(query, topK, maxPaths, summarize = false)
+            val evidence = pipeline.preparePrompt(query, topK, maxPaths, summarize = false, rerank = param.rerank)
             return CausalRagRunResult("", evidence.passages, if (param.onlyNeedCausalPaths) evidence.paths else emptyList())
         }
         if (param.onlyNeedCausalPaths) {
             return CausalRagRunResult("", emptyList(), pipeline.retrieveCausalPaths(query, maxPaths))
         }
-        return pipeline.runWithContext(query, topK, maxPaths)
+        return pipeline.runWithContext(query, topK, maxPaths, rerank = param.rerank)
     }
 
     private fun createPipeline(): CausalHippoPipeline =
@@ -217,6 +218,7 @@ class CausalHippoRAG(
                     "source" to edge.from,
                     "target" to edge.to,
                     "weight" to edge.weight,
+                    "relations" to pipeline.graphBuilder.edgeRelations(edge.from, edge.to).toList(),
                 )
             }
         return mapOf(

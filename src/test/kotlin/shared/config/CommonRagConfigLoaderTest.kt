@@ -33,7 +33,7 @@ class CommonRagConfigLoaderTest {
 
         val common = CommonRagConfigLoader.parseOrNull(raw)
         assertNotNull(common)
-        val pipeline = common.toCaualRagConfig()
+        val pipeline = common.toCausalRagConfig()
         assertEquals("gpt-causal", pipeline.modelName)
         assertEquals("text-embedding-shared", pipeline.embeddingModel)
         assertEquals("openai", pipeline.llmProvider)
@@ -163,7 +163,7 @@ class CommonRagConfigLoaderTest {
 
         val common = CommonRagConfigLoader.parseOrNull(raw)
         assertNotNull(common)
-        val pipeline = common.toCaualRagConfig()
+        val pipeline = common.toCausalRagConfig()
         assertEquals("causal-alias-model", pipeline.modelName)
         assertEquals("causal-alias-embed", pipeline.embeddingModel)
         assertEquals("ollama", pipeline.llmProvider)
