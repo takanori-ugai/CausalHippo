@@ -2,6 +2,8 @@ package shared.llm
 
 private val openAiModelTemperatureSupport =
     mapOf(
+        // With its default reasoning effort, Luna does not accept a temperature override.
+        "gpt-6-luna" to false,
         "gpt-5-mini" to false,
         "gpt-4o-mini" to true,
     )

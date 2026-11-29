@@ -1,5 +1,6 @@
 """Save gold-to-node cosine matches for offline SWO69 analysis and P3."""
 import json
+import os
 from urllib.request import Request, urlopen
 
 from kg_common import entity_variants, normalize_surface
@@ -36,15 +37,31 @@ def cosine_matches(gold, nodes, embed):
     return result
 
 
-def save_matches(out, dataset, system, ids, base, model):
+def embed_terms(texts, base, model, backend):
+    body = json.dumps({"model": model, "input": texts}).encode()
+    headers = {"Content-Type": "application/json"}
+    if backend == "openai":
+        headers["Authorization"] = "Bearer " + os.environ["OPENAI_API_KEY"]
+        endpoint = "/embeddings"
+    else:
+        endpoint = "/api/embed"
+    request = Request(base + endpoint, data=body, headers=headers)
+    with urlopen(request, timeout=300) as response:
+        payload = json.load(response)
+    if backend == "openai":
+        data = sorted(payload["data"], key=lambda row: row["index"])
+        if [row["index"] for row in data] != list(range(len(texts))):
+            raise ValueError("Missing or duplicate OpenAI embedding index")
+        return [row["embedding"] for row in data]
+    return payload["embeddings"]
+
+
+def save_matches(out, dataset, system, ids, base, model, backend="ollama"):
     from analyze_kg_quality import DEFAULT_GOLD, discover_snapshots, load_jsonl
     from compute_discovery_metrics import load_kg_for
 
     def embed(texts):
-        body = json.dumps({"model": model, "input": texts}).encode()
-        request = Request(base + "/api/embed", data=body, headers={"Content-Type": "application/json"})
-        with urlopen(request, timeout=300) as response:
-            return json.load(response)["embeddings"]
+        return embed_terms(texts, base, model, backend)
 
     gold = {r["id"]: r for r in load_jsonl(DEFAULT_GOLD[dataset])}
     snapshots = discover_snapshots(out)[system]

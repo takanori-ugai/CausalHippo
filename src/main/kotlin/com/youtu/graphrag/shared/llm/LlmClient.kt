@@ -117,6 +117,9 @@ object LlmClientFactory {
                 .modelName(modelName)
                 .baseUrl(baseUrl)
 
+        if (env["SWO69_BACKEND"] == "openai" && modelName == "gpt-6-luna") {
+            builder.reasoningEffort("none")
+        }
         env["LLM_TEMPERATURE"]?.toDoubleOrNull()?.let(builder::temperature)
             ?: builder.temperature(0.3)
 

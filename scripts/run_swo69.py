@@ -11,6 +11,7 @@ import shlex
 import subprocess
 import sys
 from datetime import datetime
+from dataclasses import dataclass
 
 from perturb_kg import PERTURBATIONS
 
@@ -24,10 +25,29 @@ STRONG = "qwen3.8:27b"
 EMBED = "nomic-embed-text"
 
 
-def matrix(mode):
+@dataclass(frozen=True)
+class Models:
+    answer: str = STRONG
+    strong: str = STRONG
+    mid: str = "gemma4:e4b"
+    weak: str = "llama3.2:3b"
+    embedding: str = EMBED
+
+
+def openai_models():
+    return Models(
+        answer="gpt-6-luna",
+        strong=os.environ.get("SWO69_STRONG_MODEL") or "gpt-5.4",
+        mid=os.environ.get("SWO69_MID_MODEL") or "gpt-5.4-mini",
+        weak=os.environ.get("SWO69_WEAK_MODEL") or "gpt-5.4-nano",
+        embedding=os.environ.get("EMBEDDING_MODEL") or "text-embedding-3-small",
+    )
+
+
+def matrix(mode, models=Models()):
     for phase, tiers in (
-        ("e0", [("", STRONG)]),
-        ("e1", [("_mid", "gemma4:e4b"), ("_weak", "llama3.2:3b")]),
+        ("e0", [("", models.strong)]),
+        ("e1", [("_mid", models.mid), ("_weak", models.weak)]),
     ):
         if mode in (phase, "all", "analyze"):
             for suffix, model in tiers:
@@ -46,7 +66,7 @@ def matrix(mode):
                 f"e2/lightrag_musique_{perturbation}",
                 "lightrag",
                 "musique",
-                STRONG,
+                models.strong,
                 perturbation,
             )
 
@@ -99,7 +119,7 @@ def validate_answers(result, ids):
         raise ValueError(f"Incomplete or failed samples in {result}")
 
 
-def evaluate(root, case, limit, base):
+def evaluate(root, case, limit, base, backend, models):
     name, system, dataset, model, perturbation = case
     out = root / name
     out.mkdir(parents=True, exist_ok=True)
@@ -110,9 +130,11 @@ def evaluate(root, case, limit, base):
         if system == "hipporag"
         else "shared.eval.graph.MultiConditionGraphExperimentKt"
     )
-    provider = "openai" if system == "graphrag" else "ollama"
-    url = base + "/v1" if system == "graphrag" else base
-    answer = STRONG
+    cloud = backend == "openai"
+    provider = "openai" if cloud or system == "graphrag" else "ollama"
+    api_base = base if cloud else base + "/v1"
+    url = api_base if provider == "openai" else base
+    answer = models.answer
     args = [
         "--data",
         str(DATA[dataset]),
@@ -127,7 +149,7 @@ def evaluate(root, case, limit, base):
         "--llm-model",
         answer,
         "--embedding-model",
-        EMBED,
+        models.embedding,
         "--top-k",
         "5",
         "--parallelism",
@@ -136,8 +158,9 @@ def evaluate(root, case, limit, base):
         str(limit),
     ]
     config_path = out / "config.json"
-    config = json.loads(Path("config/swo69_ollama_qwen3.8_27b.json").read_text())
-    config["shared"].update(llmProvider=provider, llmBaseUrl=url, modelName=answer)
+    template = "common_rag.json" if cloud else "swo69_ollama_qwen3.8_27b.json"
+    config = json.loads((Path("config") / template).read_text())
+    config["shared"].update(llmProvider=provider, llmBaseUrl=url, modelName=answer, embeddingModel=models.embedding)
     config["unified"]["persistenceRootDir"] = str(out / "unified_persistence")
     args.extend(["--config", str(config_path)])
     if system == "lightrag":
@@ -153,7 +176,7 @@ def evaluate(root, case, limit, base):
     marker = out / "completed.json"
     settings = {
         "protocol": "swo69-paper-v2",
-        "seed": 42,
+        "seed": None if cloud else 42,
         "context_tokens": 4000,
         "args": args,
         "index_model": model,
@@ -161,6 +184,8 @@ def evaluate(root, case, limit, base):
         "sample_ids": ids,
         "config": config,
     }
+    if cloud:
+        settings.update(backend=backend, answer_reasoning_effort="none")
     if marker.exists():
         if json.loads(marker.read_text()) != settings:
             raise ValueError(f"Settings changed for {out}. Choose a new --run-dir.")
@@ -169,29 +194,32 @@ def evaluate(root, case, limit, base):
     config_path.write_text(json.dumps(config, indent=2))
     if perturbation:
         prepare_graphs(root, target, ids, perturbation)
+    embedding_dimensions = 3072 if models.embedding == "text-embedding-3-large" else 1536
     env = dict(
         os.environ,
         LLM_PROVIDER=provider,
         OPENAI_PROVIDER=provider,
         LLM_BASE_URL=url,
-        OLLAMA_BASE_URL=base,
+        SWO69_BACKEND=backend,
         LLM_TEMPERATURE="0",
-        EMBED_PROVIDER="ollama",
-        EMBEDDING_DIMENSIONS="768",
+        EMBED_PROVIDER=backend,
+        EMBEDDING_DIMENSIONS=str(embedding_dimensions) if cloud else "768",
         LLM_MODEL=answer,
         SWO69_ANSWER_MODEL=answer,
         SWO69_EXTRACTION_MODEL=model,
-        OLLAMA_MODEL=answer,
-        OPENAI_MODEL=model,
-        OPENAI_API_KEY="ollama",
-        OPENAI_API_BASE=base + "/v1",
-        OPENAI_EMBEDDING_MODEL=EMBED,
-        OLLAMA_EMBED_MODEL=EMBED,
-        EMBEDDING_MODEL=EMBED,
+        OPENAI_MODEL=answer if cloud and system != "graphrag" else model,
+        OPENAI_API_BASE=api_base,
+        OPENAI_EMBEDDING_MODEL=models.embedding,
+        EMBEDDING_MODEL=models.embedding,
         EMBEDDING_PROVIDER="openai",
-        EMBEDDING_BASE_URL=base + "/v1",
-        EMBEDDING_API_KEY="ollama",
+        EMBEDDING_BASE_URL=api_base,
     )
+    if cloud:
+        key = os.environ["OPENAI_API_KEY"]
+        env.update(OPENAI_BASE_URL=api_base, LLM_API_KEY=key, EMBEDDING_API_KEY=key)
+    else:
+        env.update(OPENAI_API_KEY="ollama", EMBEDDING_API_KEY="ollama",
+                   OLLAMA_BASE_URL=base, OLLAMA_MODEL=answer, OLLAMA_EMBED_MODEL=models.embedding)
     subprocess.run(
         [
             "./gradlew",
@@ -205,7 +233,7 @@ def evaluate(root, case, limit, base):
     )
     validate_answers(result, ids)
     from swo69_entity_matches import save_matches
-    save_matches(out, dataset, system, ids, base, EMBED)
+    save_matches(out, dataset, system, ids, base, models.embedding, backend)
     analyze(root, case, limit)
     temporary_marker = marker.with_suffix(".tmp")
     temporary_marker.write_text(json.dumps(settings, indent=2))
@@ -265,6 +293,7 @@ def main():
     parser.add_argument(
         "mode", choices=["all", "e0", "e1", "e2", "analyze"], default="all", nargs="?"
     )
+    parser.add_argument("--backend", choices=("ollama", "openai"), default="ollama")
     parser.add_argument("--run-dir", type=Path)
     parser.add_argument(
         "--limit", type=int, choices=range(1, 31), default=30, metavar="1..30"
@@ -282,18 +311,23 @@ def main():
     opts = parser.parse_args()
     analysis_only = opts.analysis_only or opts.mode == "analyze"
     stamp = os.environ.get("SVO69_TS") or datetime.now().strftime("%Y%m%d_%H%M%S")
-    root = opts.run_dir or Path("eval_results") / f"swo69_{stamp}"
-    base = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
-    cases = list(matrix(opts.mode))
+    cloud = opts.backend == "openai"
+    prefix = "swo69_openai" if cloud else "swo69"
+    root = opts.run_dir or Path("eval_results") / f"{prefix}_{stamp}"
+    base = "https://api.openai.com/v1" if cloud else os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
+    models = openai_models() if cloud else Models()
+    cases = list(matrix(opts.mode, models))
     if opts.plan:
         for name, system, dataset, model, _ in cases:
             print(
                 name,
                 len(sample_ids(dataset, opts.limit)),
                 model,
-                STRONG,
+                models.answer,
             )
         return
+    if cloud and not analysis_only and not os.environ.get("OPENAI_API_KEY", "").strip():
+        parser.error("OpenAI inference requires OPENAI_API_KEY in the environment")
     packages = ["networkx", "numpy"]
     if any(case[1] == "graphrag" for case in cases):
         packages.append("pyarrow")
@@ -312,18 +346,18 @@ def main():
         if opts.mode == "e2":
             evaluate(
                 root,
-                next(c for c in matrix("e0") if c[0] == "e0_lightrag_musique"),
+                next(c for c in matrix("e0", models) if c[0] == "e0_lightrag_musique"),
                 opts.limit,
-                base,
+                base, opts.backend, models,
             )
     for case in cases:
         print(f"SWO69 {root / case[0]}", flush=True)
         if not analysis_only:
-            evaluate(root, case, opts.limit, base)
+            evaluate(root, case, opts.limit, base, opts.backend, models)
         else:
             analyze(root, case, opts.limit)
     if opts.mode in ("all", "e0", "analyze"):
-        aggregate(root, "e0_aggregate", list(matrix("e0")))
+        aggregate(root, "e0_aggregate", list(matrix("e0", models)))
     if opts.mode in ("all", "analyze"):
         aggregate(
             root,

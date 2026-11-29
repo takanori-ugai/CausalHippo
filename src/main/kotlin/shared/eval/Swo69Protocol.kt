@@ -2,7 +2,9 @@ package shared.eval
 
 import com.knuddels.jtokkit.Encodings
 import com.knuddels.jtokkit.api.EncodingType
+import dev.langchain4j.model.chat.ChatModel
 import dev.langchain4j.model.ollama.OllamaChatModel
+import dev.langchain4j.model.openai.OpenAiChatModel
 import lightrag.operate.removeThinkTags
 import ragas.llms.LangChain4jLlm
 import ragas.metrics.defaults.FaithfulnessMetric
@@ -44,14 +46,26 @@ object Swo69Protocol {
     val processedChunks: Int? get() = if (enabled) chunks.size else null
     val malformedChunks: Int? get() = if (enabled) failed.size else null
 
-    private val chat by lazy {
-        OllamaChatModel.builder()
-            .baseUrl(requireNotNull(System.getenv("OLLAMA_BASE_URL")))
-            .modelName(requireNotNull(answerModel))
-            .temperature(0.0)
-            .seed(42)
-            .timeout(Duration.ofMinutes(5))
-            .build()
+    private val chat: ChatModel by lazy {
+        val model = requireNotNull(answerModel)
+        if (System.getenv("SWO69_BACKEND") == "openai") {
+            OpenAiChatModel.builder()
+                .baseUrl(requireNotNull(System.getenv("OPENAI_API_BASE")))
+                .apiKey(requireNotNull(System.getenv("OPENAI_API_KEY")))
+                .modelName(model)
+                .reasoningEffort("none")
+                .temperature(0.0)
+                .timeout(Duration.ofMinutes(5))
+                .build()
+        } else {
+            OllamaChatModel.builder()
+                .baseUrl(requireNotNull(System.getenv("OLLAMA_BASE_URL")))
+                .modelName(model)
+                .temperature(0.0)
+                .seed(42)
+                .timeout(Duration.ofMinutes(5))
+                .build()
+        }
     }
     private val encoding by lazy { Encodings.newLazyEncodingRegistry().getEncoding(EncodingType.CL100K_BASE) }
     private val judge by lazy { FaithfulnessMetric().apply { llm = LangChain4jLlm(chat) } }

@@ -1,34 +1,59 @@
 # Experiments Guide
 
-This document provides instructions for reproducing the experiment results presented in the paper. It covers dataset preparation, running multi-condition RAG experiments, and analyzing the results.
+Run the commands in this guide from the repository root. SWO69 uses the committed 30-question subsets and a dedicated launcher. The general CausalHippo and graph comparison examples further below use the 300-question subsets.
 
-For the SWO69 experiment matrix, model settings, and offline analysis commands, see the [SWO69 reproduction guide](SWO69/RESTART.md).
+## Reproducing SWO69
 
-## Prerequisites
+The plan lists 55 conditions of 30 questions each: 15 baseline comparisons (E0), 30 additional extraction-model comparisons (E1), and 10 LightRAG graph perturbations on MuSiQue (E2). To inspect the plan with Python 3.12, without contacting a model or writing results, run:
 
-### 1. System Requirements
+```bash
+./run_experiment_swo69.sh all --plan
+```
 
-- **JDK**: 21 or newer.
-- **Python**: 3.12.
-- **Hardware**: Tested on a machine with 32GB RAM and no GPU.
+For inference, use JDK 21, a Python environment with `networkx pyarrow numpy scipy matplotlib`, and an Ollama endpoint providing `qwen3.8:27b`, `gemma4:e4b`, `llama3.2:3b`, and `nomic-embed-text`. The launcher uses Gradle to run the checked-out Kotlin code. The answer model is fixed to `qwen3.8:27b` throughout.
 
-### 2. Environment Setup
+```bash
+./run_experiment_swo69.sh all --run-dir eval_results/swo69_1130
+```
 
-Set your LLM provider and API keys. OpenAI is recommended for the best results, especially for GraphRAG.
+To resume after an interruption, repeat the command with the same output directory and settings, including any `--limit`. A condition with a matching `completed.json` is reanalyzed from disk. A partially finished condition restarts from its first question. If the first run used the default timestamped directory, pass that directory explicitly when resuming.
+
+To recompute metrics from a completed phase without contacting a model, use its original directory and sample limit. For example:
+
+```bash
+./run_experiment_swo69.sh e2 --analysis-only --run-dir eval_results/swo69_1130
+```
+
+See the [SWO69 reproduction guide](SWO69/RESTART.md) for model settings, phase dependencies, and result locations.
+
+### SWO69 with the OpenAI API
+
+Use `run_experiment_swo69_openai.sh` for the same datasets, 55 conditions, perturbations, and metrics with OpenAI models. Answers and Faithfulness judgments use `gpt-6-luna` in every condition, including when `LLM_MODEL` is set in the shell. The extraction tiers default to `gpt-5.4`, `gpt-5.4-mini`, and `gpt-5.4-nano`. Embeddings default to `text-embedding-3-small`.
+
+```bash
+# Inspect the matrix offline
+./run_experiment_swo69_openai.sh all --plan
+
+# Run using OPENAI_API_KEY from the environment
+./run_experiment_swo69_openai.sh all --run-dir eval_results/swo69_openai_rerun
+```
+
+Repeat the second command to resume. Use a separate directory for each backend and model configuration. For offline reanalysis of completed phases, add `--analysis-only`. The [SWO69 reproduction guide](SWO69/RESTART.md) describes the model overrides and sampling settings.
+
+## General experiment prerequisites
+
+Use JDK 21 and Python 3.12. The four general-purpose shell runners below invoke `build/libs/causalrag-0.0.1-all.jar`. Build the JAR before the first run and rebuild it after Kotlin changes:
+
+```bash
+./gradlew shadowJar
+```
+
+The following example uses the OpenAI provider. Supply your own `OPENAI_API_KEY` in the environment. GraphRAG uses the OpenAI-compatible interface.
 
 ```bash
 export LLM_PROVIDER=openai
-export OPENAI_API_KEY=your_api_key_here
-export LLM_MODEL=gpt-5.4-mini  # or gpt-4o
+export LLM_MODEL=gpt-5.4-mini
 export EMBEDDING_MODEL=text-embedding-3-small
-```
-
-### 3. Build
-
-The system must be built before running experiments:
-
-```bash
-./gradlew build
 ```
 
 ## Data Acquisition
@@ -36,25 +61,28 @@ The system must be built before running experiments:
 **Note: Data preparation can be skipped as processed data is already stored in the `./data/` directory.**
 
 ### MuSiQue
+
 Run the download script to fetch the MuSiQue v1.0 dataset:
 
 ```bash
-./MuSiQue/download.sh
+(cd MuSiQue && bash download.sh)
 ```
 
 This will extract the dataset files into the `MuSiQue/data/` directory.
 
 ### Causal QA
+
 The Causal QA datasets are located in `eval/causal/*.csv`.
 
 ### Webis-CausalQA
+
 If you have the Webis-CausalQA dataset, place the CSV files in `Webis/Webis-CausalQA-22-v-2.0/input/original_splits/`.
 
 ---
 
 ## 1) Dataset Preparation
 
-We use preparation scripts to create balanced subsets (default size 300) and compute metadata (hop counts, lexical overlap) for evaluation.
+We use preparation scripts to create the 300-question subsets used in the examples below and compute metadata (hop counts, lexical overlap) for evaluation.
 
 ### MuSiQue Preparation
 
@@ -99,7 +127,7 @@ Expected output: `data/webis_experiment/webis_train_balanced_300.jsonl`
 
 ## 2) Running Experiments
 
-We provide four primary experiment runners. All runners execute multiple RAG conditions in parallel and aggregate results into CSV files. Note that `gpt-5.4-mini` is the default model used in the paper.
+The four general-purpose runners evaluate the requested conditions and aggregate per-question results into CSV files. The shell default for generation is `gpt-5.4-mini`. Samples within a condition can run concurrently.
 
 ### A. MuSiQue Multi-Condition RAG (Table 2)
 
@@ -108,7 +136,7 @@ Evaluates standard and causal RAG approaches on the MuSiQue dataset.
 ```bash
 ./run_experiment.sh \
   --data data/musique_experiment/musique_dev_balanced_300.jsonl \
-  --conditions all \
+  --conditions causalrag_fixed,hipporag_graph,causalhippo_fixed,causalhippo_ablation_no_rerank \
   --top-k 5
 
 # Unified adapters path
@@ -126,7 +154,7 @@ Evaluates approaches on the original Causal-Reasoning-QA dataset.
 ```bash
 ./run_experiment_causal.sh \
   --data data/causal_experiment/causal_qa_balanced_300.jsonl \
-  --conditions all \
+  --conditions causalrag_fixed,hipporag_graph,causalhippo_fixed,causalhippo_ablation_no_rerank \
   --top-k 5
 
 # Unified adapters path
@@ -144,7 +172,7 @@ Evaluates approaches on the Webis-CausalQA-22 dataset.
 ```bash
 ./run_experiment.sh \
   --data data/webis_experiment/webis_train_balanced_300.jsonl \
-  --conditions all \
+  --conditions causalrag_fixed,hipporag_graph,causalhippo_fixed,causalhippo_ablation_no_rerank \
   --top-k 5
 
 # Unified adapters path
@@ -177,7 +205,7 @@ To reproduce Graph-based RAG baselines (LightRAG, PathRAG) as shown in the table
   --use-unified-api
 ```
 
-## System Mappings in Paper
+## System mappings in the CausalHippo paper
 
 For the results presented in the submitted paper, the following mappings between the system names in tables and the experiment `Condition ID` are used:
 
@@ -190,25 +218,23 @@ For the results presented in the submitted paper, the following mappings between
 
 ---
 
-## 1) Dataset Preparation
-...
 ## Condition IDs Reference
 
 | Condition ID | Description | Runner(s) |
 | :--- | :--- | :--- |
-| `causalrag_fixed` | CausalRAG with fixed causal extraction. (**causalrag** in paper) | RAG |
-| `causalrag_adapt` | CausalRAG with adaptive causal extraction. | RAG |
+| `causalrag_fixed` | CausalRAG with fixed weights. (**causalrag** in paper) | RAG |
+| `causalrag_adapt` | CausalRAG with dynamic weighting, two-pass adaptation, and confidence switching. | RAG |
 | `hipporag_graph` | HippoRAG using Graph-based retrieval. (**hipporag** in paper) | RAG |
 | `hipporag_dpr` | HippoRAG using DPR-based retrieval. | RAG |
 | `causalhippo_fixed` | Hybrid CausalHippo (Fixed). (**CausalHippo-Fixed** in paper) | RAG |
 | `causalhippo_adaptive` | Hybrid CausalHippo (Adaptive). | RAG |
-| `causalhippo_ablation_no_two_pass` | CausalHippoRAG ablation (dynamic weighting + confidence switch, no Two-Pass Adaptation). | RAG |
-| `causalhippo_ablation_no_confidence_switch` | CausalHippoRAG ablation (dynamic weighting + Two-Pass Adaptation, no Confidence-Based Switch). | RAG |
-| `causalhippo_ablation_no_two_pass_no_confidence_switch` | CausalHippoRAG ablation (dynamic weighting only; no Two-Pass Adaptation, no Confidence-Based Switch). | RAG |
 | `causalhippo_ablation_no_rerank` | CausalHippoRAG without causal reranking. (**CausalHippo** in paper) | RAG |
 | `lightrag` | LightRAG implementation. | Graph |
 | `pathrag` | PathRAG implementation. | Graph |
 | `graphrag` | Microsoft GraphRAG implementation. | Graph |
+| `youturag` | YoutuRAG via `--use-unified-api`. | RAG, Graph |
+
+For the general RAG runners, `--conditions all` includes YoutuRAG and requires `--use-unified-api`. For the graph runners, `all` selects LightRAG, PathRAG, and GraphRAG. Request `youturag` explicitly with the unified API to include it.
 
 ---
 
@@ -220,7 +246,7 @@ Experiments output detailed results in `eval_results/<experiment_name>_<timestam
 
 - **Exact Match (EM)**: Normalized prediction matches any gold answer.
 - **F1 Score**: Token-level F1 between prediction and best gold answer.
-- **BertScore**: Semantic similarity using BERT embeddings (Precision, Recall, F1).
+- **BertScore**: Token similarity using multilingual MiniLM embeddings (precision, recall, F1). The scorer uses a GPU when available and otherwise uses the CPU. If every reference fails to score, the evaluator reports zeros and logs a warning on the first failure.
 
 ### Retrieval Metrics
 
@@ -231,7 +257,7 @@ Experiments output detailed results in `eval_results/<experiment_name>_<timestam
 
 ### RAGAS Metrics
 
-- **Faithfulness**: Measures if the answer is derived solely from the context.
+- **Faithfulness**: The general evaluators use a context-overlap heuristic. SWO69 uses an LLM to judge statements against the retrieved passages.
 - **Response Groundedness**: Measures how well the response is grounded in retrieved passages.
 
 ### Latency & Efficiency
@@ -242,7 +268,8 @@ Experiments output detailed results in `eval_results/<experiment_name>_<timestam
 
 ### Causal-Specific Metrics
 
-Available in `summary_label_aware_by_condition.csv` and `summary_by_condition_category.csv`:
+Available in `summary_label_aware_by_condition.csv` and `summary_by_condition_category.csv`.
+
 - **Unknown Precision/Recall/F1**: Performance on detecting unanswerable/negative causal relations.
 - **Label-Aware Means**: Metrics split by `label_true=true` and `label_true=false`.
 
@@ -252,19 +279,9 @@ Available in `summary_label_aware_by_condition.csv` and `summary_by_condition_ca
 
 We conduct a sensitivity analysis on the hyper-parameters $\alpha$ (`gatingPathCoef`: causal node weighting) and $\beta$ (`gatingCoverageCoef`: causal relationship strength weighting) to understand their impact on the `CausalHippo` performance.
 
-### Running Sensitivity Sweep
-
-To reproduce the sweep over the parameter space:
-
-```bash
-./scripts/sensitivity_sweep.sh
-```
-
-This script iterates through multiple combinations of $\alpha$ and $\beta$, saving aggregated results to `eval_results/sensitivity_analysis/`.
-
 ### Summary of Results (Sample)
 
-The following table summarizes the performance across different configurations (extracted from `logs/sensitivity_sweep_revised.log` on a 10-sample subset):
+The following table summarizes the performance across different configurations from a historical 10-sample sweep:
 
 | $\alpha$ | $\beta$ | F1 Score | Exact Match | Support Recall @5 | Avg Causal Gate |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -278,11 +295,10 @@ The following table summarizes the performance across different configurations (
 | 4.0 | 2.0 | 0.573 | 0.30 | 0.80 | 0.384 |
 | 4.0 | 4.0 | 0.580 | 0.40 | 0.80 | 0.332 |
 
-*Note: Results on the full dataset (300 samples) as reported in `SensitivityAnalysis.md` show that $\alpha=0.0, \beta=4.0$ is the optimal configuration for causal reasoning tasks.*
+## 5) Quantifying Stability and Robustness
 
-### 5) Quantifying Stability and Robustness
+To evaluate how consistently the system performs across diverse scenarios, we define the following metrics.
 
-To evaluate how consistently the system performs across diverse scenarios, we define several meta-metrics:
 - **Stability ($\sigma_{F1}$)**: Standard deviation of F1-scores across benchmarks (lower is better).
 - **Floor ($Min_{F1}$)**: The minimum performance bound across benchmarks (higher is better).
 - **Robustness ($CV_{F1}$)**: Coefficient of Variation of F1-scores across the 20 logical categories in *Causal-Reasoning-QA* (lower is better).
@@ -302,7 +318,7 @@ To evaluate how consistently the system performs across diverse scenarios, we de
 
 ---
 
-## Notes
+## General runner options
 
 - **Parallelism**: Use `--parallelism <n>` to control concurrent sample processing (default is 5 for RAG, 2 for Graph).
 - **Output**: Per-question JSONL records are saved in the `per_question/` subdirectory of the experiment output.

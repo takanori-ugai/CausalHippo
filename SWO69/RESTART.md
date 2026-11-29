@@ -45,3 +45,27 @@ JDK 21 と Python 3.12 を使用する。分析用 Python 環境には `networkx
 中断後は同じコマンドで再開する。各条件の `completed.json` には実効設定、モデル名、事例 ID が入る。質問別の結果、グラフ、評価 CSV がそろった条件は推論を省略する。単独の `e2` 実行は必要な LightRAG の E0 を先に用意する。コードを更新して比較するときは新しい出力先を指定する。
 
 各条件の `per_question/`、`kg_quality/`、`discovery_metrics/` に質問別の結果を保存する。全条件の実行後、`e0_aggregate/analysis/` に5手法の比較、`lightrag_e0_e1/analysis/` に抽出モデルを変えた相関・回帰分析、`e2/analysis/` に摂動条件の比較を出力する。
+
+## OpenAI API で同じ条件を比較する
+
+`run_experiment_swo69_openai.sh` は E0・E1・E2 のデータ、グラフ摂動、評価指標を共用する。推論には環境変数 `OPENAI_API_KEY` を使う。回答生成と Faithfulness の判定は全条件で `gpt-6-luna` に固定する。回答生成は reasoning effort を `none`、temperature を 0 に設定し、API に seed は送らない。グラフ摂動の乱数 seed は 42。
+
+| 用途 | 既定モデル | 変更用環境変数 |
+| --- | --- | --- |
+| KG 抽出・強（E0） | `gpt-5.4` | `SWO69_STRONG_MODEL` |
+| KG 抽出・中（E1） | `gpt-5.4-mini` | `SWO69_MID_MODEL` |
+| KG 抽出・弱（E1） | `gpt-5.4-nano` | `SWO69_WEAK_MODEL` |
+| 検索・エンティティ照合の埋め込み | `text-embedding-3-small` | `EMBEDDING_MODEL` |
+
+```bash
+# 条件確認（通信なし）
+./run_experiment_swo69_openai.sh all --plan
+
+# 本実験。中断後は同じコマンドで再開
+./run_experiment_swo69_openai.sh all --run-dir eval_results/swo69_openai_rerun
+
+# 保存した E2 の結果を再集計（通信なし）
+./run_experiment_swo69_openai.sh e2 --analysis-only --run-dir eval_results/swo69_openai_rerun
+```
+
+出力先を省略したときは `eval_results/swo69_openai_<日時>/` に保存する。OpenAI 版はモデルを置き換えた比較実験なので、原稿の条件で得た結果とは出力先を分ける。
