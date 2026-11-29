@@ -37,8 +37,38 @@ class PromptBuilderTest {
         assertContains(prompt, "Relevant causal relationships:")
         assertContains(prompt, "Climate change → Rising sea levels → Coastal flooding")
         assertContains(prompt, "Question: What causes coastal flooding?")
-        assertContains(prompt, "Final answer requirements:")
-        assertContains(prompt, "Final answer:")
+        assertContains(prompt, "Answer (explain the causal relationships that lead to your conclusion):")
+        assertTrue("No explanation" !in prompt)
+    }
+
+    @Test
+    fun basicIncludesTheQuerySpecificOverview() {
+        val llm = io.mockk.mockk<causalrag.generator.llm.LLMInterface>()
+        io.mockk.every { llm.generate(any(), any(), any(), any(), any(), any()) } returns "Higher seas increase flood risk."
+        val prompt = buildPrompt(query, passages, causalPaths, templateStyle = "basic", llmInterface = llm)
+        assertContains(prompt, "Causal overview: Higher seas increase flood risk.")
+        assertContains(prompt, "Question: $query")
+    }
+
+    @Test
+    fun musiqueKeepsItsShortAnswerInstructionInBothRenderers() {
+        val directory =
+            java.nio.file.Files
+                .createTempDirectory("causal-fallback")
+        try {
+            for (dir in listOf(null, directory.toString())) {
+                val prompt = buildPrompt(query, passages, causalPaths, templateStyle = "detailed_musique", templatesDir = dir)
+                assertContains(prompt, "Return only the shortest possible answer span.")
+                assertTrue(prompt.trimEnd().endsWith("Final answer:"))
+            }
+            java.nio.file.Files
+                .writeString(directory.resolve("causal_prompt.jte"), "@param String query\nGeneric")
+            java.nio.file.Files
+                .writeString(directory.resolve("causal_prompt_custom.txt"), "Specific {{ query }}")
+            assertEquals("Specific $query", buildPrompt(query, passages, templateStyle = "custom", templatesDir = directory.toString()))
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test

@@ -523,6 +523,21 @@ class TestPipeline {
         }
     }
 
+    @Test
+    fun experimentPromptMatchesTheRequestedJsonMode() {
+        mockkConstructor(LLMInterface::class)
+        try {
+            val prompts = mutableListOf<String>()
+            every { anyConstructed<LLMInterface>().generate(capture(prompts), any(), any(), any(), true, false) } returns "{}"
+            val rag = CausalRAG(configPath = configPath.toString(), templateStyle = "Experiments")
+            assertEquals("{}", rag.run("Which cause?"))
+            assertTrue(prompts.single().contains("Return a single JSON object only."))
+            assertTrue(prompts.single().trimEnd().endsWith("JSON response:"))
+        } finally {
+            unmockkConstructor(LLMInterface::class)
+        }
+    }
+
     private fun writeTestConfig(path: Path) {
         val json =
             JsonObject(

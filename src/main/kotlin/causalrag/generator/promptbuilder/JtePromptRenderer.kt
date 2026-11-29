@@ -66,6 +66,7 @@ class JtePromptRenderer(
         val name =
             when {
                 Files.exists(primary) -> templateName
+                templatesDir != null && Files.exists(dir.resolve("causal_prompt_$templateStyle.txt")) -> return null
                 Files.exists(fallback) -> fallbackName
                 else -> return null
             }

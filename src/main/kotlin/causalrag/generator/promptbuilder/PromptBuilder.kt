@@ -13,10 +13,11 @@ private val logger = KotlinLogging.logger {}
  */
 @Suppress("TooGenericExceptionCaught")
 class PromptBuilder(
-    private val templateStyle: String = "detailed",
+    templateStyle: String = "detailed",
     private val llmInterface: LLMInterface? = null,
     private val templatesDir: String? = null,
 ) {
+    private val templateStyle = if (templatesDir == null) templateStyle.lowercase() else templateStyle
     private val jteRenderer = JtePromptRenderer(templatesDir)
 
     /**
@@ -285,17 +286,20 @@ Write a concise explanation using simple natural language that maintains all the
                 .append(p.trim())
                 .append("\n")
         }
-        builder
-            .append("\nQuestion: ")
-            .append(query)
-            .append(
-                "\n\nFinal answer requirements:\n" +
-                    "- Return only the shortest possible answer span.\n" +
-                    "- Prefer a single entity/date/number/phrase copied from context.\n" +
-                    "- No explanation, no full sentence, no labels, no alternatives.\n" +
-                    "- If multiple forms exist, choose the minimal canonical form.\n\n" +
-                    "Final answer:",
-            )
+        builder.append("\nQuestion: ").append(query).append("\n\n")
+        when (templateStyle) {
+            "detailed_musique" -> {
+                builder.append("Return only the shortest possible answer span from the context.\n\nFinal answer:")
+            }
+
+            "experiments" -> {
+                builder.append("Return JSON with answer and explanation fields. Use unknown if unsupported.\n\nJSON response:")
+            }
+
+            else -> {
+                builder.append("Answer (explain the causal relationships that lead to your conclusion):")
+            }
+        }
         return builder.toString()
     }
 
