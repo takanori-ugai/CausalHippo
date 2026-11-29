@@ -8,6 +8,7 @@ import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import com.youtu.graphrag.shared.retriever.KTRetriever
+import com.youtu.graphrag.shared.retriever.nlp.AnonymousEntities
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -77,6 +78,8 @@ class QuestionAnsweringService(
         question: String,
         onQaUpdate: suspend (QaStageUpdate) -> Unit = {},
     ): QuestionResponse {
+        val originalQuestion = question.trim()
+        require(originalQuestion.isNotEmpty()) { "Question must not be blank" }
         val safeDatasetName = requireSafeDatasetName(datasetName)
         val graphPath = resolvePath("${config.output.graphsDir}/${safeDatasetName}_new.json")
         if (!graphPath.exists()) throw GraphArtifactNotFoundException("Graph not found. Please construct graph first.")
@@ -97,11 +100,11 @@ class QuestionAnsweringService(
 
         val decomposition =
             withContext(Dispatchers.IO) {
-                graphq.decompose(question, schemaPath.toString())
+                graphq.decompose(originalQuestion, schemaPath.toString())
             }
         val subQuestions =
             parseSubQuestions(decomposition["sub_questions"])
-                .ifEmpty { listOf(mapOf("sub-question" to question)) }
+                .ifEmpty { listOf(mapOf("sub-question" to originalQuestion)) }
         val involvedTypes = parseInvolvedTypes(decomposition["involved_types"])
         val parallelSubquestions = shouldProcessSubquestionsInParallel(subQuestions.size)
 
@@ -125,7 +128,7 @@ class QuestionAnsweringService(
         val subQuestionRetrievals =
             retrieveSubQuestionResults(
                 subQuestions = subQuestions,
-                originalQuestion = question,
+                originalQuestion = originalQuestion,
                 involvedTypes = involvedTypes,
                 ktRetriever = ktRetriever,
                 parallelSubquestions = parallelSubquestions,
@@ -173,12 +176,12 @@ class QuestionAnsweringService(
         }
 
         val topLimit = config.retrieval.topKFilter.coerceAtLeast(1)
-        val initialTripleEntries = selectTopTriplesForQuestion(mergedSubQuestionTriples.distinctBy { it.raw }, question, topLimit)
+        val initialTripleEntries = selectTopTriplesForQuestion(mergedSubQuestionTriples.distinctBy { it.raw }, originalQuestion, topLimit)
         initialTripleEntries.forEach { entry ->
             tripleEntriesByRaw.putIfAbsent(entry.raw, entry.formatted)
         }
 
-        val initialChunkIds = selectTopChunkIdsForQuestion(chunkById, question, topLimit)
+        val initialChunkIds = selectTopChunkIdsForQuestion(chunkById, originalQuestion, topLimit)
         val trimmedChunkById = linkedMapOf<String, String>()
         initialChunkIds.forEach { chunkId ->
             val content = chunkById[chunkId]
@@ -194,7 +197,7 @@ class QuestionAnsweringService(
         val initialPrompt =
             buildBoundedPrompt(initialTriplesFormatted, initialChunks, config.retrieval.maxPromptTokens) { triples, chunks ->
                 val context = ktRetriever.buildKnowledgeContext(triples, chunks, tripleLimit = triples.size, chunkLimit = chunks.size)
-                ktRetriever.generatePrompt(question, context)
+                ktRetriever.generatePrompt(originalQuestion, context)
             }
         val initialAnswer = generateAnswer(initialPrompt?.text).orEmpty()
         var finalAnswer = initialAnswer
@@ -203,7 +206,7 @@ class QuestionAnsweringService(
         reasoningSteps.add(
             ReasoningStep(
                 type = "initial_answer",
-                question = question,
+                question = originalQuestion,
                 triples = initialPrompt?.triples.orEmpty().take(10),
                 triplesCount = initialPrompt?.triples.orEmpty().size,
                 chunkContents = initialPrompt?.chunks.orEmpty().take(3),
@@ -221,7 +224,8 @@ class QuestionAnsweringService(
             )
 
             val thoughts = mutableListOf("Initial analysis (noagent mode): $initialAnswer")
-            var currentQuery = question
+            val seenQueries = mutableSetOf(normalizeQuery(originalQuestion))
+            var currentQuery = originalQuestion
             val maxSteps =
                 config.retrieval.agent.maxSteps
                     .coerceAtLeast(1)
@@ -243,7 +247,7 @@ class QuestionAnsweringService(
                             ) { triples, chunks ->
                                 ktRetriever.generateIrcotPrompt(
                                     currentQuery = currentQuery,
-                                    originalQuestion = question,
+                                    originalQuestion = originalQuestion,
                                     context =
                                         ktRetriever.buildKnowledgeContext(
                                             triples,
@@ -302,7 +306,7 @@ class QuestionAnsweringService(
                 }
 
                 val newQuery = extractNewQuery(thought)
-                if (newQuery.isNullOrBlank() || isRepeatedQuery(newQuery, currentQuery)) {
+                if (newQuery.isNullOrBlank() || !seenQueries.add(normalizeQuery(newQuery))) {
                     break
                 }
 
@@ -325,7 +329,7 @@ class QuestionAnsweringService(
                 chunkById.values.toList(),
                 config.retrieval.maxPromptTokens,
             ) { triples, chunks ->
-                ktRetriever.generatePrompt(question, buildFinalKnowledgeContext(triples, chunks))
+                ktRetriever.generatePrompt(originalQuestion, buildFinalKnowledgeContext(triples, chunks))
             }
         val generated = generateAnswer(finalPrompt?.text)
         val responseAnswer = generated ?: finalAnswer
@@ -419,31 +423,27 @@ class QuestionAnsweringService(
         val tail =
             thought
                 .substring(index + marker.length)
-                .replace("`", "")
 
         val normalized =
             tail
                 .lineSequence()
                 .map { line -> line.trim() }
                 .firstOrNull { line -> line.isNotBlank() }
-                ?.trim('"', '\'')
+                ?.removeSurrounding("\"")
+                ?.removeSurrounding("'")
+                ?.removeSurrounding("`")
                 .orEmpty()
                 .trim()
 
         return normalized.ifBlank { null }
     }
 
-    private fun isRepeatedQuery(
-        candidate: String,
-        currentQuery: String,
-    ): Boolean = normalizeQuery(candidate) == normalizeQuery(currentQuery)
-
     private fun normalizeQuery(query: String): String =
         query
             .lowercase()
             .replace(Regex("\\s+"), " ")
             .trim()
-            .trimEnd('.', '?', '!', ';', ':')
+            .trimEnd('.', '?', '!', ';', ':', '。', '？', '！')
 
     private fun shouldProcessSubquestionsInParallel(subQuestionCount: Int): Boolean =
         subQuestionCount > 1 && config.retrieval.agent.enableParallelSubquestions
@@ -563,16 +563,11 @@ class QuestionAnsweringService(
             return entries
         }
 
-        val keywords =
-            question
-                .lowercase()
-                .split(Regex("\\s+"))
-                .filter { it.isNotBlank() }
-                .toSet()
+        val keywords = AnonymousEntities.tokens(question).toSet()
         val scored =
             entries.mapIndexed { index, entry ->
                 val tripleLower = entry.formatted.lowercase()
-                val score = keywords.count { keyword -> keyword in tripleLower }
+                val score = AnonymousEntities.matchCount(tripleLower, keywords)
                 Triple(entry, score, index)
             }
 
@@ -595,16 +590,11 @@ class QuestionAnsweringService(
             return orderedIds
         }
 
-        val keywords =
-            question
-                .lowercase()
-                .split(Regex("\\s+"))
-                .filter { it.isNotBlank() }
-                .toSet()
+        val keywords = AnonymousEntities.tokens(question).toSet()
         val scored =
             orderedIds.mapIndexed { index, chunkId ->
                 val chunkLower = chunksById[chunkId].orEmpty().lowercase()
-                val score = keywords.count { keyword -> keyword in chunkLower }
+                val score = AnonymousEntities.matchCount(chunkLower, keywords)
                 Triple(chunkId, score, index)
             }
 
@@ -807,7 +797,7 @@ class QuestionAnsweringService(
             return datasetSchema
         }
 
-        return resolvePath("schemas/demo.json")
+        return config.configuredSchema(datasetName, rootDir) ?: resolvePath("schemas/demo.json")
     }
 
     private fun resolvePath(path: String): Path {

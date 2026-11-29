@@ -3,8 +3,10 @@ package com.youtu.graphrag.shared.retriever
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.graph.DatasetArtifacts
 import com.youtu.graphrag.shared.graph.GraphRelationship
+import com.youtu.graphrag.shared.retriever.nlp.AnonymousEntities
 import com.youtu.graphrag.shared.retriever.nlp.QueryNlp
 import com.youtu.graphrag.shared.retriever.nlp.QueryNlpFactory
+import com.youtu.graphrag.shared.retriever.nlp.analyzeQuestion
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -248,7 +250,7 @@ class KTRetriever private constructor(
             config.retrieval.faiss.searchK
                 .coerceAtLeast(normalizedTopK)
         val vectorEnabled = config.retrieval.enableReranking
-        val nlpAnalysis = queryNlp.analyze(question)
+        val nlpAnalysis = queryNlp.analyzeQuestion(question)
         val enhancedQuestion =
             if (config.retrieval.enableQueryEnhancement) {
                 nlpAnalysis.enhancedQuestion(question)
@@ -422,11 +424,11 @@ class KTRetriever private constructor(
         return retrievalResults to retrievalTime
     }
 
-    fun enhanceQuery(question: String): String = queryNlp.analyze(question).enhancedQuestion(question)
+    fun enhanceQuery(question: String): String = queryNlp.analyzeQuestion(question).enhancedQuestion(question)
 
-    fun extractQueryEntities(question: String): List<String> = queryNlp.analyze(question).entities
+    fun extractQueryEntities(question: String): List<String> = queryNlp.analyzeQuestion(question).entities
 
-    fun extractQueryKeywords(question: String): List<String> = queryNlp.analyze(question).normalizedKeywordSet().toList()
+    fun extractQueryKeywords(question: String): List<String> = queryNlp.analyzeQuestion(question).normalizedKeywordSet().toList()
 
     fun buildKnowledgeContext(
         triples: List<String>,
@@ -448,26 +450,8 @@ class KTRetriever private constructor(
         question: String,
         context: String,
     ): String {
-        retrievalPromptCandidates().forEach { promptType ->
-            val template = config.prompts["retrieval"]?.get(promptType) ?: return@forEach
-            val rendered =
-                runCatching {
-                    config.getPromptFormatted(
-                        category = "retrieval",
-                        promptType = promptType,
-                        variables =
-                            mapOf(
-                                "question" to question,
-                                "context" to context,
-                            ),
-                    )
-                }.getOrElse {
-                    template
-                        .replace("{question}", question)
-                        .replace("{context}", context)
-                }
-            return rendered
-        }
+        val type = retrievalPromptCandidates().firstOrNull { config.prompts["retrieval"]?.containsKey(it) == true }
+        if (type != null) return config.getPromptFormatted("retrieval", type, mapOf("question" to question, "context" to context))
 
         return """
             Question: $question
@@ -516,26 +500,8 @@ class KTRetriever private constructor(
                 "step" to step,
             )
 
-        promptCandidates.forEach { promptType ->
-            val template = config.prompts["retrieval"]?.get(promptType) ?: return@forEach
-            val rendered =
-                runCatching {
-                    config.getPromptFormatted(
-                        category = "retrieval",
-                        promptType = promptType,
-                        variables = variables,
-                    )
-                }.getOrElse {
-                    template
-                        .replace("{current_query}", currentQuery)
-                        .replace("{current_iteration_query}", currentQuery)
-                        .replace("{original_question}", originalQuestion)
-                        .replace("{context}", context)
-                        .replace("{previous_thoughts}", previousThoughts)
-                        .replace("{step}", step.toString())
-                }
-            return rendered
-        }
+        val type = promptCandidates.firstOrNull { config.prompts["retrieval"]?.containsKey(it) == true }
+        if (type != null) return config.getPromptFormatted("retrieval", type, variables)
 
         return inlineFallbackIrcotPrompt(
             currentQuery = currentQuery,
@@ -906,14 +872,7 @@ class KTRetriever private constructor(
     private fun keywordMatchCount(
         text: String,
         questionKeywords: Set<String>,
-    ): Int {
-        if (questionKeywords.isEmpty()) {
-            return 0
-        }
-
-        val normalizedText = text.lowercase()
-        return questionKeywords.count { keyword -> keyword in normalizedText }
-    }
+    ): Int = AnonymousEntities.matchCount(text, questionKeywords)
 
     private fun normalizeFilters(rawValues: List<String>?): Set<String> =
         rawValues
@@ -941,7 +900,7 @@ class KTRetriever private constructor(
         val scored =
             items.mapIndexed { index, item ->
                 val text = textSelector(item).lowercase()
-                val score = if (questionKeywords.isEmpty()) 0 else questionKeywords.count { keyword -> keyword in text }
+                val score = keywordMatchCount(text, questionKeywords)
                 Triple(item, score, index)
             }
 

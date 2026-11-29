@@ -353,6 +353,11 @@ fun Application.youtuGraphRagModule() {
                 return@post
             }
 
+            if (request.question.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Question must not be blank"))
+                return@post
+            }
+
             sendProgressUpdate(
                 wsManager = wsManager,
                 clientId = clientId,

@@ -1341,6 +1341,45 @@ class KTRetrieverTest {
         assertTrue("first_step" in paths && "second_step" in paths && "dead_end" !in paths)
     }
 
+    @Test
+    fun `anonymous identifiers remain distinct in CJK questions and query templates`() {
+        val root = Files.createTempDirectory("youtu-anonymous-query")
+        val config = createTestConfig(root)
+        val graph = root.resolve("graph.json")
+        writeGraph(
+            graph,
+            listOf(
+                relationship("PERSON#10", "entity", "visits", "Other", "entity", "wrong"),
+                relationship("PERSON#1", "entity", "visits", "Tokyo", "entity", "right"),
+            ),
+        )
+        config.overrideConfig(mapOf("retrieval" to mapOf("strategy" to mapOf("enabled" to listOf("lexical_triple")))))
+        val retriever = createRetriever("sample", config, graph.toString(), root, topK = 1)
+        val question = "人物PERSON#1は？"
+        assertTrue("PERSON#1" in retriever.extractQueryEntities(question))
+        assertTrue("person#1" in retriever.extractQueryKeywords(question))
+        assertTrue("Tokyo" in (retriever.processRetrievalResults(question).first["triples"] as List<*>).single().toString())
+        val embedder = HashTextEmbedder()
+        assertTrue(!embedder.embed("PERSON#1").contentEquals(embedder.embed("PERSON#10")))
+        config.overrideConfig(
+            mapOf(
+                "prompts" to
+                    mapOf(
+                        "retrieval" to
+                            mapOf(
+                                "general" to "{question} | {context}",
+                                "ircot_backend" to "{original_question} | {current_query} | {context}",
+                            ),
+                    ),
+            ),
+        )
+        assertEquals("{context} | {question}", retriever.generatePrompt("{context}", "{question}"))
+        assertEquals(
+            "{current_query} | {context} | evidence",
+            retriever.generateIrcotPrompt("{context}", "evidence", "", 2, "{current_query}"),
+        )
+    }
+
     private fun createRetriever(
         datasetName: String,
         config: ConfigManager,

@@ -171,6 +171,7 @@ class YoutuRagUnifiedAdapter(
             )
         }
 
+        require(query.isNotBlank()) { "Question must not be blank" }
         val effectiveMode = modeFor(param.mode)
         val selectedDataset = effectiveDatasetName(param)
         ensureLocalStateHydratedFromSpi(selectedDataset)

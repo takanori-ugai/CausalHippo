@@ -546,15 +546,7 @@ class KTBuilder(
     ): String {
         val promptType = constructionPromptCandidates().firstOrNull { config.prompts["construction"]?.containsKey(it) == true }
         if (promptType != null) {
-            return constructionSlot.replace(config.getPrompt("construction", promptType)) { slot ->
-                when (slot.value) {
-                    "{{" -> "{"
-                    "}}" -> "}"
-                    "{schema}" -> schemaJson
-                    "{chunk}" -> chunkText
-                    else -> error("Unknown field ${slot.value} in construction.$promptType")
-                }
-            }
+            return config.getPromptFormatted("construction", promptType, mapOf("schema" to schemaJson, "chunk" to chunkText))
         }
         return inlineFallbackPrompt(schemaJson = schemaJson, chunkText = chunkText)
     }
@@ -960,7 +952,6 @@ class KTBuilder(
     }
 
     companion object {
-        private val constructionSlot = Regex("""\{\{|}}|\{[a-zA-Z0-9_]+}""")
         private val schemaWriteLock = Any()
         private val TOKENIZER_REGISTRY = Encodings.newLazyEncodingRegistry()
     }

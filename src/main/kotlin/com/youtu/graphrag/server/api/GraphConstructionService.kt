@@ -166,6 +166,8 @@ class GraphConstructionService(
             val datasetSchema = schemasDir.resolve("$datasetName.json")
             if (datasetSchema.exists()) return@synchronized datasetSchema
 
+            val configured = config.configuredSchema(datasetName, rootDir)
+            if (configured != null && configured.normalize() != schemasDir.resolve("demo.json").normalize()) return@synchronized configured
             val seed = ensureDemoSchemaExists()
             if (datasetName == "demo" || config.construction.mode != "agent") return@synchronized seed
             Files.copy(seed, datasetSchema)

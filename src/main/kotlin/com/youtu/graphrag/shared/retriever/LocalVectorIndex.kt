@@ -1,5 +1,6 @@
 package com.youtu.graphrag.shared.retriever
 
+import com.youtu.graphrag.shared.retriever.nlp.AnonymousEntities
 import kotlin.math.sqrt
 
 data class VectorSearchHit<T>(
@@ -31,12 +32,11 @@ class HashTextEmbedder(
     override val dimensions: Int = 384,
     private val modelName: String = "all-MiniLM-L6-v2",
 ) : TextEmbedder {
-    override val modelTag: String = "hash:$modelName"
-    private val tokenRegex = Regex("[\\p{L}\\p{N}_]{2,}")
+    override val modelTag: String = "hash:entity-id-v2:$modelName"
 
     override fun embed(text: String): FloatArray {
         val vector = FloatArray(dimensions)
-        val tokens = tokenRegex.findAll(text.lowercase()).map { match -> match.value }.toList()
+        val tokens = AnonymousEntities.tokens(text).toList()
         if (tokens.isEmpty()) {
             return vector
         }
