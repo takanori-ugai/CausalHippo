@@ -20,6 +20,7 @@ class CausalPathRetriever(
     private val builder: CausalGraphBuilder,
     private val similarNodeThreshold: Double = 0.8,
     private val restrictToExpandedSubgraph: Boolean = false,
+    private val discoveryHops: Int = 2,
 ) {
     private val graph: DirectedGraph
         get() = builder.getGraph()
@@ -84,7 +85,7 @@ class CausalPathRetriever(
     fun retrievePathNodes(
         query: String,
         topK: Int = 5,
-        maxHops: Int = 2,
+        maxHops: Int = discoveryHops,
         includeSimilar: Boolean = true,
     ): List<String> = neighborhood(query, topK, maxHops, includeSimilar).nodes
 
@@ -103,15 +104,18 @@ class CausalPathRetriever(
         val embeddings = builder.nodeEmbeddings
         val seeds = retrieveNodes(query, topK, 0.5, embeddings).map { it.first }
         val snapshot = graph
+        if (restrictToExpandedSubgraph && maxHops == 0) return Neighborhood(snapshot, emptySet(), emptyList())
         val nodes = expandPathNodes(snapshot, seeds, maxHops, if (includeSimilar) embeddings else emptyMap(), similarNodeThreshold)
         if (!restrictToExpandedSubgraph) return Neighborhood(snapshot, seeds.toSet(), nodes)
-        val members = nodes.toSet()
+        val seedSet = seeds.toSet()
+        val subgraph = snapshot.subgraph(nodes.toSet())
         val connected =
-            nodes.filter { node ->
-                snapshot.successors(node).any { it != node && it in members } ||
-                    snapshot.predecessors(node).any { it != node && it in members }
-            }
-        return Neighborhood(snapshot, seeds.toSet(), connected)
+            subgraph
+                .weaklyConnectedComponents()
+                .filter { it.size > 1 && it.any(seedSet::contains) }
+                .flatten()
+                .toSet()
+        return Neighborhood(subgraph, seedSet, nodes.filter(connected::contains))
     }
 
     internal fun retrievePathNodeLabels(query: String): List<String> = retrievePathNodes(query).map { nodeText[it] ?: it }
@@ -129,13 +133,13 @@ class CausalPathRetriever(
         query: String,
         maxPaths: Int = 5,
         minPathLength: Int = 2,
-        maxPathLength: Int = 4,
+        maxPathLength: Int = if (restrictToExpandedSubgraph) discoveryHops else 4,
     ): List<List<String>> {
         if (maxPaths <= 0) return emptyList()
-        val region = neighborhood(query, topK = 5, maxHops = if (restrictToExpandedSubgraph) 2 else 1, includeSimilar = true)
-        val searchGraph = if (restrictToExpandedSubgraph) region.graph.subgraph(region.nodes.toSet()) else region.graph
-        return searchGraph
-            .shortestRelevantPaths(region.nodes, maxPaths, minPathLength, maxPathLength, region.seeds.takeIf { restrictToExpandedSubgraph })
+        val region = neighborhood(query, topK = 5, maxHops = if (restrictToExpandedSubgraph) discoveryHops else 1, includeSimilar = true)
+        val pathLimit = if (restrictToExpandedSubgraph) minOf(discoveryHops, maxPathLength) else maxPathLength
+        return region.graph
+            .shortestRelevantPaths(region.nodes, maxPaths, minPathLength, pathLimit, region.seeds.takeIf { restrictToExpandedSubgraph })
             .map { path -> path.map { nodeText[it] ?: it } }
     }
 

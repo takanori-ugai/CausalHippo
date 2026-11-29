@@ -118,7 +118,11 @@ class CausalHippoPipeline(
         val bm25 = Bm25Retriever()
         val passages = hippo.indexedPassages()
         if (passages.isNotEmpty()) bm25.indexDocuments(passages)
-        val paths = CausalPathRetriever(graph, restrictToExpandedSubgraph = true)
+        val hops = config?.causalDiscoveryHops ?: 2
+        val threshold = config?.causalSimilarityThreshold ?: 0.8
+        require(hops >= 0) { "causalDiscoveryHops must be nonnegative" }
+        require(threshold in -1.0..1.0) { "causalSimilarityThreshold must be a cosine similarity in [-1, 1]" }
+        val paths = CausalPathRetriever(graph, similarNodeThreshold = threshold, restrictToExpandedSubgraph = true, discoveryHops = hops)
         val hybrid =
             HybridRetriever(
                 semanticRetriever = HippoRagSemanticRetrieverAdapter(hippo, mode = effectiveHippoSemanticMode),

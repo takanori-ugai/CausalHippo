@@ -88,6 +88,58 @@ class HybridIntegrityTest {
     }
 
     @Test
+    fun centroidExpansionKeepsConnectedParaphrasesWithoutInflatingCoverageOrPathDepth() {
+        val graph = DirectedGraph()
+        graph.addEdge("quiet hours", "less noise", 1.0)
+        graph.addEdge("less noise", "fewer complaints", 1.0)
+        graph.addEdge("quiet hours", "fewer complaints", 1.0)
+        graph.addEdge("fewer complaints", "rest", 1.0)
+        graph.addEdge("paraphrase", "less noise", 1.0)
+        graph.addEdge("boundary", "less noise", 1.0)
+        graph.addEdge("unrelated pair A", "unrelated pair B", 1.0)
+        val labels = listOf("quiet hours", "paraphrase", "boundary", "unrelated pair A", "unrelated pair B")
+        val embeddings =
+            labels.associateWith {
+                when (it) {
+                    "quiet hours" -> doubleArrayOf(0.0, 1.0)
+                    "boundary" -> doubleArrayOf(-0.6, 0.8)
+                    else -> doubleArrayOf(-0.28, 0.96)
+                }
+            }
+        val builder = mockk<CausalGraphBuilder>()
+        every { builder.getGraph() } returns graph
+        every { builder.nodeText } returns emptyMap()
+        every { builder.nodeEmbeddings } returns embeddings
+        every { builder.getEncoder() } returns mockk { every { encode("query") } returns doubleArrayOf(1.0, 1.0) }
+        val retriever = CausalPathRetriever(builder, restrictToExpandedSubgraph = true)
+        assertEquals(
+            setOf("quiet hours", "less noise", "fewer complaints", "rest", "paraphrase"),
+            retriever.retrievePathNodes("query").toSet(),
+        )
+        val paths = retriever.retrievePaths("query", maxPaths = 20, maxPathLength = 4)
+        assertTrue(listOf("quiet hours", "fewer complaints", "rest") in paths)
+        assertTrue(paths.all { it.size <= 3 && it.first() == "quiet hours" })
+    }
+
+    @Test
+    fun configuredHopLimitControlsUpstreamDiscoveryFromAnEffectSeed() =
+        fixture { config, hippo, _ ->
+            every { anyConstructed<LLMInterface>().generate(any(), any(), any(), any(), any(), any()) } returns
+                """[{"cause":"storm","effect":"flooding"},{"cause":"flooding","effect":"erosion"},{"cause":"erosion","effect":"damage"}]"""
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            pipeline.index(listOf("Storms ultimately causes damage."))
+            val path = listOf("storm", "flooding", "erosion", "damage")
+            val configFile = Path.of(config)
+            val original = Files.readString(configFile)
+            for (hops in 0..3) {
+                Files.writeString(configFile, original.trimEnd().removeSuffix("}") + ""","causalDiscoveryHops":$hops}""")
+                val reopened = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+                val paths = reopened.retrieveCausalPaths("damage", maxPaths = 10)
+                assertEquals((1..hops).map { path.takeLast(it + 1) }, paths)
+            }
+        }
+
+    @Test
     fun causalIndexUsesOnlyDirectedOpenIeEvidenceAndRetainsPredicatesOnRestart() =
         fixture { config, hippo, _ ->
             val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)

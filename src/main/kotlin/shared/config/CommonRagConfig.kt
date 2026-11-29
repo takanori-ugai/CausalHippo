@@ -97,6 +97,8 @@ data class CommonRagConfig(
             "context_token_budget",
             "prompt_context_token_budget",
         )
+        merged.setFromFirst("causalDiscoveryHops", shared, "causalDiscoveryHops")
+        merged.setFromFirst("causalSimilarityThreshold", shared, "causalSimilarityThreshold")
         merged.putAll(causalrag)
         // Re-apply canonical keys from module section so module aliases override shared values.
         merged.setFromFirst("modelName", causalrag, "modelName", "llmModel", "llmName")
@@ -356,6 +358,8 @@ data class CaualRagConfig(
     val ingestChunkTokenSize: Int? = null,
     val ingestChunkOverlapTokenSize: Int? = null,
     val promptContextTokenBudget: Int? = null,
+    val causalDiscoveryHops: Int = 2,
+    val causalSimilarityThreshold: Double = 0.8,
 )
 
 /**
