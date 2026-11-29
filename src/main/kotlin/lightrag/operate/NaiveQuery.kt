@@ -348,17 +348,23 @@ fun removeThinkTags(text: String): String {
  * @param params The parameters for the query.
  * @return The query result.
  */
-suspend fun naiveQuery(params: NaiveQueryParams): QueryResult? {
+suspend fun naiveQuery(
+    params: NaiveQueryParams,
+    candidates: List<Map<String, Any?>>? = null,
+): QueryResult? {
     if (params.query.isBlank()) return QueryResult(content = Prompts.FAIL_RESPONSE)
 
-    val model = resolveNaiveModel(params) ?: return QueryResult(content = "Error: No LLM model configured.")
-    val chunks = getVectorContext(params.query, params.chunksVdb, params.queryParam)
+    val chunks = candidates ?: getVectorContext(params.query, params.chunksVdb, params.queryParam)
     if (chunks.isEmpty()) return null
 
     val promptContext = buildNaivePromptContext(params, chunks) ?: return QueryResult(content = Prompts.FAIL_RESPONSE)
     if (params.queryParam.onlyNeedContext) return QueryResult(content = promptContext.contextContent, rawData = promptContext.rawData)
     if (params.queryParam.onlyNeedPrompt) return QueryResult(content = promptContext.promptContent, rawData = promptContext.rawData)
 
+    if (promptContext.contextContent.isEmpty()) return QueryResult(content = Prompts.FAIL_RESPONSE, rawData = promptContext.rawData)
+
+    val model =
+        resolveNaiveModel(params) ?: return QueryResult(content = "Error: No LLM model configured.", rawData = promptContext.rawData)
     val cached =
         if (params.queryParam.stream) {
             null

@@ -452,19 +452,32 @@ class QueryProcessor(
             val emptyRows = emptyList<Map<String, Any>>()
             return ContextResult("", retainedData(emptyRows, emptyRows, emptyRows))
         }
-        val entities =
+
+        fun fitEntities(relations: String) =
             fittingPrefix(searchResult.finalEntities) { rows ->
                 val text = buildEntitiesStr(rows)
                 countTokensWithJTokKit(text, model) <= queryParam.maxEntityTokens &&
-                    countTokensWithJTokKit(render(entities = text), model) <= available
+                    countTokensWithJTokKit(render(text, relations), model) <= available
             }
-        val entitiesStr = buildEntitiesStr(entities)
-        val relations =
+
+        fun fitRelations(entities: String) =
             fittingPrefix(searchResult.finalRelations) { rows ->
                 val text = buildRelationsStr(rows)
                 countTokensWithJTokKit(text, model) <= queryParam.maxRelationTokens &&
-                    countTokensWithJTokKit(render(entitiesStr, text), model) <= available
+                    countTokensWithJTokKit(render(entities, text), model) <= available
             }
+
+        // Reserve space for directly retrieved relationships before their expanded endpoints in global search.
+        val relationFirst = queryParam.hlKeywords.isNotEmpty() && (queryParam.mode == "global" || queryParam.llKeywords.isEmpty())
+        val (entities, relations) =
+            if (relationFirst) {
+                val seeds = fitRelations("")
+                fitEntities(buildRelationsStr(seeds)) to seeds
+            } else {
+                val seeds = fitEntities("")
+                seeds to fitRelations(buildEntitiesStr(seeds))
+            }
+        val entitiesStr = buildEntitiesStr(entities)
         val relationsStr = buildRelationsStr(relations)
 
         val selector = RelatedChunkSelector(query, chunksVdb, globalConfig)
@@ -577,7 +590,8 @@ class QueryProcessor(
             val vectorSearch =
                 async {
                     if (queryParam.mode == "mix" && chunksVdb != null) {
-                        vectorChunks = chunksVdb.query(query, queryParam.chunkTopK)
+                        val depth = if (queryParam.chunkTopK == 0) queryParam.topK else queryParam.chunkTopK
+                        vectorChunks = chunksVdb.query(query, depth.coerceAtLeast(0))
                     }
                 }
 

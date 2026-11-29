@@ -8,7 +8,7 @@ import lightrag.core.QueryResult
 import lightrag.core.types.BaseKVStorage
 import lightrag.operate.NaiveQueryParams
 import lightrag.operate.QueryProcessor
-import lightrag.operate.naiveQuery // Added missing import
+import lightrag.operate.naiveQuery
 
 private val logger = KotlinLogging.logger {}
 
@@ -38,11 +38,35 @@ class QueryService(
             globalConfig = globalConfig,
         )
 
-    internal suspend fun queryPublishedGraph(
+    internal suspend fun queryPublishedIndex(
         stores: StorageManager,
         query: String,
         param: QueryParam,
-    ): QueryResult? = processorFor(stores).kgQuery(query, param, chunksVdb = stores.chunksVdb)
+    ): QueryResult? {
+        if (param.mode == "naive") return queryChunks(query, param, stores)
+        return processorFor(stores).kgQuery(query, param, chunksVdb = stores.chunksVdb)
+    }
+
+    internal suspend fun queryChunks(
+        query: String,
+        param: QueryParam,
+        stores: StorageManager = storageManager,
+        candidates: List<Map<String, Any?>>? = null,
+    ): QueryResult? =
+        naiveQuery(
+            NaiveQueryParams(
+                query = query,
+                chunksVdb = stores.chunksVdb,
+                queryParam = param,
+                globalConfig = globalConfig,
+                chatModel = chatModel,
+                streamingChatModel = streamingChatModel,
+                hashingKv = hashingKv,
+                tokenizer = tokenizer,
+                decoder = decoder,
+            ),
+            candidates,
+        )
 
     /**
      * Queries the LightRAG system.
@@ -64,24 +88,21 @@ class QueryService(
             }
 
             "naive" -> {
-                naiveQuery(
-                    NaiveQueryParams(
-                        query = query,
-                        chunksVdb = storageManager.chunksVdb,
-                        queryParam = param,
-                        globalConfig = globalConfig,
-                        chatModel = chatModel,
-                        streamingChatModel = streamingChatModel,
-                        hashingKv = hashingKv,
-                        tokenizer = tokenizer,
-                        decoder = decoder,
-                    ),
-                )
+                queryChunks(query, param)
             }
 
             "bypass" -> {
-                val response = chatModel.chat(query)
-                QueryResult(content = response)
+                val content =
+                    when {
+                        param.onlyNeedContext -> ""
+                        param.onlyNeedPrompt -> query
+                        else -> chatModel.chat(query)
+                    }
+                QueryResult(
+                    content = content,
+                    rawData =
+                        mapOf("data" to mapOf("context" to emptyList<String>(), "references" to emptyList<String>())),
+                )
             }
 
             else -> {

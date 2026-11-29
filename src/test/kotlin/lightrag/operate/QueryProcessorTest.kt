@@ -30,6 +30,63 @@ class QueryProcessorTest {
     private val processor = QueryProcessor(graph, entities, relations, textChunks, chat, null, emptyMap())
 
     @Test
+    fun `a constrained global context keeps its retrieved relationship ahead of expanded endpoints`() =
+        runBlocking {
+            coEvery { relations.query("theme", any()) } returns listOf(mapOf("src_id" to "A", "tgt_id" to "B"))
+            coEvery { graph.getEdgesBatch(any()) } returns mapOf(("A" to "B") to mapOf("description" to "important link ".repeat(30)))
+            coEvery { graph.getNodesBatch(any()) } returns mapOf("A" to mapOf("description" to "expanded endpoint ".repeat(90)))
+            val param = QueryParam(mode = "global", onlyNeedContext = true, hlKeywords = listOf("theme"))
+            val endpointsOnly = assertNotNull(processor.kgQuery("q", param.copy(maxRelationTokens = 0), "{context_data}")?.content)
+            val budget = 201 + shared.chunking.countTokensWithJTokKit(endpointsOnly)
+            val constrained = assertNotNull(processor.kgQuery("q", param.copy(maxTotalTokens = budget), "{context_data}")?.content)
+            assertTrue("important link" in constrained)
+            assertTrue("expanded endpoint" !in constrained)
+        }
+
+    @Test
+    fun `each graph mode renders only its retained sources and previews the same prompt evidence`() =
+        runBlocking {
+            coEvery { entities.query("name", any()) } returns listOf(mapOf("entity_name" to "A"))
+            coEvery { relations.query("theme", any()) } returns listOf(mapOf("src_id" to "B", "tgt_id" to "C"))
+            val nodes = mapOf("A" to mapOf("source_id" to "local"), "B" to mapOf("description" to "endpoint"), "C" to emptyMap())
+            coEvery { graph.getNodesBatch(any()) } answers { nodes.filterKeys { it in firstArg<List<String>>() } }
+            coEvery { graph.getEdgesBatch(any()) } returns
+                mapOf(("B" to "C") to mapOf("source_id" to "global", "description" to "global relationship"))
+            coEvery { textChunks.getById(any()) } answers
+                { mapOf("content" to "chunk-" + firstArg<String>(), "file_path" to firstArg<String>()) }
+            val vector = mockk<BaseVectorStorage>()
+            coEvery { vector.query("question", 4) } returns
+                listOf(mapOf("id" to "direct", "content" to "chunk-direct", "file_path" to "direct"))
+            val modes =
+                mapOf(
+                    "local" to listOf("local"),
+                    "global" to listOf("global"),
+                    "hybrid" to listOf("local", "global"),
+                    "mix" to listOf("direct", "local", "global"),
+                )
+            val kg = QueryProcessor(graph, entities, relations, textChunks, chat, null, mapOf("kg_chunk_pick_method" to "WEIGHT"))
+            for ((mode, expected) in modes) {
+                val param =
+                    QueryParam(
+                        mode = mode,
+                        llKeywords = listOf("name"),
+                        hlKeywords = listOf("theme"),
+                        topK = 4,
+                        chunkTopK = 0,
+                        onlyNeedContext = true,
+                    )
+                val context = assertNotNull(kg.kgQuery("question", param, chunksVdb = vector))
+                val prompt =
+                    assertNotNull(kg.kgQuery("question", param.copy(onlyNeedContext = false, onlyNeedPrompt = true), chunksVdb = vector))
+                assertEquals(expected, context.referenceList.map { it["file_path"] }, mode)
+                assertEquals(context.rawData, prompt.rawData, mode)
+                assertTrue(assertNotNull(prompt.content).contains(assertNotNull(context.content)), mode)
+                for (id in listOf("local", "global", "direct")) assertEquals(id in expected, "chunk-$id" in context.content.orEmpty(), mode)
+            }
+            coVerify(exactly = 2) { vector.query(any(), any()) }
+        }
+
+    @Test
     fun `context uses source references and never expands placeholders in evidence`() =
         runBlocking {
             val ids = listOf("single", "one", "two", "unknown")

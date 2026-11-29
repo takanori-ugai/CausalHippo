@@ -1,8 +1,11 @@
 package lightrag.core
 
+import dev.langchain4j.model.chat.ChatModel
 import io.mockk.coEvery
 import io.mockk.coVerify
+import io.mockk.every
 import io.mockk.mockk
+import io.mockk.verify
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -25,6 +28,21 @@ class LightRAGQueryTest {
     private val ingestionService = mockk<IngestionService>(relaxed = true)
     private val queryService = mockk<QueryService>(relaxed = true)
     private val storageManager = mockk<StorageManager>(relaxed = true)
+
+    @Test
+    fun `bypass context and prompt previews make no model call and an answer carries no evidence`() =
+        runBlocking {
+            val chat = mockk<ChatModel>()
+            val service = QueryService(storageManager, chat, null, emptyMap(), { emptyList() }, { "" })
+            val param = QueryParam(mode = "bypass")
+            assertEquals("", service.query("question", param.copy(onlyNeedContext = true))?.content)
+            assertEquals("question", service.query("question", param.copy(onlyNeedPrompt = true))?.content)
+            verify(exactly = 0) { chat.chat(any<String>()) }
+            every { chat.chat("question") } returns "answer"
+            val result = service.query("question", param)
+            assertEquals("answer", result?.content)
+            assertEquals(emptyList<String>(), (result?.rawData?.get("data") as Map<*, *>)["context"])
+        }
 
     @Test
     fun `SPI local search follows graph hits and observes published changes`() =
@@ -58,7 +76,27 @@ class LightRAGQueryTest {
                     ),
                 )
                 val naive = rag.aquery("question", QueryParam(mode = "naive", onlyNeedContext = true, chunkTopK = 1))
-                assertEquals("question", naive?.content)
+                assertTrue(naive?.content.orEmpty().contains("question"))
+                assertFalse(naive?.content.orEmpty().contains("linked evidence"))
+                val previewParams = QueryParam(mode = "naive", chunkTopK = 1, onlyNeedPrompt = true)
+                assertTrue(
+                    rag
+                        .aquery("question", previewParams)
+                        ?.content
+                        .orEmpty()
+                        .contains(naive?.content.orEmpty()),
+                )
+                session.vector("lightrag_vector", 2).upsert(
+                    VectorRecord(
+                        "chunk:unused",
+                        listOf(0.0, 1.0),
+                        mapOf("kind" to "chunk", "chunk_id" to "unused", "content" to "question"),
+                    ),
+                )
+                val indexed = rag.aquery("question", previewParams.copy(onlyNeedPrompt = false, onlyNeedContext = true))
+                assertTrue(indexed?.content.orEmpty().contains("linked evidence"))
+                assertFalse(indexed?.content.orEmpty().contains("graph descriptor"))
+                assertEquals(indexed?.rawData, rag.aquery("question", previewParams)?.rawData)
                 val global = rag.aquery("question", QueryParam(mode = "global", onlyNeedContext = true, hlKeywords = listOf("topic")))
                 assertTrue(global?.content.orEmpty().contains("published relation"))
                 assertTrue(global?.content.orEmpty().contains("other endpoint"))
@@ -71,6 +109,10 @@ class LightRAGQueryTest {
                 val updated = rag.aquery("question", param)?.content.orEmpty()
                 assertTrue(updated.contains("updated"))
                 assertFalse(updated.contains("linked evidence"))
+                session.graph("lightrag_graph").restore(shared.rag.spi.persistence.GraphSnapshot())
+                session.kv("lightrag_metadata").put("nodeCount", 0)
+                assertTrue(rag.aquery("question", param)?.content.orEmpty().isEmpty())
+                assertTrue(rag.aquery("question", param.copy(mode = "mix"))?.content.orEmpty().contains("linked evidence"))
             }
         }
 

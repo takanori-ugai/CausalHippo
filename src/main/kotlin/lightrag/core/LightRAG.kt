@@ -8,8 +8,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
-import lightrag.operate.generateReferenceListFromChunks
-import lightrag.operate.rankAndLimitChunks
 import lightrag.operate.relationKey
 import lightrag.services.IngestionService
 import lightrag.services.LightIndexCheckpoint
@@ -122,6 +120,16 @@ class LightRAG(
         val vectors: VectorSnapshot,
     )
 
+    private fun PublishedIndex.hasCompleteChunkIndex(): Boolean {
+        val ids =
+            vectors.records
+                .asSequence()
+                .filter { it.metadata["kind"] == "chunk" }
+                .mapNotNull { it.metadata["chunk_id"] as? String }
+                .toHashSet()
+        return ids.isNotEmpty() && ids.containsAll(chunks.entries.keys)
+    }
+
     private var publishedReadView: Pair<PublishedIndex, StorageManager>? = null
 
     init {
@@ -221,13 +229,15 @@ class LightRAG(
                 ensureUnifiedSpiIndexInitializedInternal()
                 val session = checkNotNull(unifiedSpiSession)
                 val graph = session.graph(unifiedSpiGraphNamespace).snapshot()
-                if (param.mode != "naive" && (!param.onlyNeedContext || graph.nodes.isNotEmpty() || graph.edges.isNotEmpty())) {
-                    val index =
-                        PublishedIndex(
-                            graph,
-                            session.kv(unifiedSpiChunksNamespace).snapshot(),
-                            session.vector(unifiedSpiVectorNamespace).snapshot(),
-                        )
+                val index =
+                    PublishedIndex(
+                        graph,
+                        session.kv(unifiedSpiChunksNamespace).snapshot(),
+                        session.vector(unifiedSpiVectorNamespace).snapshot(),
+                    )
+                val hasGraph = graph.nodes.isNotEmpty() || graph.edges.isNotEmpty()
+                val publishedGraph = hasGraph || session.kv(unifiedSpiMetadataNamespace).get("nodeCount") != null
+                if ((param.mode != "naive" && publishedGraph) || (param.mode in setOf("mix", "naive") && index.hasCompleteChunkIndex())) {
                     val stores =
                         publishedReadView?.takeIf { it.first == index }?.second ?: run {
                             val view =
@@ -241,25 +251,12 @@ class LightRAG(
                             publishedReadView = index to view
                             view
                         }
-                    return@withLock queryService.queryPublishedGraph(stores, query, param)
+                    return@withLock queryService.queryPublishedIndex(stores, query, param)
                 }
-                if (param.onlyNeedContext && (param.mode == "naive" || (graph.nodes.isEmpty() && graph.edges.isEmpty()))) {
-                    val candidates = retrieveContextFromUnifiedSpi(query, maxOf(param.topK, param.chunkTopK, 1))
-                    val retained =
-                        rankAndLimitChunks(
-                            query,
-                            candidates,
-                            param.copy(chunkTopK = param.chunkTopK.coerceAtLeast(1)),
-                            storageManager.chunksVdb.globalConfig,
-                            param.maxTotalTokens,
-                        )
-                    val (references, chunks) = generateReferenceListFromChunks(retained)
-                    val texts = chunks.map { it.getValue("content").toString() }
-                    return@withLock QueryResult(
-                        content = texts.joinToString(separator = "\n\n"),
-                        rawData = mapOf("data" to mapOf("context" to texts, "chunks" to chunks, "references" to references)),
-                    )
-                }
+                // Older SPI checkpoints may contain only chunk text. Use the same evidence for
+                // previews and answers when graph or chunk-vector retrieval is unavailable.
+                val candidates = retrieveContextFromUnifiedSpi(query, maxOf(param.topK, param.chunkTopK, 1), index.chunks)
+                return@withLock queryService.queryChunks(query, param, candidates = candidates)
             }
             queryService.query(query, param)
         }
@@ -729,9 +726,9 @@ class LightRAG(
     private suspend fun retrieveContextFromUnifiedSpi(
         query: String,
         topK: Int,
+        chunkSnapshot: KvSnapshot,
     ): List<Map<String, Any?>> {
         val session = unifiedSpiSession ?: return emptyList()
-        val chunkSnapshot = session.kv(unifiedSpiChunksNamespace).snapshot()
         val lexicalCandidates =
             chunkSnapshot.entries
                 .mapNotNull { (id, payload) ->

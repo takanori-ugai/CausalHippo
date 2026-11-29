@@ -107,6 +107,7 @@ class LightRagUnifiedAdapter(
             UnifiedMode.LOCAL -> "local"
             UnifiedMode.GLOBAL -> "global"
             UnifiedMode.NAIVE -> "naive"
+            UnifiedMode.MIX -> "mix"
             UnifiedMode.BYPASS -> "bypass"
             else -> "hybrid"
         }
@@ -197,6 +198,7 @@ class LightRagUnifiedAdapter(
                         UnifiedMode.GLOBAL,
                         UnifiedMode.HYBRID,
                         UnifiedMode.NAIVE,
+                        UnifiedMode.MIX,
                         UnifiedMode.BYPASS,
                     ),
                 supportsStreaming = true,
