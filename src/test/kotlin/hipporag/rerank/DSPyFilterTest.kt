@@ -11,6 +11,36 @@ import kotlin.test.assertTrue
 
 class DSPyFilterTest {
     @Test
+    fun malformedFinalSectionFallsBackToEarlierPythonLiteralWithEscapes() {
+        val model = mockk<BaseLLM>()
+        val response =
+            """
+            [[ ## fact_after_filter ## ]]
+            {'fact': [('O\'Brien', '\N{LATIN SMALL LETTER A}\u0062\q', 'Par\
+            is')]}
+            [[ ## fact_after_filter ## ]]
+            {'fact': [('bad', '\xZZ', 'escape')]}
+            """.trimIndent()
+        every { model.infer(any()) } returns LlmResult(response, emptyMap())
+        val correct = listOf("O'Brien", "ab\\q", "Paris")
+        val similar = listOf("O'Brien", "abq", "Paris")
+        val (ids, facts) = DSPyFilter(model).rerank("Where?", listOf(similar, correct), listOf(17, 23), 1)
+        assertEquals(listOf(23), ids)
+        assertEquals(listOf(correct), facts)
+    }
+
+    @Test
+    fun matchingExtendsAcrossPopularRunsAndHandlesEmptySequences() {
+        val prefix = "a".repeat(110)
+        val suffix = "b".repeat(110)
+        val matcher = FactSequenceMatcher(prefix + "!" + suffix)
+        assertEquals(1.0, matcher.ratio(prefix + "!" + suffix))
+        assertEquals(442.0 / 443.0, matcher.ratio("?" + prefix + "!" + suffix), 1e-14)
+        assertEquals(1.0, FactSequenceMatcher("").ratio(""))
+        assertEquals(0.0, FactSequenceMatcher("").ratio("x"))
+    }
+
+    @Test
     fun matchesEscapedPythonUnicodeAndOctalToTheOriginalFact() {
         val model = mockk<BaseLLM>()
         every { model.infer(any()) } returns LlmResult("""{'fact': [('\U0001f600', 'i\163', '\x61')]}""", emptyMap())
