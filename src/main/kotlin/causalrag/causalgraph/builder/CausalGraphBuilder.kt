@@ -314,7 +314,7 @@ CAUSAL RELATIONSHIPS:"""
             if (element !is JsonObject) continue
             val cause = normalizeText(safeExtractField(element, "cause"))
             val effect = normalizeText(safeExtractField(element, "effect"))
-            if (cause.codePointCount(0, cause.length) <= 2 || effect.codePointCount(0, effect.length) <= 2) continue
+            if (cause.isBlank() || effect.isBlank()) continue
             triples.add(CausalTriple(cause, effect, safeExtractConfidence(element)))
         }
         return triples

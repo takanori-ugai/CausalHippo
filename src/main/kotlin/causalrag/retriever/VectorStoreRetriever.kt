@@ -158,6 +158,11 @@ class VectorStoreRetriever(
     internal fun snapshotState(): IndexState = IndexState(passages.toList(), metadata.toList(), vectors.toList())
 
     internal fun restoreState(state: IndexState) {
+        val dimension = expectedVectorDimension ?: state.vectors.firstOrNull()?.size
+        require(state.vectors.size == state.passages.size && state.metadata.size == state.passages.size)
+        require(state.vectors.all { it.isNotEmpty() && it.size == dimension && it.all(Double::isFinite) }) {
+            "Invalid passage embeddings in restored index"
+        }
         clearIndex()
         passages.addAll(state.passages)
         metadata.addAll(state.metadata)

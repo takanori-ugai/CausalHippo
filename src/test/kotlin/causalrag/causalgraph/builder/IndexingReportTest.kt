@@ -57,7 +57,7 @@ class IndexingReportTest {
         val llm = mockk<LLMInterface>()
         every { llm.generate(any(), 0.1, 800, false, true, true) } returnsMany
             listOf(
-                """{"metadata":[1],"triples":[{"cause":null,"source":"rainfall","effect":"flooding","score":0.9},{"cause":null,"effect":"bogus"},{"cause":"x","effect":"bogus"},{"cause":"drought","effect":"losses","confidence":0.2}]}""",
+                """{"metadata":[1],"triples":[{"cause":null,"source":"rainfall","effect":"flooding","score":0.9},{"cause":null,"effect":"bogus"},{"cause":" ","effect":"bogus"},{"cause":"降雨","effect":"洪水","confidence":0.9},{"cause":"drought","effect":"losses","confidence":0.2}]}""",
                 """{"cause":"flooding","effect":"erosion","confidence":"NaN","weight":0.8}""",
             )
         val builder =
@@ -65,7 +65,8 @@ class IndexingReportTest {
         builder.indexDocuments(listOf("First source document.", "Second source document."))
         val graph = builder.getGraph()
         assertEquals(0, builder.lastIndexingReport.failedChunkCount)
-        assertEquals(2, graph.numberOfEdges())
+        assertEquals(3, graph.numberOfEdges())
+        assertEquals(0.9, graph.edgeWeight("降雨", "洪水"))
         assertEquals(0.9, graph.edgeWeight("rainfall", "flooding"))
         assertEquals(0.8, graph.edgeWeight("flooding", "erosion"))
     }

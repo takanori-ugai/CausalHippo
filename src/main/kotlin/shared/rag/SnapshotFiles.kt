@@ -2,6 +2,34 @@ package shared.rag
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+
+private const val GENERATION_POINTER = "causalrag-current"
+
+internal fun resolveSnapshotGeneration(root: Path): Path {
+    val pointer = root.resolve(GENERATION_POINTER)
+    if (Files.notExists(pointer)) return root // Legacy layout
+    val name = Files.readString(pointer)
+    require(name.startsWith(".causalrag-") && Path.of(name).fileName.toString() == name) { "Invalid snapshot generation" }
+    return root.resolve(name)
+}
+
+internal fun publishSnapshotGeneration(
+    root: Path,
+    write: (Path) -> Unit,
+) {
+    Files.createDirectories(root)
+    val generation = Files.createTempDirectory(root, ".causalrag-")
+    try {
+        write(generation)
+        val pointer = Files.writeString(generation.resolve("pointer.tmp"), generation.fileName.toString())
+        Files.move(pointer, root.resolve(GENERATION_POINTER), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+    } catch (failure: Exception) {
+        deleteTree(generation)
+        throw failure
+    }
+    // Readers may still hold the previous generation after publication.
+}
 
 internal fun publishSnapshotFiles(
     root: Path,

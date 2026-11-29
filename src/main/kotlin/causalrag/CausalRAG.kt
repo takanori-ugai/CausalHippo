@@ -27,7 +27,8 @@ import shared.config.CommonRagConfigLoader
 import shared.rag.CommonRag
 import shared.rag.CommonVectorStorage
 import shared.rag.IndexingReport
-import shared.rag.publishSnapshotFiles
+import shared.rag.publishSnapshotGeneration
+import shared.rag.resolveSnapshotGeneration
 import shared.rag.spi.persistence.GraphEdgeRecord
 import shared.rag.spi.persistence.GraphNodeRecord
 import shared.rag.spi.persistence.GraphSnapshot
@@ -383,12 +384,7 @@ class CausalRAG(
                     { if (persistedGraph != null) session.graph(unifiedSpiGraphNamespace).restore(persistedGraph) },
                     {
                         if (persistedVectors != null) {
-                            session
-                                .vector(
-                                    unifiedSpiVectorNamespace,
-                                    persistedVectors.dimensions,
-                                    persistedVectors.metric,
-                                ).restore(persistedVectors)
+                            vectorStore.restore(persistedVectors)
                         }
                     },
                     { if (persistedMetadata != null) session.kv(unifiedSpiMetadataNamespace).restore(persistedMetadata) },
@@ -428,8 +424,7 @@ class CausalRAG(
 
     private fun saveLocalSnapshot(dir: String): Boolean =
         try {
-            val names = listOf("graph.json", "vector_cache/vectors.json", "vector_cache/metadata.json")
-            publishSnapshotFiles(Path.of(dir), names) { staging ->
+            publishSnapshotGeneration(Path.of(dir)) { staging ->
                 check(graphBuilder.save(staging.resolve("graph.json").toString()))
                 check(vectorRetriever.saveIndex(staging.resolve("vector_cache").toString()))
             }
@@ -468,7 +463,7 @@ class CausalRAG(
 
     private fun loadLocalSnapshot(dir: String): Boolean =
         try {
-            val path = Path.of(dir)
+            val path = resolveSnapshotGeneration(Path.of(dir))
             val graphLoaded = graphBuilder.load(path.resolve("graph.json").toString())
             val vectorsLoaded = vectorRetriever.loadIndex(path.resolve("vector_cache").toString())
             graphLoaded && vectorsLoaded
@@ -492,10 +487,10 @@ class CausalRAG(
                 "Checkpoint is missing the CausalRAG graph or vector namespace"
             }
             session.isolatedCheckpointSession().use { isolated ->
-                runBlocking { isolated.restore(root.toString()) }
+                isolated.restore(root, manifest)
+                hydrateLocalIndexFromUnifiedSpi(isolated)
                 copyCheckpointNamespaces(isolated, session)
             }
-            hydrateLocalIndexFromUnifiedSpi()
             true
         } catch (ex: IOException) {
             logger.error(ex) { "Failed to restore unified SPI checkpoint from $dir" }
@@ -600,7 +595,7 @@ class CausalRAG(
         val hasSpiState =
             graphSnapshot.nodes.isNotEmpty() || graphSnapshot.edges.isNotEmpty() || vectorSnapshot.records.isNotEmpty()
         if (hasSpiState) {
-            hydrateLocalIndexFromUnifiedSpi()
+            hydrateLocalIndexFromUnifiedSpi(session)
             return
         }
 
@@ -617,11 +612,19 @@ class CausalRAG(
         session.kv(unifiedSpiMetadataNamespace).restore(KvSnapshot())
     }
 
-    private fun syncUnifiedSpiFromLocal() {
-        val session = unifiedSpiSession ?: return
+    private fun syncUnifiedSpiFromLocal(session: PersistenceSession? = unifiedSpiSession) {
+        if (session == null) return
         val graph = graphBuilder.getGraph()
         val nodeText = graphBuilder.nodeText
 
+        val graphStore = session.graph(unifiedSpiGraphNamespace)
+        val nodesWithStoredVectors by lazy {
+            graphStore
+                .snapshot()
+                .nodes
+                .filter { "embedding" in it.data }
+                .mapTo(mutableSetOf()) { it.id }
+        }
         val graphSnapshot =
             GraphSnapshot(
                 nodes =
@@ -631,11 +634,14 @@ class CausalRAG(
                             GraphNodeRecord(
                                 id = nodeId,
                                 data =
-                                    mapOf(
-                                        "text" to (nodeText[nodeId] ?: nodeId),
-                                        "embedding" to graphBuilder.getEmbedding(nodeId)?.toList().orEmpty(),
-                                        "variants" to graphBuilder.getNodeVariants(nodeId).drop(1),
-                                    ),
+                                    buildMap {
+                                        put("text", nodeText[nodeId] ?: nodeId)
+                                        val vector = graphBuilder.getEmbedding(nodeId)
+                                        if (vector != null || nodeId in nodesWithStoredVectors) {
+                                            put("embedding", vector?.toList().orEmpty())
+                                        }
+                                        put("variants", graphBuilder.getNodeVariants(nodeId).drop(1))
+                                    },
                             )
                         },
                 edges =
@@ -653,7 +659,7 @@ class CausalRAG(
                         if (graphBuilder.getEncoder() is SimpleHashEmbedding) put("hashTokenizer", SimpleHashEmbedding.PROVIDER)
                     },
             )
-        session.graph(unifiedSpiGraphNamespace).restore(graphSnapshot)
+        graphStore.restore(graphSnapshot)
 
         val passages = vectorRetriever.getPassages()
         val vectors = vectorRetriever.getVectors()
@@ -683,7 +689,7 @@ class CausalRAG(
 
         val dimensions = records.firstOrNull()?.vector?.size
         session
-            .vector(unifiedSpiVectorNamespace, dimensions = dimensions, metric = "cosine")
+            .vector(unifiedSpiVectorNamespace)
             .restore(
                 VectorSnapshot(
                     dimensions = dimensions,
@@ -704,8 +710,7 @@ class CausalRAG(
         )
     }
 
-    private fun hydrateLocalIndexFromUnifiedSpi() {
-        val session = unifiedSpiSession ?: return
+    private fun hydrateLocalIndexFromUnifiedSpi(session: PersistenceSession) {
         val graphSnapshot = session.graph(unifiedSpiGraphNamespace).snapshot()
         val metadataSnapshot = session.kv(unifiedSpiMetadataNamespace).snapshot()
         val complete = metadataSnapshot.entries["completedPassages"] as? List<*>
@@ -749,7 +754,7 @@ class CausalRAG(
         val identity = metadataSnapshot.entries["embeddingIdentity"]
         if (identity == null || vectorRetriever.isLegacyHashIdentity(identity)) {
             vectorRetriever.indexCorpus(passages, metadata.mapIndexed { index, row -> row + ("id" to ids[index]) }, ids)
-            syncUnifiedSpiFromLocal()
+            syncUnifiedSpiFromLocal(session)
         } else {
             check(identity == vectorRetriever.embeddingIdentity) { "Unified CausalRAG index uses a different embedding model or provider" }
             vectorRetriever.restoreState(

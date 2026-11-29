@@ -270,7 +270,14 @@ class DirectedGraph {
         end: String,
         maxDepth: Int,
         limit: Int = Int.MAX_VALUE,
-        minDepth: Int = 0,
+    ): List<List<String>> = findPaths(start, end, maxDepth, limit, minDepth = 0)
+
+    private fun findPaths(
+        start: String,
+        end: String,
+        maxDepth: Int,
+        limit: Int,
+        minDepth: Int,
     ): List<List<String>> {
         val results = mutableListOf<List<String>>()
 

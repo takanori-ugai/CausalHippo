@@ -20,14 +20,18 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import shared.rag.resolveSnapshotGeneration
 import shared.rag.spi.persistence.GraphEdgeRecord
 import shared.rag.spi.persistence.GraphNodeRecord
 import shared.rag.spi.persistence.GraphSnapshot
 import shared.rag.spi.persistence.InMemoryPersistenceBackend
+import shared.rag.spi.persistence.PersistenceManifest
 import shared.rag.spi.persistence.PersistenceSession
 import shared.rag.spi.persistence.VectorIndexStore
 import shared.rag.spi.persistence.VectorRecord
 import shared.rag.spi.persistence.VectorSnapshot
+import shared.rag.spi.persistence.isolatedCheckpointSession
+import tools.jackson.module.kotlin.jacksonObjectMapper
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.AfterTest
@@ -436,6 +440,7 @@ class TestPipeline {
                 assertEquals(setOf(listOf("seed", "effect"), listOf("similar", "effect")), rag.retrieveCausalPaths("query").toSet())
                 assertTrue(rag.retrieveCausalPaths("unrelated").isEmpty())
                 assertTrue(rag.retrieveCausalPaths("query", maxPaths = 0).isEmpty())
+                every { encoder.encode("similar") } throws IllegalStateException("temporary failure")
                 val reopened =
                     CausalRAG(configPath = configPath.toString(), persistenceSession = session, useUnifiedSpiForRetrievalAndIndex = true)
                 reopened.upsert("rainfall")
@@ -446,7 +451,9 @@ class TestPipeline {
                         .nodes
                         .associateBy { it.id }
                 assertEquals(vectors.getValue("seed").toList(), saved.getValue("seed").data["embedding"])
-                assertEquals(vectors.getValue("similar").toList(), saved.getValue("similar").data["embedding"])
+                assertTrue("embedding" !in saved.getValue("similar").data)
+                every { encoder.encode("similar") } returns vectors.getValue("similar")
+                assertTrue(listOf("similar", "effect") in reopened.retrieveCausalPaths("query"))
                 verify(exactly = 0) { encoder.encode("seed") }
                 verify(exactly = 0) { encoder.encode("effect") }
                 verify(atLeast = 1) { encoder.encode("similar") }
@@ -573,6 +580,73 @@ class TestPipeline {
     }
 
     @Test
+    fun aReaderCanFinishLoadingItsGenerationAfterAnotherInstanceSaves() {
+        val snapshot = tempDir.resolve("generations")
+        val writer = CausalRAG(configPath = configPath.toString())
+        val reader = CausalRAG(configPath = configPath.toString())
+        writer.upsert(testDocs.first())
+        writer.saveGraph(snapshot.toString())
+        val pinned = resolveSnapshotGeneration(snapshot)
+        writer.reindex(testDocs.last())
+        writer.saveGraph(snapshot.toString())
+
+        reader.loadGraph(pinned.toString())
+        assertEquals(listOf(testDocs.first()), reader.retrieveContext("climate change"))
+        reader.loadGraph(snapshot.toString())
+        assertEquals(listOf(testDocs.last()), reader.retrieveContext("coastal flooding"))
+    }
+
+    @Test
+    fun restoreUsesTheSelectedManifestAfterAnotherNamespacePublishes() {
+        val path = tempDir.resolve("shared-checkpoint")
+        InMemoryPersistenceBackend().open(emptyMap()).use { session ->
+            val first =
+                CausalRAG(configPath = configPath.toString(), persistenceSession = session, useUnifiedSpiForRetrievalAndIndex = true)
+            first.upsert(testDocs.first())
+            first.saveGraph(path.toString())
+            val selected = jacksonObjectMapper().readValue(path.resolve("manifest.json").toFile(), PersistenceManifest::class.java)
+            val second =
+                CausalRAG(
+                    configPath = configPath.toString(),
+                    persistenceSession = session,
+                    useUnifiedSpiForRetrievalAndIndex = true,
+                    persistenceNamespacePrefix = "another",
+                )
+            second.upsert(testDocs.last())
+            second.saveGraph(path.toString())
+            session.isolatedCheckpointSession().use { reader ->
+                reader.restore(path, selected)
+                assertEquals(session.vector("causalrag_vector").snapshot(), reader.vector("causalrag_vector").snapshot())
+            }
+        }
+    }
+
+    @Test
+    fun failedForeignRestoreLeavesLiveSpiRecordsAndEvidenceIntact() {
+        InMemoryPersistenceBackend().open(emptyMap()).use { live ->
+            val rag = CausalRAG(configPath = configPath.toString(), persistenceSession = live, useUnifiedSpiForRetrievalAndIndex = true)
+            rag.upsert(testDocs.first())
+            val vectors = live.vector("causalrag_vector").snapshot()
+            val graph = live.graph("causalrag_graph").snapshot()
+            val metadata = live.kv("causalrag_metadata").snapshot()
+            val path = tempDir.resolve("foreign").toString()
+            InMemoryPersistenceBackend().open(emptyMap()).use { foreign ->
+                foreign.graph("causalrag_graph")
+                foreign.vector("causalrag_vector", 2).upsert(VectorRecord("foreign", listOf(1.0, 0.0)))
+                for (identity in listOf("other-provider", metadata.entries.getValue("embeddingIdentity"))) {
+                    foreign.kv("causalrag_metadata").put("embeddingIdentity", identity)
+                    runBlocking { foreign.checkpoint(path) }
+                    assertFailsWith<IllegalStateException> { rag.loadGraph(path) }
+                    assertEquals(vectors, live.vector("causalrag_vector").snapshot())
+                    assertEquals(graph, live.graph("causalrag_graph").snapshot())
+                    assertEquals(metadata, live.kv("causalrag_metadata").snapshot())
+                    assertEquals(listOf(testDocs.first()), rag.retrieveContext("climate change"))
+                }
+            }
+        }
+    }
+
+    @Test
     fun spiCheckpointOnlyPublishesAndRestoresTheRequestedRag() {
         InMemoryPersistenceBackend().open(emptyMap()).use { session ->
             val rag = CausalRAG(configPath = configPath.toString(), persistenceSession = session, useUnifiedSpiForRetrievalAndIndex = true)
@@ -611,7 +685,7 @@ class TestPipeline {
         replacement.upsert("Heavy rainfall causes river flooding.")
         val snapshot = tempDir.resolve("corrupt-snapshot")
         replacement.saveGraph(snapshot.toString())
-        Files.writeString(snapshot.resolve("vector_cache/vectors.json"), "[[1.0], [1.0, 0.0]]")
+        Files.writeString(resolveSnapshotGeneration(snapshot).resolve("vector_cache/vectors.json"), "[[1.0], [1.0, 0.0]]")
 
         assertFailsWith<IllegalStateException> { rag.loadGraph(snapshot.toString()) }
         assertEquals(graph, rag.inspectGraph())

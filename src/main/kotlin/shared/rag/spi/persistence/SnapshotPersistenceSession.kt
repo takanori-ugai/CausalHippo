@@ -162,7 +162,14 @@ internal abstract class SnapshotPersistenceSession(
         val manifestPath = root.resolve("manifest.json")
         require(Files.exists(manifestPath)) { "Persistence manifest not found: $manifestPath" }
 
-        val manifest = readJson(manifestPath, PersistenceManifest::class.java)
+        restore(root, readJson(manifestPath, PersistenceManifest::class.java))
+    }
+
+    internal fun restore(
+        root: Path,
+        manifest: PersistenceManifest,
+    ) {
+        checkOpen()
 
         graphStates.clear()
         vectorStates.clear()
@@ -516,5 +523,5 @@ internal fun copyDirectory(
     }
 }
 
-internal fun PersistenceSession.isolatedCheckpointSession(): PersistenceSession =
+internal fun PersistenceSession.isolatedCheckpointSession(): SnapshotPersistenceSession =
     object : SnapshotPersistenceSession(backendId, capabilities, checkpointMetadata) {}
