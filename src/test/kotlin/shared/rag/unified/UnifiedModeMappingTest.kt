@@ -116,10 +116,14 @@ class UnifiedModeMappingTest {
     fun `hippo adapter maps DPR to dpr`() =
         runBlocking {
             val delegate = mockk<HippoRAG>()
-            coEvery { delegate.aquery(any(), any()) } returns QuerySolution(question = "q", docs = emptyList(), answer = "ok")
+            val passage = "  Title\nBody\n"
+            coEvery { delegate.aquery(any(), any()) } returns
+                QuerySolution("q", listOf(passage, "unused"), doubleArrayOf(0.8, 0.3), answer = "ok", answerContext = listOf(passage))
 
             val adapter = HippoRagUnifiedAdapter(delegate)
-            adapter.aquery("q", UnifiedQuery(mode = UnifiedMode.DPR))
+            val response = adapter.aquery("q", UnifiedQuery(mode = UnifiedMode.DPR))
+            assertEquals(listOf(ContextItem(id = "0", text = passage, score = 0.8)), response.context)
+            assertEquals(listOf(ReferenceItem(id = "0", snippet = passage)), response.references)
 
             coVerify(exactly = 1) {
                 delegate.aquery(

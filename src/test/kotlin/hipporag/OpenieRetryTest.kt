@@ -45,7 +45,7 @@ class OpenieRetryTest {
             every { llm.infer(any()) } returnsMany
                 listOf(
                     LlmResult("""{"named_entities":["Paris","France"]}""", emptyMap()),
-                    LlmResult("""{"triples":[["Paris","capital of","France"]]}""", emptyMap()),
+                    LlmResult("""{"result":{"triples":[["Paris","capital of","France"]]}}""", emptyMap()),
                 )
             val second = HippoRag(initialConfig = config)
             second.index(documents)
