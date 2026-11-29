@@ -11,7 +11,7 @@ import causalrag.retriever.HippoRagSemanticMode
 import causalrag.retriever.HippoRagSemanticRetrieverAdapter
 import causalrag.retriever.HybridRetriever
 import causalrag.utils.EmbeddingModel
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 import hipporag.config.BaseConfig
 import hipporag.embeddingmodel.getEmbeddingModel
 import kotlinx.serialization.json.Json
@@ -106,7 +106,7 @@ class CausalHippoPipeline(
         )
 
     private data class Index(
-        val hippo: HippoRag,
+        val hippo: HippoRagEngine,
         val graph: CausalGraphBuilder,
         val bm25: Bm25Retriever,
         val paths: CausalPathRetriever,
@@ -141,7 +141,7 @@ class CausalHippoPipeline(
         }
 
     private fun createIndex(
-        hippo: HippoRag,
+        hippo: HippoRagEngine,
         graph: CausalGraphBuilder,
     ): Index {
         val bm25 = Bm25Retriever()
@@ -173,7 +173,7 @@ class CausalHippoPipeline(
 
     private var current =
         createIndex(
-            HippoRag(liveFiles.config),
+            HippoRagEngine(liveFiles.config),
             readGraph(liveFiles.causalGraph.takeIf(Files::isRegularFile) ?: effectiveGraphPath?.let(Path::of)),
         )
 
@@ -205,7 +205,7 @@ class CausalHippoPipeline(
     ) {
         liveFiles.withStaging { staged ->
             if (!replace) liveFiles.copyTo(staged)
-            val stagedHippo = HippoRag(staged.config)
+            val stagedHippo = HippoRagEngine(staged.config)
             if (!replace) stagedHippo.copyUnsavedOpenieFrom(current.hippo)
             val oldPassages = stagedHippo.indexedPassages().toSet()
             val graph =
@@ -229,10 +229,10 @@ class CausalHippoPipeline(
     private fun publish(
         staged: HybridIndexFiles,
         graph: CausalGraphBuilder,
-        stagedHippo: HippoRag? = null,
+        stagedHippo: HippoRagEngine? = null,
     ) {
         liveFiles.install(staged) {
-            val hippo = HippoRag(liveFiles.config.copy(forceIndexFromScratch = false))
+            val hippo = HippoRagEngine(liveFiles.config.copy(forceIndexFromScratch = false))
             if (stagedHippo != null) hippo.copyUnsavedOpenieFrom(stagedHippo)
             current = createIndex(hippo, graph)
         }

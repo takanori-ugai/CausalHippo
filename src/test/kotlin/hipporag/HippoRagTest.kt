@@ -167,21 +167,21 @@ class HippoRagTest {
     }
 
     @Test
-    @Ignore("Requires full HippoRag initialization with mocked dependencies")
+    @Ignore("Requires full HippoRagEngine initialization with mocked dependencies")
     fun testIndexDocuments() {
         // This would require extensive mocking of LLM, embedding model, and graph components
         // Left as placeholder for integration testing
     }
 
     @Test
-    @Ignore("Requires full HippoRag initialization with mocked dependencies")
+    @Ignore("Requires full HippoRagEngine initialization with mocked dependencies")
     fun testRetrieve() {
         // This would require extensive mocking of LLM, embedding model, and graph components
         // Left as placeholder for integration testing
     }
 
     @Test
-    @Ignore("Requires full HippoRag initialization with mocked dependencies")
+    @Ignore("Requires full HippoRagEngine initialization with mocked dependencies")
     fun testRagQa() {
         // This would require extensive mocking of LLM, embedding model, and graph components
         // Left as placeholder for integration testing

@@ -20,7 +20,7 @@ fun main(args: Array<String>) {
 
     samples.forEachIndexed { index, sample ->
         val config = buildMusiqueConfig(parsed, sample.id)
-        val hipporag = HippoRag(config = config)
+        val hipporag = HippoRagEngine(config = config)
         val docs =
             sample.paragraphs
                 .map { paragraph ->

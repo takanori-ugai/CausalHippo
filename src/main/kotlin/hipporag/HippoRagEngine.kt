@@ -62,7 +62,7 @@ import kotlin.math.min
  * @param embeddingModelName optional override for [BaseConfig.embeddingModelName].
  * @param embeddingBaseUrl optional override for [BaseConfig.embeddingBaseUrl].
  */
-class HippoRag(
+class HippoRagEngine(
     initialConfig: BaseConfig? = null,
     saveDir: String? = null,
     llmModelName: String? = null,
@@ -106,7 +106,7 @@ class HippoRag(
 
     internal fun writeCheckpointGraph(file: File) = graph.save(file)
 
-    internal fun copyUnsavedOpenieFrom(source: HippoRag) {
+    internal fun copyUnsavedOpenieFrom(source: HippoRagEngine) {
         unsavedOpenie = source.unsavedOpenie
     }
 

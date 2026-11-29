@@ -36,7 +36,7 @@ data class QueryParam(
 )
 
 class HippoRAG(
-    private var hippoRag: HippoRag,
+    private var hippoRag: HippoRagEngine,
 ) : CommonRag<QueryParam, QuerySolution> {
     private var config: BaseConfig = hippoRag.globalConfig.copy()
     private val indexMutex = Mutex()
@@ -50,7 +50,7 @@ class HippoRAG(
         embeddingModelName: String? = null,
         embeddingBaseUrl: String? = null,
     ) : this(
-        HippoRag(
+        HippoRagEngine(
             initialConfig =
                 config.copy().apply {
                     saveDir?.let { this.saveDir = it }
@@ -324,7 +324,7 @@ class HippoRAG(
         }
 
     private fun reinitialize(forceIndexFromScratch: Boolean = config.forceIndexFromScratch) {
-        val replacement = HippoRag(initialConfig = config.copy(forceIndexFromScratch = forceIndexFromScratch))
+        val replacement = HippoRagEngine(initialConfig = config.copy(forceIndexFromScratch = forceIndexFromScratch))
         hippoRag = replacement
         config = replacement.globalConfig.copy()
     }
@@ -412,7 +412,7 @@ internal fun validateOpenie(
     require(covered.containsAll(chunks)) { "Incomplete OpenIE provenance for snapshot passages: $path" }
 }
 
-internal fun HippoRag.validateSnapshot(
+internal fun HippoRagEngine.validateSnapshot(
     path: Path,
     verifyEncoder: Boolean = false,
     savedEncoder: Pair<String?, String>? = null,

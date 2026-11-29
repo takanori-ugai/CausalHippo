@@ -1,7 +1,7 @@
 package causalhippo
 
 import causalrag.causalgraph.builder.CausalGraphBuilder
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 import hipporag.SnapshotMetadata
 import hipporag.config.BaseConfig
 import hipporag.embeddingmodel.LangChainEmbeddingFactory
@@ -49,7 +49,7 @@ internal class HybridIndexFiles(
     fun saveSnapshot(
         rawTarget: Path,
         graph: CausalGraphBuilder,
-        hippoRag: HippoRag,
+        hippoRag: HippoRagEngine,
     ) {
         val target = checkedPath(rawTarget)
         withSnapshotStaging(target.parent) { temp ->
@@ -77,7 +77,7 @@ internal class HybridIndexFiles(
     fun readSnapshot(
         rawSource: Path,
         staged: HybridIndexFiles,
-        hippoRag: HippoRag,
+        hippoRag: HippoRagEngine,
     ) {
         val source = checkedPath(rawSource)
         val metadataPath = source.resolve("hippo_metadata.json")

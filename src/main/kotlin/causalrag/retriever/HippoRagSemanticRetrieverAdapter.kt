@@ -1,6 +1,6 @@
 package causalrag.retriever
 
-import hipporag.HippoRag
+import hipporag.HippoRagEngine
 
 /**
  * Retrieval mode exposed by [HippoRagSemanticRetrieverAdapter].
@@ -18,7 +18,7 @@ enum class HippoRagSemanticMode {
  * @param fallbackToDpr When enabled, graph retrieval falls back to dense retrieval if it returns no passages.
  */
 class HippoRagSemanticRetrieverAdapter(
-    private val hippoRag: HippoRag,
+    private val hippoRag: HippoRagEngine,
     private val mode: HippoRagSemanticMode = HippoRagSemanticMode.GRAPH,
     private val fallbackToDpr: Boolean = true,
 ) : SemanticRetriever {

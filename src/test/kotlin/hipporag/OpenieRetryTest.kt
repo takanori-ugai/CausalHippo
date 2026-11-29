@@ -37,7 +37,7 @@ class OpenieRetryTest {
             val documents = listOf("Paris is the capital of France.")
             val graphFile = dir.resolve("retry-llm_retry-embedding/graph.json")
 
-            val first = HippoRag(initialConfig = config)
+            val first = HippoRagEngine(initialConfig = config)
             first.index(documents)
             assertEquals(1, first.lastIndexingReport.failedChunkCount)
             assertEquals(0, SimpleGraph.load(graphFile).ecount())
@@ -47,7 +47,7 @@ class OpenieRetryTest {
                     LlmResult("""{"named_entities":["Paris","France"]}""", emptyMap()),
                     LlmResult("""{"result":{"triples":[["Paris","capital of","France"]]}}""", emptyMap()),
                 )
-            val second = HippoRag(initialConfig = config)
+            val second = HippoRagEngine(initialConfig = config)
             second.index(documents)
             assertEquals(0, second.lastIndexingReport.failedChunkCount)
             assertTrue(SimpleGraph.load(graphFile).ecount() > 0)
