@@ -1,5 +1,6 @@
 package causalrag.retriever
 
+import causalrag.causalgraph.retriever.CausalDiscovery
 import causalrag.causalgraph.retriever.CausalPathRetriever
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.Collections
@@ -14,7 +15,7 @@ private val logger = KotlinLogging.logger {}
  * @param graphRetriever Retriever that provides causal nodes and paths for query-aware reranking.
  * @param semanticWeight Weight assigned to the semantic retrieval score before normalization.
  * @param causalWeight Weight assigned to the causal matching score before normalization.
- * @param bm25Weight Weight assigned to the BM25 keyword score before normalization.
+ * @param bm25Weight Fixed lexical budget in dynamic mode, or a relative weight in static mode.
  * @param bm25Retriever Optional BM25 retriever used when lexical scoring is enabled.
  * @param rerankingFactor Multiplier controlling how many semantic candidates are fetched before reranking.
  * @param minCausalMatches Minimum number of matched causal nodes required for a passage to survive filtering.
@@ -31,6 +32,7 @@ private val logger = KotlinLogging.logger {}
  * @param confidenceBasedSwitchEnabled Enables confidence-based fallback toward semantic weighting.
  * @param confidenceNodeTarget Target node count used to normalize causal node confidence.
  * @param confidencePathTarget Target path count used to normalize causal path confidence.
+ * @param causalDiscovery Optional shared discovery pass for node labels, paths and ranked cosine scores.
  * @param cacheResults Whether query results should be cached in memory.
  * @param cacheMaxEntries Maximum number of cached query entries when caching is enabled.
  */
@@ -60,6 +62,7 @@ class HybridRetriever(
     private val cacheResults: Boolean = true,
     private val cacheMaxEntries: Int = 1000,
     private val pathEvidenceMatcher: ((String, String, String) -> Boolean)? = null,
+    private val causalDiscovery: ((String, Int) -> CausalDiscovery)? = null,
 ) {
     private data class QueryWeights(
         val semantic: Double,
@@ -84,7 +87,7 @@ class HybridRetriever(
         if (cacheResults) {
             require(cacheMaxEntries > 0) { "cacheMaxEntries must be positive when cacheResults is enabled." }
         }
-        require(gatingPathScale > 0.0) { "gatingPathScale must be positive." }
+        require(gatingPathScale.isFinite() && gatingPathScale > 0.0) { "gatingPathScale must be positive." }
         require(twoPassSemanticPrior in 0.0..1.0) { "twoPassSemanticPrior must be within [0, 1]." }
         require(twoPassAgreementBlend in 0.0..1.0) { "twoPassAgreementBlend must be within [0, 1]." }
         require(twoPassTopKMultiplier > 0) { "twoPassTopKMultiplier must be positive." }
@@ -92,7 +95,9 @@ class HybridRetriever(
         require(confidencePathTarget > 0.0) { "confidencePathTarget must be positive." }
         val total = semanticWeight + causalWeight + bm25Weight
         require(total > 0.0) { "Sum of semanticWeight, causalWeight, and bm25Weight must be positive." }
-        if (kotlin.math.abs(total - 1.0) > 1e-9) {
+        if (dynamicWeightingEnabled) {
+            require(bm25Weight in 0.0..1.0) { "Dynamic weighting requires bm25Weight in [0, 1]." }
+        } else if (kotlin.math.abs(total - 1.0) > 1e-9) {
             semanticWeight /= total
             causalWeight /= total
             if (bm25Weight > 0.0) {
@@ -232,21 +237,25 @@ class HybridRetriever(
             return emptyList()
         }
 
+        val pathLimit = if (dynamicWeightingEnabled) maxOf(3, kotlin.math.ceil(gatingPathScale).toInt()) else 3
+        val discovery = causalDiscovery?.invoke(query, pathLimit)
         val pathNodes =
-            try {
-                graphRetriever.retrievePathNodeLabels(query)
-            } catch (ex: Exception) {
-                logger.error(ex) { "Error retrieving causal nodes" }
-                emptyList()
-            }
+            discovery?.nodeLabels
+                ?: try {
+                    graphRetriever.retrievePathNodeLabels(query)
+                } catch (ex: Exception) {
+                    logger.error(ex) { "Error retrieving causal nodes" }
+                    emptyList()
+                }
         val causalPaths =
-            try {
-                graphRetriever.retrievePaths(query, maxPaths = 3)
-            } catch (ex: Exception) {
-                logger.error(ex) { "Error retrieving causal paths" }
-                emptyList()
-            }
-        var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, candidates.keys)
+            discovery?.paths
+                ?: try {
+                    graphRetriever.retrievePaths(query, maxPaths = pathLimit)
+                } catch (ex: Exception) {
+                    logger.error(ex) { "Error retrieving causal paths" }
+                    emptyList()
+                }
+        var queryWeights = resolveQueryWeights(query, pathNodes, causalPaths, candidates.keys, discovery?.closestScores)
         queryWeights = applyConfidenceBasedSwitch(queryWeights, pathNodes, causalPaths)
         queryWeights =
             applyTwoPassAdaptiveWeights(
@@ -362,6 +371,7 @@ class HybridRetriever(
         pathNodes: List<String>,
         causalPaths: List<List<String>>,
         candidatePassages: Set<String>,
+        closestScores: List<Double>?,
     ): QueryWeights {
         if (!dynamicWeightingEnabled) {
             return QueryWeights(
@@ -374,7 +384,8 @@ class HybridRetriever(
 
         val pathCountNorm = (causalPaths.size.toDouble() / gatingPathScale).coerceIn(0.0, 1.0)
         val nodeCoverage = calculateCandidateNodeCoverage(pathNodes, candidatePassages)
-        val ambiguity = estimateQueryAmbiguity(query)
+        val ambiguity =
+            estimateQueryAmbiguity(closestScores ?: graphRetriever.retrieveNodes(query, topK = 2, threshold = 0.0).map { it.second })
         val logit =
             (gatingPathCoef * pathCountNorm) +
                 (gatingCoverageCoef * nodeCoverage) -
@@ -512,15 +523,11 @@ class HybridRetriever(
         return coveredNodes.toDouble() / pathNodes.size.toDouble()
     }
 
-    private fun estimateQueryAmbiguity(query: String): Double {
-        val nodeScores = graphRetriever.retrieveNodes(query, topK = 3, threshold = 0.0)
-        if (nodeScores.isEmpty()) return 1.0
-        val top1 = nodeScores.first().second.coerceAtLeast(0.0)
-        if (nodeScores.size == 1) return (1.0 - top1).coerceIn(0.0, 1.0)
-        val top2 = nodeScores[1].second.coerceAtLeast(0.0)
-        if (top1 <= 1e-9) return 1.0
-        val margin = ((top1 - top2) / top1).coerceIn(0.0, 1.0)
-        return 1.0 - margin
+    private fun estimateQueryAmbiguity(scores: List<Double>): Double {
+        val top1 = scores.firstOrNull() ?: return 1.0
+        if (top1 <= 0.0) return 1.0
+        val top2 = scores.getOrNull(1) ?: return (1.0 - top1).coerceIn(0.0, 1.0)
+        return (top2 / top1).coerceIn(0.0, 1.0)
     }
 
     private fun sigmoid(value: Double): Double {

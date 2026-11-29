@@ -8,6 +8,13 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 
 private val logger = KotlinLogging.logger {}
 
+/** Inputs to query weighting, derived from one graph snapshot and one query embedding. */
+data class CausalDiscovery(
+    val nodeLabels: List<String>,
+    val paths: List<List<String>>,
+    val closestScores: List<Double>,
+)
+
 /**
  * Retrieves graph nodes and paths relevant to a natural-language query.
  *
@@ -103,9 +110,17 @@ class CausalPathRetriever(
     ): Neighborhood {
         val embeddings = builder.nodeEmbeddings
         val seeds = retrieveNodes(query, topK, 0.5, embeddings).map { it.first }
-        val snapshot = graph
+        return neighborhood(graph, seeds, maxHops, if (includeSimilar) embeddings else emptyMap())
+    }
+
+    private fun neighborhood(
+        snapshot: DirectedGraph,
+        seeds: List<String>,
+        maxHops: Int,
+        embeddings: Map<String, DoubleArray>,
+    ): Neighborhood {
         if (restrictToExpandedSubgraph && maxHops == 0) return Neighborhood(snapshot, emptySet(), emptyList())
-        val nodes = expandPathNodes(snapshot, seeds, maxHops, if (includeSimilar) embeddings else emptyMap(), similarNodeThreshold)
+        val nodes = expandPathNodes(snapshot, seeds, maxHops, embeddings, similarNodeThreshold)
         if (!restrictToExpandedSubgraph) return Neighborhood(snapshot, seeds.toSet(), nodes)
         val seedSet = seeds.toSet()
         val subgraph = snapshot.subgraph(nodes.toSet())
@@ -137,6 +152,30 @@ class CausalPathRetriever(
     ): List<List<String>> {
         if (maxPaths <= 0) return emptyList()
         val region = neighborhood(query, topK = 5, maxHops = if (restrictToExpandedSubgraph) discoveryHops else 1, includeSimilar = true)
+        return pathsIn(region, maxPaths, minPathLength, maxPathLength)
+    }
+
+    internal fun discoverForWeighting(
+        query: String,
+        maxPaths: Int,
+    ): CausalDiscovery {
+        val embeddings = builder.nodeEmbeddings
+        val ranked = retrieveNodes(query, 5, 0.0, embeddings)
+        val seeds = ranked.filter { it.second >= 0.5 }.map { it.first }
+        val region = neighborhood(graph, seeds, discoveryHops, embeddings)
+        return CausalDiscovery(
+            region.nodes.map { nodeText[it] ?: it },
+            pathsIn(region, maxPaths, 2, discoveryHops),
+            ranked.take(2).map { it.second },
+        )
+    }
+
+    private fun pathsIn(
+        region: Neighborhood,
+        maxPaths: Int,
+        minPathLength: Int,
+        maxPathLength: Int,
+    ): List<List<String>> {
         val pathLimit = if (restrictToExpandedSubgraph) minOf(discoveryHops, maxPathLength) else maxPathLength
         return region.graph
             .shortestRelevantPaths(region.nodes, maxPaths, minPathLength, pathLimit, region.seeds.takeIf { restrictToExpandedSubgraph })

@@ -65,6 +65,77 @@ class HybridIntegrityTest {
     }
 
     @Test
+    fun phaseTwoUsesOneDiscoveryAndKeepsTheLexicalBudgetFixed() {
+        val graph = DirectedGraph()
+        val effects = listOf("flooding", "erosion", "landslide", "runoff")
+        effects.forEach { graph.addEdge("rainfall", it, 1.0) }
+        val builder = mockk<CausalGraphBuilder>()
+        val encoder = mockk<causalrag.utils.EmbeddingModel>()
+        every { builder.getGraph() } returns graph
+        every { builder.getEncoder() } returns encoder
+        every { encoder.encode("weather") } returns doubleArrayOf(1.0, 0.0)
+        every { builder.nodeText } returns emptyMap()
+        every { builder.nodeEmbeddings } returns
+            mapOf("rainfall" to doubleArrayOf(0.8, 0.6), "erosion" to doubleArrayOf(0.4, kotlin.math.sqrt(0.84)))
+        val paths = CausalPathRetriever(builder, restrictToExpandedSubgraph = true)
+        val semantic = mockk<SemanticRetriever>()
+        every { semantic.searchWithScores(any(), any()) } returns listOf("Rainfall reported" to 0.9, "Rainfall and flooding" to 0.7)
+        val retriever =
+            HybridRetriever(
+                semanticRetriever = semantic,
+                graphRetriever = paths,
+                semanticWeight = 0.9,
+                causalWeight = 0.9,
+                bm25Weight = 0.2,
+                dynamicWeightingEnabled = true,
+                gatingPathScale = 4.0,
+                causalDiscovery = paths::discoverForWeighting,
+            )
+        val details = retriever.retrieveWithDetails("weather", 2).first().getValue("details") as Map<*, *>
+        val diagnostics = details["weight_diagnostics"] as Map<*, *>
+        assertEquals(4, diagnostics["path_count"])
+        assertEquals(1.0, diagnostics["path_count_norm"])
+        assertEquals(2.0 / 5, diagnostics["node_coverage"])
+        assertEquals(0.5, diagnostics["ambiguity"] as Double, 1e-12)
+        val causal = 0.8 / (1.0 + kotlin.math.exp(-(2.0 + 2.0 * 2 / 5 - 1.5 * 0.5 - 0.5)))
+        assertEquals(causal, details["causal_weight"] as Double, 1e-12)
+        assertEquals(0.8 - causal, details["semantic_weight"] as Double, 1e-12)
+        assertEquals(0.2, details["bm25_weight"])
+        io.mockk.verify(exactly = 1) { encoder.encode("weather") }
+    }
+
+    @Test
+    fun phaseTwoStillUsesTheRelativeSeedMarginAtSmallPositiveScores() {
+        val graph = mockk<CausalPathRetriever>()
+        val semantic = mockk<SemanticRetriever>()
+        every { semantic.searchWithScores(any(), any()) } returns listOf("unrelated passage" to 0.7)
+        every { graph.retrievePathNodeLabels(any()) } returns emptyList()
+        every { graph.retrievePaths(any(), any(), any(), any()) } returns emptyList()
+        val retriever =
+            HybridRetriever(
+                semanticRetriever = semantic,
+                graphRetriever = graph,
+                bm25Weight = 0.1,
+                dynamicWeightingEnabled = true,
+                minCausalMatches = 0,
+                cacheResults = false,
+            )
+        for ((scores, expectedAmbiguity) in listOf(
+            listOf(1e-12, 5e-13) to 0.5,
+            listOf(0.8, 0.8) to 1.0,
+            emptyList<Double>() to 1.0,
+            listOf(0.6) to 0.4,
+        )) {
+            every { graph.retrieveNodes("query", 2, 0.0) } returns scores.mapIndexed { index, score -> "seed $index" to score }
+            val details = retriever.retrieveWithDetails("query", 1).single()["details"] as Map<*, *>
+            val diagnostics = details["weight_diagnostics"] as Map<*, *>
+            assertEquals(expectedAmbiguity, diagnostics["ambiguity"] as Double, 1e-12)
+            val causal = 0.9 / (1.0 + kotlin.math.exp(1.5 * expectedAmbiguity + 0.5))
+            assertEquals(causal, details["causal_weight"] as Double, 1e-12)
+        }
+    }
+
+    @Test
     fun causalEvidenceUsesConnectedNodesInTheTwoHopNeighborhood() {
         val graph = DirectedGraph()
         graph.addEdge("rain", "flood", 1.0)
