@@ -394,7 +394,7 @@ class HybridRetriever(
         }
 
         val pathCountNorm = (causalPaths.size.toDouble() / gatingPathScale).coerceIn(0.0, 1.0)
-        val coveredNodes = matchesByPassage.values.asSequence().flatten().toSet()
+        val coveredNodes = matchesByPassage.values.flatMapTo(mutableSetOf()) { it }
         val nodeCoverage = pathNodes.count { it in coveredNodes }.toDouble() / maxOf(pathNodes.size, 1)
         val ambiguity =
             estimateQueryAmbiguity(closestScores ?: graphRetriever.retrieveNodes(query, topK = 2, threshold = 0.0).map { it.second })
