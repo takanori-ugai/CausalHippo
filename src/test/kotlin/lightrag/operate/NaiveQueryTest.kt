@@ -84,13 +84,25 @@ class NaiveQueryTest {
     fun `reranking falls back on provider failure or unaligned scores and propagates cancellation`() {
         val rows = listOf(mapOf("content" to "A"), mapOf("content" to "B"))
         val param = QueryParam(chunkTopK = 1)
+        val config = mapOf("min_rerank_score" to 2.0)
+        assertEquals(rows.take(1), rankChunks("query", rows, param, config))
         for (model in listOf(
             ScoringModel { _, _ -> error("provider unavailable") },
             ScoringModel { _, _ -> Response.from(listOf(0.9)) },
             ScoringModel { _, _ -> Response.from(listOf(Double.NaN, Double.NEGATIVE_INFINITY)) },
         )) {
-            assertEquals(rows.take(1), rankChunks("query", rows, param, mapOf("rerank_model_func" to model)))
+            assertEquals(rows.take(1), rankChunks("query", rows, param, config + ("rerank_model_func" to model)))
         }
+        val scorer = ScoringModel { _, _ -> Response.from(listOf(1.0, 3.0)) }
+        assertEquals(
+            listOf(rows[1] + ("rerank_score" to 3.0)),
+            rankChunks(
+                "query",
+                rows,
+                param.copy(chunkTopK = 2),
+                config + ("rerank_model_func" to scorer),
+            ),
+        )
         val cancelled = ScoringModel { _, _ -> throw kotlinx.coroutines.CancellationException("cancelled") }
         kotlin.test.assertFailsWith<kotlinx.coroutines.CancellationException> {
             rankChunks("query", rows, param, mapOf("rerank_model_func" to cancelled))

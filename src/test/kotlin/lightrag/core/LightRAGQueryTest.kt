@@ -131,6 +131,9 @@ class LightRAGQueryTest {
                 val updated = rag.aquery("question", param)?.content.orEmpty()
                 assertTrue(updated.contains("updated"))
                 assertFalse(updated.contains("linked evidence"))
+                graph.upsertEdge("Alice", "Bob", mapOf("source_id" to "c", "description" to "edge with provenance"))
+                val fromEdge = rag.aquery("question", QueryParam(mode = "global", onlyNeedContext = true, hlKeywords = listOf("topic")))
+                assertTrue(fromEdge?.content.orEmpty().contains("linked evidence"))
                 session.graph("lightrag_graph").restore(
                     shared.rag.spi.persistence
                         .GraphSnapshot(),

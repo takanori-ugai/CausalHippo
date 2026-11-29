@@ -25,7 +25,10 @@ internal fun rankChunks(
                 // The scoring API returns one score per input, in input order.
                 if (scores.size == chunks.size) {
                     val scored = chunks.indices.filter { scores[it]?.isFinite() == true }.sortedByDescending { scores[it] }
-                    if (scored.isNotEmpty()) ranked = scored.map { chunks[it] + ("rerank_score" to scores[it]) }
+                    if (scored.isNotEmpty()) {
+                        val minimum = (config["min_rerank_score"] as? Number)?.toDouble() ?: 0.5
+                        ranked = scored.filter { minimum <= 0 || scores[it] >= minimum }.map { chunks[it] + ("rerank_score" to scores[it]) }
+                    }
                 }
             } catch (ex: CancellationException) {
                 throw ex
@@ -33,8 +36,6 @@ internal fun rankChunks(
                 logger.warn(ex) { "LightRAG chunk reranking failed. Keeping retrieval order." }
             }
         }
-        val minimum = (config["min_rerank_score"] as? Number)?.toDouble() ?: 0.5
-        if (minimum > 0) ranked = ranked.filter { ((it["rerank_score"] as? Number)?.toDouble() ?: 1.0) >= minimum }
     }
     return if (param.chunkTopK > 0) ranked.take(param.chunkTopK) else ranked
 }

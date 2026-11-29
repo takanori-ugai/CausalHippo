@@ -414,7 +414,10 @@ class LightRAG(
             val edgeMap = asStringMap(rawEdge)
             val source = requireNotNull(edgeSource(edgeMap)) { "Missing snapshot edge source" }
             val target = requireNotNull(edgeTarget(edgeMap)) { "Missing snapshot edge target" }
-            val edgeData = edgeStorageData(edgeMap, source, target)
+            // Legacy snapshots can use source_id for the endpoint itself.
+            val legacyEndpoint = edgeMap["source"]?.toString().isNullOrBlank() && edgeMap["src_id"]?.toString().isNullOrBlank()
+            val properties = if (legacyEndpoint) edgeMap - "source_id" else edgeMap
+            val edgeData = edgeStorageData(properties, source, target)
 
             storageManager.chunkEntityRelationGraph.upsertEdge(source, target, edgeData)
 
@@ -962,7 +965,6 @@ class LightRAG(
         edgeData.remove("type")
         edgeData.remove("source")
         edgeData.remove("target")
-        edgeData.remove("source_id")
         edgeData.remove("target_id")
         edgeData.remove("src_id")
         edgeData.remove("tgt_id")
