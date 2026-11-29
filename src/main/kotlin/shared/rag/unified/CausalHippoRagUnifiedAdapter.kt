@@ -2,6 +2,7 @@ package shared.rag.unified
 
 import causalhippo.CausalHippoQueryParam
 import causalhippo.CausalHippoRAG
+import kotlinx.coroutines.runBlocking
 
 /**
  * Unified adapter for CausalHippoRAG.
@@ -38,18 +39,13 @@ class CausalHippoRagUnifiedAdapter(
     override fun query(
         query: String,
         param: UnifiedQuery,
-    ): UnifiedResponse =
-        delegate
-            .query(
-                query,
-                buildParam(param),
-            ).toUnifiedResponse(param, collectUnsupported(param, capabilities))
+    ): UnifiedResponse = runBlocking { aquery(query, param) }
 
     override suspend fun aquery(
         query: String,
         param: UnifiedQuery,
     ): UnifiedResponse {
-        if (!param.includeAnswer && !param.includeContext && !param.includeGraphPaths) {
+        if (!param.includeAnswer && !param.includeContext && !param.includeReferences && !param.includeGraphPaths) {
             return UnifiedResponse(
                 metadata =
                     buildMetadata(
@@ -68,7 +64,7 @@ class CausalHippoRagUnifiedAdapter(
         CausalHippoQueryParam(
             topK = query.coercedTopK(),
             maxPaths = query.intExtra("maxPaths", 3).coerceAtLeast(0),
-            onlyNeedContext = !query.includeAnswer && query.includeContext,
+            onlyNeedContext = !query.includeAnswer && (query.includeContext || query.includeReferences),
             onlyNeedCausalPaths = !query.includeAnswer && query.includeGraphPaths,
         )
 
@@ -81,7 +77,7 @@ class CausalHippoRagUnifiedAdapter(
         return UnifiedResponse(
             answer = answer.takeIf { query.includeAnswer && it.isNotBlank() },
             context = textContextItems(selectedContext),
-            references = if (query.includeReferences) textReferences(selectedContext) else emptyList(),
+            references = if (query.includeReferences) textReferences(context) else emptyList(),
             graphPaths = selectedPaths,
             metadata =
                 buildMetadata(

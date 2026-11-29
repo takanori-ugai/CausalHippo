@@ -694,6 +694,55 @@ class HybridIntegrityTest {
         }
 
     @Test
+    fun multilineQuestionReachesBothEncodersAndTheAnswerPromptVerbatim() =
+        fixture { config, hippo, encoder ->
+            val question = "  なぜ洪水？\nWhy rainfall?  "
+            every { anyConstructed<LLMInterface>().generate(any(), any(), any(), any(), any(), any()) } answers {
+                if ("TEXT:\n" in firstArg<String>()) """[{"cause":"rainfall","relation":"causes","effect":"flooding"}]""" else "answer"
+            }
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            pipeline.index(listOf(first))
+            val result = pipeline.runWithContext(question)
+            assertEquals(listOf(first), result.context)
+            io.mockk.verify { encoder.batchEncode(listOf(question), null, true) }
+            io.mockk.verify { encoder.batchEncode(listOf(question), hipporag.prompts.getQueryInstruction("query_to_passage"), true) }
+            io.mockk.verify {
+                anyConstructed<LLMInterface>().generate(
+                    match { "Question: $question\n" in it },
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                    any(),
+                )
+            }
+            val details =
+                pipeline.hybridRetriever
+                    .retrieveWithDetails(question)
+                    .single()
+                    .getValue("details") as Map<*, *>
+            assertTrue(details["bm25_score"] as Double > 0.0)
+        }
+
+    @Test
+    fun blankQuestionsReturnNoEvidenceAndSkipModelCalls() =
+        fixture { config, hippo, encoder ->
+            val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo)
+            pipeline.index(listOf(first))
+            io.mockk.clearMocks(encoder, answers = false)
+            for (blank in listOf("", " \t\n　")) {
+                assertTrue(pipeline.retrieveContext(blank).isEmpty())
+                assertTrue(pipeline.retrieveCausalPaths(blank).isEmpty())
+                val result = pipeline.runWithContext(blank)
+                assertTrue(result.context.isEmpty() && result.causalPaths.isEmpty() && result.answer.isEmpty())
+            }
+            io.mockk.verify(exactly = 0) { encoder.batchEncode(any(), any(), any()) }
+            io.mockk.verify(exactly = 0) {
+                anyConstructed<LLMInterface>().generate(match { "Context passages:" in it }, any(), any(), any(), any(), any())
+            }
+        }
+
+    @Test
     fun finalAnswerRequestsKeepGroundingInstructionsAndTheSelectedOutputFormat() =
         fixture { config, hippo, _ ->
             val question = "Does rain cause heat?"

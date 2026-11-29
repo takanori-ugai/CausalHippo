@@ -263,7 +263,7 @@ class CausalHippoPipeline(
     fun retrieveCausalPaths(
         query: String,
         maxPaths: Int = 3,
-    ): List<List<String>> = current.paths.retrievePaths(query, maxPaths = maxPaths.coerceAtLeast(0))
+    ): List<List<String>> = if (query.isBlank()) emptyList() else current.paths.retrievePaths(query, maxPaths = maxPaths.coerceAtLeast(0))
 
     @Synchronized
     internal fun preparePrompt(
@@ -271,14 +271,16 @@ class CausalHippoPipeline(
         topK: Int,
         maxPaths: Int,
         summarize: Boolean,
-    ): PromptBuilder.BudgetedPrompt =
-        promptBuilder.buildCausalHippoPrompt(
+    ): PromptBuilder.BudgetedPrompt {
+        if (query.isBlank()) return PromptBuilder.BudgetedPrompt("", emptyList(), emptyList())
+        return promptBuilder.buildCausalHippoPrompt(
             query,
             current.hybrid.retrieve(query, topK = topK.coerceAtLeast(1)),
             current.paths.retrieveContextPaths(query, maxPaths),
             effectivePromptContextTokenBudget,
             summarize,
         )
+    }
 
     @Synchronized
     fun runWithContext(
@@ -287,7 +289,7 @@ class CausalHippoPipeline(
         maxPaths: Int = 3,
     ): CausalRagRunResult {
         val evidence = preparePrompt(query, topK, maxPaths, summarize = true)
-        val answer = llm.generateCausalHippoAnswer(evidence.text, effectiveTemplateStyle)
+        val answer = if (evidence.text.isEmpty()) "" else llm.generateCausalHippoAnswer(evidence.text, effectiveTemplateStyle)
         return CausalRagRunResult(answer, evidence.passages, evidence.paths)
     }
 
