@@ -25,12 +25,9 @@ import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
-import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Base64
-import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.math.max
 import kotlin.math.min
@@ -73,27 +70,43 @@ class KTBuilder(
     private val schemaFile: Path = resolvePath(schemaPath)
     private val tokenizer: Encoding = TOKENIZER_REGISTRY.getEncoding(EncodingType.CL100K_BASE)
 
-    fun buildKnowledgeGraph(corpusPath: String): List<GraphRelationship> {
+    fun buildKnowledgeGraph(
+        corpusPath: String,
+        corpusBytes: ByteArray? = null,
+    ): List<GraphRelationship> {
         require(datasetName.isNotBlank()) { "datasetName must not be blank" }
         require(schemaPath.isNotBlank()) { "schemaPath must not be blank" }
         require(corpusPath.isNotBlank()) { "corpusPath must not be blank" }
         require(mode.isNotBlank()) { "mode must not be blank" }
 
         val corpusFile = resolvePath(corpusPath)
-        require(corpusFile.exists()) { "Corpus file not found: $corpusFile" }
+        require(corpusBytes != null || corpusFile.exists()) { "Corpus file not found: $corpusFile" }
 
-        val documents = loadDocuments(corpusFile)
+        val documents = loadDocuments(corpusFile, corpusBytes)
         val chunks = createChunks(documents)
 
         val extractions = extractChunks(chunks)
         val relationships = buildRelationships(extractions)
-        if (mode == "agent") persistSchemaAdditions(extractions.map { it.second.newSchemaTypes })
-        DatasetArtifacts.publish(
-            graph = resolveOutputPath(config.output.graphsDir).resolve("${datasetName}_new.json"),
-            graphBytes = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(relationships),
-            chunks = resolveOutputPath(config.output.chunksDir).resolve("$datasetName.txt"),
-            chunkBytes = serializeChunks(chunks).toByteArray(Charsets.UTF_8),
-        )
+        val graph = resolveOutputPath(config.output.graphsDir).resolve("${datasetName}_new.json")
+        val chunkFile = resolveOutputPath(config.output.chunksDir).resolve("$datasetName.txt")
+        val files =
+            linkedMapOf(
+                graph to mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(relationships),
+                chunkFile to serializeChunks(chunks).toByteArray(Charsets.UTF_8),
+            )
+        if (corpusBytes != null) files[corpusFile] = corpusBytes
+        val additions = if (mode == "agent") extractions.map { it.second.newSchemaTypes } else emptyList()
+        if (additions.any { it.isNotEmpty() }) {
+            synchronized(schemaWriteLock) {
+                val current = loadSchema(schemaFile)
+                var changed = false
+                for (types in additions) changed = mergeSchemaTypes(current, types) || changed
+                if (changed) files[schemaFile] = mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(current)
+                DatasetArtifacts.publishFiles(graph, files)
+            }
+        } else {
+            DatasetArtifacts.publishFiles(graph, files)
+        }
 
         logger.info {
             "Knowledge graph built for '$datasetName' with ${relationships.size} relation(s) and ${chunks.size} chunk(s)"
@@ -110,8 +123,11 @@ class KTBuilder(
         return mapper.readValue(schemaFile.toFile(), object : TypeReference<MutableMap<String, Any?>>() {})
     }
 
-    private fun loadDocuments(corpusFile: Path): List<Map<String, Any?>> {
-        val root = mapper.readTree(corpusFile.toFile())
+    private fun loadDocuments(
+        corpusFile: Path,
+        corpusBytes: ByteArray?,
+    ): List<Map<String, Any?>> {
+        val root = if (corpusBytes != null) mapper.readTree(corpusBytes) else mapper.readTree(corpusFile.toFile())
 
         return when {
             root.isArray -> {
@@ -831,25 +847,6 @@ class KTBuilder(
                 emptyList()
             }
         }
-
-    private fun persistSchemaAdditions(additions: List<Map<String, List<String>>>) {
-        if (additions.none { it.isNotEmpty() }) return
-        synchronized(schemaWriteLock) {
-            val current = loadSchema(schemaFile)
-            var changed = false
-            for (types in additions) changed = mergeSchemaTypes(current, types) || changed
-            if (!changed) return
-            val target = schemaFile.toAbsolutePath()
-            target.parent.createDirectories()
-            val staged = Files.createTempFile(target.parent, ".schema-", ".tmp")
-            try {
-                mapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), current)
-                Files.move(staged, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            } finally {
-                Files.deleteIfExists(staged)
-            }
-        }
-    }
 
     private fun mergeSchemaTypes(
         schema: MutableMap<String, Any?>,

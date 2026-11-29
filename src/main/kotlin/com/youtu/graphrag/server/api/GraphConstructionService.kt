@@ -51,24 +51,30 @@ class GraphConstructionService(
         return datasetName
     }
 
-    fun constructGraph(datasetName: String): GraphConstructionResult {
+    fun constructGraph(
+        datasetName: String,
+        uploadedCorpus: ByteArray? = null,
+    ): GraphConstructionResult {
         val safeDatasetName = requireSafeDatasetName(datasetName)
 
         val corpusPath =
-            resolveCorpusPathWithDemoFallback(safeDatasetName)
-                ?: throw DatasetNotFoundException("Dataset not found")
+            if (uploadedCorpus != null) {
+                rootDir.resolve("data/uploaded/$safeDatasetName/corpus.json")
+            } else {
+                resolveCorpusPathWithDemoFallback(safeDatasetName) ?: throw DatasetNotFoundException("Dataset not found")
+            }
         val schemaPath = resolveSchemaPath(safeDatasetName)
 
         val builder =
             KTBuilder(
                 datasetName = safeDatasetName,
-                schemaPath = schemaPath.toString(),
+                schemaPath = schemaPath.toAbsolutePath().toString(),
                 mode = config.construction.mode,
                 config = config,
                 rootDir = rootDir,
             )
 
-        builder.buildKnowledgeGraph(corpusPath.toString())
+        builder.buildKnowledgeGraph(corpusPath.toAbsolutePath().toString(), uploadedCorpus)
         DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
         val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
 
@@ -90,13 +96,13 @@ class GraphConstructionService(
         val builder =
             KTBuilder(
                 datasetName = safeDatasetName,
-                schemaPath = schemaPath.toString(),
+                schemaPath = schemaPath.toAbsolutePath().toString(),
                 mode = config.construction.mode,
                 config = config,
                 rootDir = rootDir,
             )
 
-        builder.buildKnowledgeGraph(corpusPath.toString())
+        builder.buildKnowledgeGraph(corpusPath.toAbsolutePath().toString())
         DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
         val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
 
@@ -128,13 +134,10 @@ class GraphConstructionService(
 
     fun clearCacheFiles(datasetName: String) {
         val safeDatasetName = requireSafeDatasetName(datasetName)
-        deleteRecursivelyIfExists(cacheDir.resolve(safeDatasetName))
-        deleteRecursivelyIfExists(chunksDir.resolve("$safeDatasetName.txt"))
-        deleteRecursivelyIfExists(graphsDir.resolve("${safeDatasetName}_new.json"))
-
-        deleteDatasetPrefixEntries(logsDir, safeDatasetName)
-        deleteDatasetPrefixEntries(chunksDir, safeDatasetName)
-        deleteDatasetPrefixEntries(graphsDir, safeDatasetName)
+        val graph = graphsDir.resolve("${safeDatasetName}_new.json")
+        val chunks = chunksDir.resolve("$safeDatasetName.txt")
+        DatasetArtifacts.invalidateCaches(safeDatasetName, cacheDir, logsDir, graphsDir, chunksDir)
+        DatasetArtifacts.publishFiles(graph, mapOf(chunks to null, graph to null))
     }
 
     private fun resolveCorpusPathWithDemoFallback(datasetName: String): Path? {
@@ -257,36 +260,6 @@ class GraphConstructionService(
                     },
             ),
         )
-    }
-
-    private fun deleteDatasetPrefixEntries(
-        directory: Path,
-        datasetName: String,
-    ) {
-        if (!directory.exists() || !directory.isDirectory()) {
-            return
-        }
-
-        val prefix = "${datasetName}_"
-        directory.listDirectoryEntries().forEach { entry ->
-            if (entry.name.startsWith(prefix)) {
-                deleteRecursivelyIfExists(entry)
-            }
-        }
-    }
-
-    private fun deleteRecursivelyIfExists(path: Path) {
-        if (!path.exists()) {
-            return
-        }
-
-        if (path.isDirectory()) {
-            path.listDirectoryEntries().forEach { child ->
-                deleteRecursivelyIfExists(child)
-            }
-        }
-
-        path.deleteIfExists()
     }
 
     private fun resolveConfiguredPath(configuredPath: String): Path {

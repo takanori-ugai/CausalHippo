@@ -89,9 +89,9 @@ class QuestionAnsweringService(
         val ktRetriever =
             KTRetriever.createAndBuild(
                 datasetName = safeDatasetName,
-                graphPath = graphPath.toString(),
+                graphPath = graphPath.toAbsolutePath().toString(),
                 recallPaths = config.retrieval.recallPaths,
-                schemaPath = schemaPath.toString(),
+                schemaPath = schemaPath.toAbsolutePath().toString(),
                 topK = config.retrieval.topKFilter,
                 mode = config.triggers.mode,
                 config = config,

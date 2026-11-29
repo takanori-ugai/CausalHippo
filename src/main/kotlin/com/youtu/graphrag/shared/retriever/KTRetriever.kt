@@ -19,7 +19,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import tools.jackson.core.type.TypeReference
 import tools.jackson.databind.ObjectMapper
 import tools.jackson.module.kotlin.jacksonObjectMapper
+import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.HexFormat
 import java.util.Locale
@@ -1174,19 +1176,32 @@ private class IndexBuilder(
                     inputHashes = hashes,
                     vectors = vectorsByKey.mapValues { (_, vector) -> vector.toList() },
                 )
-            mapper.writerWithDefaultPrettyPrinter().writeValue(cachePath.toFile(), cacheFile)
+            replaceCacheFile(cachePath) { temp -> mapper.writerWithDefaultPrettyPrinter().writeValue(temp.toFile(), cacheFile) }
         }.onFailure { error ->
             logger.warn(error) { "Failed to persist embedding cache to $cachePath" }
         }
 
         runCatching {
-            NpzEmbeddingCache.write(
-                path = cacheNpzPath,
-                vectorsByKey = vectorsByKey,
-                expectedDimensions = embedder.dimensions,
-            )
+            replaceCacheFile(cacheNpzPath) { temp ->
+                NpzEmbeddingCache.write(temp, vectorsByKey, embedder.dimensions)
+            }
         }.onFailure { error ->
             logger.warn(error) { "Failed to persist NPZ embedding cache to $cacheNpzPath" }
+        }
+    }
+
+    private fun replaceCacheFile(
+        path: Path,
+        write: (Path) -> Unit,
+    ) {
+        val parent = path.toAbsolutePath().parent
+        Files.createDirectories(parent)
+        val staged = Files.createTempFile(parent, ".embedding-", ".tmp")
+        try {
+            write(staged)
+            Files.move(staged, path, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(staged)
         }
     }
 

@@ -123,6 +123,9 @@ class YoutuRagUnifiedAdapterTest {
             [{"start_node":{"label":"Person","properties":{"name":"Alice"}},"relation":"leads",
               "end_node":{"label":"Project","properties":{"name":"Apollo"}}}]
             """.trimIndent()
+        val schema = """{"Nodes":["Astronaut"],"Relations":["leads"]}"""
+        Files.createDirectories(fixture.resolve("schemas"))
+        Files.writeString(fixture.resolve("schemas/sample.json"), schema)
         val chunks = "id: 1\tChunk: Alice leads Apollo.\n"
         Files.writeString(fixture.resolve("sample_new.json"), graph)
         Files.writeString(fixture.resolve("sample.txt"), chunks)
@@ -146,6 +149,7 @@ class YoutuRagUnifiedAdapterTest {
                 val files = session.kv("youturag_sample_files")
                 assertEquals(graph, files.get("graph_json"))
                 assertEquals(chunks, files.get("chunks_text"))
+                assertEquals(schema, files.get("schema_json"))
                 assertEquals(
                     1,
                     session
@@ -160,6 +164,7 @@ class YoutuRagUnifiedAdapterTest {
                 val response = reader.query("Who leads Apollo?", UnifiedQuery(mode = UnifiedMode.NAIVE, topK = 2))
                 assertEquals("unavailable", response.metadata["answerStatus"])
                 assertEquals(null, response.answer)
+                assertEquals(schema, Files.readString(readerRoot.resolve("schemas/sample.json")))
                 assertEquals(chunks, Files.readString(readerRoot.resolve("output/chunks/sample.txt")))
                 assertTrue(Files.isRegularFile(readerRoot.resolve("data/uploaded/sample/corpus.json")))
 
@@ -170,9 +175,20 @@ class YoutuRagUnifiedAdapterTest {
                 assertEquals(graph, Files.readString(checkpoint.resolve("sample_new.json")))
                 assertEquals(chunks, Files.readString(checkpoint.resolve("sample.txt")))
                 assertTrue(Files.exists(root.resolve("checkpoint.unified_spi/manifest.json")))
+                assertEquals(schema, Files.readString(checkpoint.resolve("schemas/sample.json")))
+                // The checkpoint supplies the graph even when a stale loose chunk file remains.
+                for (name in listOf("sample_new.json", "corpus.json", "schemas/sample.json", "sample.snapshot-version")) {
+                    Files.delete(checkpoint.resolve(name))
+                }
+                Files.writeString(checkpoint.resolve("sample.txt"), "stale loose chunk")
                 reader.drop()
                 assertTrue(files.snapshot().entries.isEmpty())
+                Files.writeString(readerRoot.resolve("output/graphs/sample_new.json"), "[]")
+                Files.writeString(readerRoot.resolve("schemas/sample.json"), "{}")
                 reader.loadGraph(checkpoint.toString())
+                assertEquals(schema, Files.readString(readerRoot.resolve("schemas/sample.json")))
+                assertEquals(graph, Files.readString(readerRoot.resolve("output/graphs/sample_new.json")))
+                assertEquals(chunks, Files.readString(readerRoot.resolve("output/chunks/sample.txt")))
                 assertEquals("before checkpoint", session.kv("checkpoint-probe").get("marker"))
                 assertEquals(graph, session.kv("youturag_sample_files").get("graph_json"))
                 assertEquals(
@@ -201,7 +217,11 @@ class YoutuRagUnifiedAdapterTest {
             Files.createDirectories(localChunks.parent)
             Files.writeString(localChunks, "previous generation")
 
+            val corpus = root.resolve("data/uploaded/sample/corpus.json")
+            Files.createDirectories(corpus.parent)
+            Files.writeString(corpus, "old corpus")
             adapter.loadGraph(snapshot.toString())
+            assertTrue(Files.notExists(corpus))
 
             assertEquals("", Files.readString(localChunks))
             assertEquals("[]", Files.readString(root.resolve("output/graphs/sample_new.json")))
@@ -282,6 +302,54 @@ class YoutuRagUnifiedAdapterTest {
                 empty.loadGraph(snapshot.toString())
                 assertTrue(Files.notExists(graphs.resolve("empty_new.json")))
             }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `invalid snapshot leaves the published files readable and dropping a dataset preserves its neighbor`() {
+        val root = Files.createTempDirectory("youtu-restore-isolation")
+        try {
+            val config = ConfigManager(writeMinimalYoutuConfig(root).toString())
+            val adapter = YoutuRagUnifiedAdapter(config, datasetName = "sample", rootDir = root)
+            val snapshot = Files.createDirectory(root.resolve("snapshot"))
+            val graph = snapshot.resolve("sample_new.json")
+            Files.writeString(graph, "[]")
+            Files.writeString(snapshot.resolve("sample.txt"), "old chunks")
+            adapter.loadGraph(snapshot.toString())
+            Files.writeString(graph, "{invalid")
+            Files.writeString(snapshot.resolve("sample.txt"), "new chunks")
+            assertFailsWith<tools.jackson.core.JacksonException> { adapter.loadGraph(snapshot.toString()) }
+            assertEquals("[]", Files.readString(root.resolve("output/graphs/sample_new.json")))
+            assertEquals("old chunks", Files.readString(root.resolve("output/chunks/sample.txt")))
+            val neighbor = root.resolve("output/graphs/sample_two_new.json")
+            val neighborChunks = root.resolve("output/chunks/sample_two.txt")
+            Files.writeString(neighbor, "[]")
+            Files.writeString(neighborChunks, "neighbor")
+            adapter.drop()
+            assertEquals("[]", Files.readString(neighbor))
+            assertEquals("neighbor", Files.readString(neighborChunks))
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `a saved empty dataset restores over a populated dataset`() {
+        val root = Files.createTempDirectory("youtu-empty-restore")
+        try {
+            val adapter = YoutuRagUnifiedAdapter(ConfigManager(writeMinimalYoutuConfig(root).toString()), "sample", root)
+            val snapshot = root.resolve("snapshot")
+            adapter.saveGraph(snapshot.toString())
+            val graph = root.resolve("output/graphs/sample_new.json")
+            val chunks = root.resolve("output/chunks/sample.txt")
+            Files.createDirectories(graph.parent)
+            Files.createDirectories(chunks.parent)
+            Files.writeString(graph, "[]")
+            Files.writeString(chunks, "later generation")
+            adapter.loadGraph(snapshot.toString())
+            assertTrue(Files.notExists(graph) && Files.notExists(chunks))
         } finally {
             root.toFile().deleteRecursively()
         }
