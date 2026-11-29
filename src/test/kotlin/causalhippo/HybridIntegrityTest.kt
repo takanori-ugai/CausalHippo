@@ -2,6 +2,7 @@ package causalhippo
 
 import causalrag.causalgraph.builder.CausalGraphBuilder
 import causalrag.causalgraph.graph.DirectedGraph
+import causalrag.causalgraph.retriever.CausalDiscovery
 import causalrag.causalgraph.retriever.CausalPathRetriever
 import causalrag.generator.llm.LLMInterface
 import causalrag.generator.promptbuilder.PromptBuilder
@@ -132,6 +133,66 @@ class HybridIntegrityTest {
             assertEquals(expectedAmbiguity, diagnostics["ambiguity"] as Double, 1e-12)
             val causal = 0.9 / (1.0 + kotlin.math.exp(1.5 * expectedAmbiguity + 0.5))
             assertEquals(causal, details["causal_weight"] as Double, 1e-12)
+        }
+    }
+
+    @Test
+    fun phaseThreeTransfersOnlyTheUnconfirmedCausalWeightToSemanticRetrieval() {
+        val semantic = mockk<SemanticRetriever>()
+        every { semantic.searchWithScores(any(), any()) } returns listOf("candidate" to 0.9)
+        val nodes = listOf("rain", "runoff", "flood", "erosion", "damage", "delay", "loss")
+        val paths = listOf(listOf("rain", "runoff"), listOf("rain", "flood"), listOf("runoff", "flood"), listOf("flood", "damage"))
+        for ((counts, expectedConfidence) in listOf(
+            (0 to 0) to 0.0,
+            (2 to 1) to (1.0 / 3),
+            (6 to 1) to (2.0 / 3),
+            (3 to 3) to 0.75,
+            (7 to 4) to 1.0,
+        )) {
+            val retriever =
+                HybridRetriever(
+                    semanticRetriever = semantic,
+                    graphRetriever = mockk(),
+                    semanticWeight = 0.4,
+                    causalWeight = 0.5,
+                    bm25Weight = 0.1,
+                    minCausalMatches = 0,
+                    confidenceBasedSwitchEnabled = true,
+                    causalDiscovery = { _, limit ->
+                        CausalDiscovery(nodes.take(counts.first), paths.take(counts.second).take(limit), emptyList())
+                    },
+                )
+            val details = retriever.retrieveWithDetails("query", 1).single()["details"] as Map<*, *>
+            val diagnostics = details["weight_diagnostics"] as Map<*, *>
+            assertEquals(expectedConfidence, diagnostics["causal_confidence"] as Double, 1e-12)
+            assertEquals(0.5 * expectedConfidence, details["causal_weight"] as Double, 1e-12)
+            assertEquals(0.4 + 0.5 * (1.0 - expectedConfidence), details["semantic_weight"] as Double, 1e-12)
+            assertEquals(0.1, details["bm25_weight"])
+        }
+    }
+
+    @Test
+    fun phaseThreeCanSaturateAboveThePhaseTwoPathLimit() {
+        val semantic = mockk<SemanticRetriever>()
+        every { semantic.searchWithScores(any(), any()) } returns listOf("rain" to 1.0)
+        val effects = listOf("runoff", "flood", "erosion", "damage", "delay")
+        for (dynamic in listOf(false, true)) {
+            val retriever =
+                HybridRetriever(
+                    semanticRetriever = semantic,
+                    graphRetriever = mockk(),
+                    minCausalMatches = 0,
+                    confidencePathTarget = 4.5,
+                    confidenceBasedSwitchEnabled = true,
+                    dynamicWeightingEnabled = dynamic,
+                    causalDiscovery = { _, limit ->
+                        CausalDiscovery(listOf("rain") + effects, effects.take(limit).map { listOf("rain", it) }, listOf(1.0, 0.5))
+                    },
+                )
+            val details = retriever.retrieveWithDetails("query", 1).single()["details"] as Map<*, *>
+            val diagnostics = details["weight_diagnostics"] as Map<*, *>
+            assertEquals(1.0, diagnostics["causal_path_confidence"])
+            assertEquals(1.0, diagnostics["causal_confidence"])
         }
     }
 

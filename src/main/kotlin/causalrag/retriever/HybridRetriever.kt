@@ -5,6 +5,7 @@ import causalrag.causalgraph.retriever.CausalPathRetriever
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.util.Collections
 import java.util.LinkedHashMap
+import kotlin.math.ceil
 
 private val logger = KotlinLogging.logger {}
 
@@ -92,7 +93,7 @@ class HybridRetriever(
         require(twoPassAgreementBlend in 0.0..1.0) { "twoPassAgreementBlend must be within [0, 1]." }
         require(twoPassTopKMultiplier > 0) { "twoPassTopKMultiplier must be positive." }
         require(confidenceNodeTarget > 0.0) { "confidenceNodeTarget must be positive." }
-        require(confidencePathTarget > 0.0) { "confidencePathTarget must be positive." }
+        require(confidencePathTarget.isFinite() && confidencePathTarget > 0.0) { "confidencePathTarget must be finite and positive." }
         val total = semanticWeight + causalWeight + bm25Weight
         require(total > 0.0) { "Sum of semanticWeight, causalWeight, and bm25Weight must be positive." }
         if (dynamicWeightingEnabled) {
@@ -237,7 +238,12 @@ class HybridRetriever(
             return emptyList()
         }
 
-        val pathLimit = if (dynamicWeightingEnabled) maxOf(3, kotlin.math.ceil(gatingPathScale).toInt()) else 3
+        val pathLimit =
+            maxOf(
+                3,
+                if (dynamicWeightingEnabled) ceil(gatingPathScale).toInt() else 0,
+                if (confidenceBasedSwitchEnabled) ceil(confidencePathTarget).toInt() else 0,
+            )
         val discovery = causalDiscovery?.invoke(query, pathLimit)
         val pathNodes =
             discovery?.nodeLabels
