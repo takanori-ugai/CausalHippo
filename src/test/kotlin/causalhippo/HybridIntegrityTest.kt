@@ -594,6 +594,32 @@ class HybridIntegrityTest {
         }
 
     @Test
+    fun finalAnswerRequestsKeepGroundingInstructionsAndTheSelectedOutputFormat() =
+        fixture { config, hippo, _ ->
+            val question = "Does rain cause heat?"
+            for ((style, ending) in listOf(
+                "detailed" to "Answer (explain the causal relationships that lead to your conclusion):",
+                "detailed_musique" to "Final answer:",
+                "experiments" to "JSON response:",
+            )) {
+                val pipeline = CausalHippoPipeline(configPath = config, hippoConfig = hippo, templateStyle = style)
+                pipeline.runWithContext(question)
+                io.mockk.verify(exactly = 1) {
+                    anyConstructed<LLMInterface>().generate(
+                        match {
+                            question in it && "correlation alone" in it && "unknown" in it && it.trimEnd().endsWith(ending)
+                        },
+                        0.0,
+                        800,
+                        false,
+                        style == "experiments",
+                        false,
+                    )
+                }
+            }
+        }
+
+    @Test
     fun contextPreservesPreventiveRelationsInBothSummaryAndAnswerInputs() =
         fixture { config, hippo, _ ->
             val prompts = mutableListOf<String>()
@@ -612,6 +638,9 @@ class HybridIntegrityTest {
             val answer = pipeline.runWithContext("drainage", 5, 1)
             assertEquals(raw.paths, answer.causalPaths)
             assertEquals(raw.passages, answer.context)
+            io.mockk.verify(exactly = 1) {
+                anyConstructed<LLMInterface>().generate(match { it.startsWith("Summarize") && edge in it }, 0.0, 150, false, false, false)
+            }
             assertTrue(prompts.size >= 2 && prompts.all { edge in it })
             assertFalse(prompts.last().contains("Drainage leads to flooding", ignoreCase = true))
         }

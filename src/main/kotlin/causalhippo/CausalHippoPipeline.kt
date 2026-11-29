@@ -2,6 +2,7 @@ package causalhippo
 
 import causalrag.CausalRagRunResult
 import causalrag.causalgraph.builder.CausalGraphBuilder
+import causalrag.causalgraph.retriever.CausalContextPath
 import causalrag.causalgraph.retriever.CausalPathRetriever
 import causalrag.generator.llm.LLMInterface
 import causalrag.generator.promptbuilder.PromptBuilder
@@ -25,7 +26,35 @@ import shared.rag.IndexingReport
 import java.nio.file.Files
 import java.nio.file.Path
 
+private const val ANSWER_TEMPERATURE = 0.0
+private const val ANSWER_INSTRUCTIONS =
+    "Ground the answer in the retrieved passages and directed relationships. Preserve the direction and meaning of each predicate. " +
+        "For causal questions, correlation alone is insufficient. For factual questions, a passage can support the answer on its own. " +
+        "If the evidence is insufficient, give unknown as the answer in the requested format."
+
 private val hippoCaualRagConfigJson = Json { ignoreUnknownKeys = true }
+
+internal fun PromptBuilder.buildCausalHippoPrompt(
+    query: String,
+    passages: List<String>,
+    paths: List<CausalContextPath>,
+    budget: Int,
+    summarize: Boolean,
+): PromptBuilder.BudgetedPrompt =
+    buildBudgetedContext(
+        query,
+        passages,
+        paths,
+        budget,
+        summarize,
+        answerInstructions = ANSWER_INSTRUCTIONS,
+        summaryTemperature = ANSWER_TEMPERATURE,
+    )
+
+internal fun LLMInterface.generateCausalHippoAnswer(
+    prompt: String,
+    templateStyle: String,
+): String = generate(prompt, temperature = ANSWER_TEMPERATURE, jsonMode = templateStyle.equals("experiments", ignoreCase = true))
 
 /**
  * Two-stage QA pipeline that uses HippoRAG for broad candidate recall and CausalRAG for causal validation.
@@ -235,7 +264,7 @@ class CausalHippoPipeline(
         maxPaths: Int,
         summarize: Boolean,
     ): PromptBuilder.BudgetedPrompt =
-        promptBuilder.buildBudgetedContext(
+        promptBuilder.buildCausalHippoPrompt(
             query,
             current.hybrid.retrieve(query, topK = topK.coerceAtLeast(1)),
             current.paths.retrieveContextPaths(query, maxPaths),
@@ -250,7 +279,7 @@ class CausalHippoPipeline(
         maxPaths: Int = 3,
     ): CausalRagRunResult {
         val evidence = preparePrompt(query, topK, maxPaths, summarize = true)
-        val answer = llm.generate(evidence.text, jsonMode = requiresJsonResponseFormat(effectiveTemplateStyle))
+        val answer = llm.generateCausalHippoAnswer(evidence.text, effectiveTemplateStyle)
         return CausalRagRunResult(answer, evidence.passages, evidence.paths)
     }
 
@@ -318,8 +347,6 @@ class CausalHippoPipeline(
             }.map { it.content }
             .filter { it.isNotBlank() }
             .toList()
-
-    private fun requiresJsonResponseFormat(style: String): Boolean = style.equals("experiments", ignoreCase = true)
 }
 
 @Deprecated(

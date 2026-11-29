@@ -14,7 +14,7 @@ Output requirements (strict):
 3. The JSON schema must be:
    {"answer":"<short answer span>","explanation":"<causal explanation>"}
 4. The "answer" field must be the shortest possible answer span.
-5. If no cause is supported by context, set "answer" to "unknown".
+5. If the context does not support an answer to the question, set "answer" to "unknown".
 6. The "explanation" field must briefly explain the causal relationships that support the conclusion.
 
 @if(pathSummaries != null && !pathSummaries.isEmpty())

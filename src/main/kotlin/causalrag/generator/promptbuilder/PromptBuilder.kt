@@ -68,12 +68,18 @@ class PromptBuilder(
         paths: List<CausalContextPath>,
         budget: Int,
         summarize: Boolean,
+        answerInstructions: String = "",
+        summaryTemperature: Double = 0.3,
     ): BudgetedPrompt {
         fun render(
             selectedPassages: List<String>,
             selectedPaths: List<CausalContextPath>,
             summaries: List<String>? = null,
-        ): String = renderPrompt(query, selectedPassages, selectedPaths.map { it.description?.let(::listOf) ?: it.nodes }, null, summaries)
+        ): String {
+            val prompt =
+                renderPrompt(query, selectedPassages, selectedPaths.map { it.description?.let(::listOf) ?: it.nodes }, null, summaries)
+            return if (answerInstructions.isEmpty()) prompt else "$answerInstructions\n\n$prompt"
+        }
 
         val selectedPassages = mutableListOf<String>()
         val selectedPaths = mutableListOf<CausalContextPath>()
@@ -103,7 +109,7 @@ class PromptBuilder(
         }
 
         if (summarize && selectedPaths.isNotEmpty() && llmInterface != null) {
-            val summaries = generateCausalSummaries(selectedPaths, query, budget)
+            val summaries = generateCausalSummaries(selectedPaths, query, budget, summaryTemperature)
             val candidate = render(selectedPassages, selectedPaths, summaries)
             if (countTokensWithJTokKit(candidate) <= budget) prompt = candidate
         }
@@ -157,6 +163,7 @@ class PromptBuilder(
         causalPaths: List<CausalContextPath>,
         query: String,
         budget: Int = Int.MAX_VALUE,
+        temperature: Double = 0.3,
     ): List<String> {
         if (llmInterface == null) return emptyList()
         return try {
@@ -168,7 +175,7 @@ $allPathsText
 
 Provide a concise summary (1-2 sentences) that captures the key causal mechanisms:"""
             if (countTokensWithJTokKit(overviewPrompt) > budget) return emptyList()
-            val overview = llmInterface.generate(overviewPrompt, temperature = 0.3, maxTokens = 150)
+            val overview = llmInterface.generate(overviewPrompt, temperature = temperature, maxTokens = 150)
             if (causalPaths.any { it.description != null }) return listOf(overview.trim())
             val summaries = mutableListOf<String>()
             summaries.add(overview.trim())
@@ -183,7 +190,7 @@ Causal path: $pathText
 
 Write a concise explanation using simple natural language that maintains all the causal relationships:"""
                     if (countTokensWithJTokKit(summaryPrompt) > budget) return emptyList()
-                    summaries.add(llmInterface.generate(summaryPrompt, temperature = 0.3, maxTokens = 100).trim())
+                    summaries.add(llmInterface.generate(summaryPrompt, temperature = temperature, maxTokens = 100).trim())
                 }
             }
             summaries
