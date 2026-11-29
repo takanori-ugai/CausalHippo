@@ -632,6 +632,55 @@ class IndexIntegrityTest {
         }
 
     @Test
+    fun graphAndDprReadersPreserveRankedPassagesAndQuestion() =
+        withRag { config, _ ->
+            val prompts = mutableListOf<String>()
+            val llm = mockk<BaseLLM>()
+            every { llm.infer(any()) } answers {
+                prompts += firstArg<List<hipporag.utils.Message>>().last().content
+                LlmResult("Answer: ok", emptyMap())
+            }
+            every { getLlm(any()) } returns llm
+            val rag = HippoRag(config.copy(qaTopK = 2))
+            val docs = listOf(" Two\nBody 2 ", "One\nBody 1", "Unused")
+            val question = "Which passage?"
+            val ranked = listOf(hipporag.utils.QuerySolution(question, docs))
+            rag.ragQaWithSolutions(ranked)
+            rag.ragQaDprWithSolutions(ranked)
+            val expected =
+                "<prompt_user>\nWikipedia Title:  Two\nBody 2 \n\nWikipedia Title: One\nBody 1\n\nQuestion: $question\nThought: \n</prompt_user>"
+            assertEquals(listOf(expected, expected), prompts)
+        }
+
+    @Test
+    fun zeroQaPassagesInUnifiedFactoryRetainsRetrievalResults() =
+        withRag { config, _ ->
+            val handle =
+                shared.rag.unified.UnifiedRagFactory.create(
+                    shared.rag.unified.RagId.HIPPO_RAG,
+                    overrides = mapOf("saveDir" to config.saveDir, "qaTopK" to 0),
+                )
+            try {
+                handle.rag.upsert(first)
+                val query = UnifiedQuery(mode = UnifiedMode.DPR)
+                val response = handle.rag.query("query", query)
+                assertTrue(response.context.isEmpty())
+                assertTrue(response.references.isEmpty())
+                assertEquals("Alpha", response.answer)
+                assertEquals(
+                    first,
+                    handle.rag
+                        .query("query", query.copy(includeAnswer = false))
+                        .context
+                        .single()
+                        .text,
+                )
+            } finally {
+                handle.close()
+            }
+        }
+
+    @Test
     fun reportsOnlyPassagesIncludedInAnswerPrompt() =
         withRag { config, _ ->
             val rag = HippoRag(config.copy(qaTopK = 1))
