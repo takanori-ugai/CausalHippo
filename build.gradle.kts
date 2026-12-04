@@ -62,7 +62,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
     implementation("io.github.oshai:kotlin-logging-jvm:8.0.7")
-    implementation("com.github.haifengl:smile-core:4.4.2")
+    implementation("com.github.haifengl:smile-core:7.3.0")
     implementation("gg.jte:jte-kotlin:3.2.4")
     implementation("org.apache.commons:commons-math3:3.6.1")
     implementation("org.apache.commons:commons-csv:1.14.1")
