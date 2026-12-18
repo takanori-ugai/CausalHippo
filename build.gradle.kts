@@ -91,7 +91,7 @@ dependencies {
     implementation("org.neo4j.driver:neo4j-java-driver:6.4.0")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.5.0")
     testImplementation("io.mockk:mockk:1.14.12")
-    testImplementation(platform("org.testcontainers:testcontainers-bom:1.21.4"))
+    testImplementation(platform("org.testcontainers:testcontainers-bom:2.0.5"))
     testImplementation("org.testcontainers:mongodb")
     testImplementation("org.testcontainers:neo4j")
 
