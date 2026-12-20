@@ -8,8 +8,8 @@ import org.junit.Assume.assumeTrue
 import org.neo4j.driver.AuthTokens
 import org.neo4j.driver.GraphDatabase
 import org.testcontainers.DockerClientFactory
-import org.testcontainers.containers.MongoDBContainer
-import org.testcontainers.containers.Neo4jContainer
+import org.testcontainers.mongodb.MongoDBContainer
+import org.testcontainers.neo4j.Neo4jContainer
 import org.testcontainers.utility.DockerImageName
 import pathrag.base.BaseVectorStorage
 import pathrag.utils.EmbeddingFunc
@@ -31,7 +31,7 @@ class RelationshipVectorContainerTest {
     @Test
     fun mongoGraphPreservesLegacyEdgesAndCollidingEndpointPairs() =
         runBlocking {
-            MongoDBContainer(DockerImageName.parse("mongo:7.0")).use { mongo ->
+            MongoDBContainer(DockerImageName.parse("mongo:7.0")).withReplicaSet().use { mongo ->
                 mongo.start()
                 val config = mapOf("mongo_uri" to mongo.replicaSetUrl, "mongo_database" to "pathrag")
                 MongoClient.create(mongo.replicaSetUrl).use { client ->
@@ -51,7 +51,7 @@ class RelationshipVectorContainerTest {
     @Test
     fun mongoReplacesAndDeletesOnlyTheRequestedRelationship() =
         runBlocking {
-            MongoDBContainer(DockerImageName.parse("mongo:7.0")).use { mongo ->
+            MongoDBContainer(DockerImageName.parse("mongo:7.0")).withReplicaSet().use { mongo ->
                 mongo.start()
                 val database = "pathrag"
                 val config = mapOf("mongo_uri" to mongo.replicaSetUrl, "mongo_database" to database)

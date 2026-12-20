@@ -3,8 +3,8 @@ package shared.rag.spi.persistence
 import kotlinx.coroutines.runBlocking
 import org.junit.Assume.assumeTrue
 import org.testcontainers.DockerClientFactory
-import org.testcontainers.containers.MongoDBContainer
-import org.testcontainers.containers.Neo4jContainer
+import org.testcontainers.mongodb.MongoDBContainer
+import org.testcontainers.neo4j.Neo4jContainer
 import org.testcontainers.utility.DockerImageName
 import java.nio.file.Files
 import kotlin.test.BeforeTest
@@ -30,7 +30,7 @@ class PersistenceBackendContainerTest {
     @Test
     fun mongoPersistsAndRestoresAllStoreTypes() =
         runBlocking {
-            MongoDBContainer(DockerImageName.parse("mongo:7.0")).use { mongo ->
+            MongoDBContainer(DockerImageName.parse("mongo:7.0")).withReplicaSet().use { mongo ->
                 mongo.start()
                 verifyPersistence(
                     backend = MongoDbPersistenceBackend(),
