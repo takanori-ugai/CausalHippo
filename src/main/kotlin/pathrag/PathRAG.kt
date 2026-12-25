@@ -172,32 +172,36 @@ class PathRAG(
     private val embeddingFunc = defaultEmbeddingFunc(runtimeSettings)
     private val llmModelFunc: suspend (String, String?, List<Map<String, String>>, Boolean, Boolean, Int?, Any?) -> String =
         when (llmProvider) {
-            "ollama" -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
-                ollamaComplete(
-                    llmModelName,
-                    prompt,
-                    systemPrompt = system,
-                    historyMessages = history,
-                    keywordExtraction = keyword,
-                    stream = stream,
-                    maxTokens = maxTokens,
-                    hashingKv = hashingKv,
-                    runtimeSettings = runtimeSettings,
-                )
+            "ollama" -> {
+                { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
+                    ollamaComplete(
+                        llmModelName,
+                        prompt,
+                        systemPrompt = system,
+                        historyMessages = history,
+                        keywordExtraction = keyword,
+                        stream = stream,
+                        maxTokens = maxTokens,
+                        hashingKv = hashingKv,
+                        runtimeSettings = runtimeSettings,
+                    )
+                }
             }
 
-            else -> { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
-                openAiComplete(
-                    llmModelName,
-                    prompt,
-                    systemPrompt = system,
-                    historyMessages = history,
-                    keywordExtraction = keyword,
-                    stream = stream,
-                    maxTokens = maxTokens,
-                    hashingKv = hashingKv,
-                    runtimeSettings = runtimeSettings,
-                )
+            else -> {
+                { prompt, system, history, keyword, stream, maxTokens, hashingKv ->
+                    openAiComplete(
+                        llmModelName,
+                        prompt,
+                        systemPrompt = system,
+                        historyMessages = history,
+                        keywordExtraction = keyword,
+                        stream = stream,
+                        maxTokens = maxTokens,
+                        hashingKv = hashingKv,
+                        runtimeSettings = runtimeSettings,
+                    )
+                }
             }
         }
 
