@@ -144,13 +144,19 @@ fun stringToBool(value: Any?): Boolean {
     if (value is Boolean) return value
     val text = value?.toString()?.lowercase() ?: ""
     return when (text) {
-        "yes", "true", "t", "y", "1" -> true
+        "yes", "true", "t", "y", "1" -> {
+            true
+        }
 
-        "no", "false", "f", "n", "0" -> false
+        "no", "false", "f", "n", "0" -> {
+            false
+        }
 
-        else -> throw IllegalArgumentException(
-            "Truthy value expected: got $value but expected one of yes/no, true/false, t/f, y/n, 1/0 (case insensitive).",
-        )
+        else -> {
+            throw IllegalArgumentException(
+                "Truthy value expected: got $value but expected one of yes/no, true/false, t/f, y/n, 1/0 (case insensitive).",
+            )
+        }
     }
 }
 
