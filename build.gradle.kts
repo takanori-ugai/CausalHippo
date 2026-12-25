@@ -145,7 +145,7 @@ tasks {
 }
 
 ktlint {
-    version.set("1.8.0")
+    version.set("2.0.0")
     verbose.set(true)
     outputToConsole.set(true)
     coloredOutput.set(true)
